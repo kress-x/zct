@@ -131,6 +131,46 @@ test "slice access needs both bounds, in order" {
     );
 }
 
+test "a slice of a slice needs its bounds in order, and has their difference as length" {
+    const ty = "(s: Slice(Int)) -> (a: Int) -> (b: Int) -> le(0, a) -> le(a, b) -> le(b, len(Int, s)) -> {t: Slice(Int) | Eq(Int, len(Int, t), sub(b, a))}";
+    try expectAccepted("@as(" ++ ty ++ ", |s| |a| |b| |p| |q| |r| slice(Int, s, a, b, p, q, r))", ty);
+    try expectRejected("@as(" ++ ty ++ ", |s| |a| |b| |p| |q| |r| slice(Int, s, a, b, p, r, q))", error.TypeMismatch);
+}
+
+test "array access needs the index below the array's length" {
+    try expectAccepted(
+        "@as(Array(3, Int) -> (i: Int) -> le(0, i) -> lt(i, 3) -> Int, |a| |i| |l| |u| atArray(3, Int, a, i, l, u))",
+        "Array(3, Int) -> (i: Int) -> le(0, i) -> lt(i, 3) -> Int",
+    );
+    try expectRejected(
+        "@as(Array(3, Int) -> (i: Int) -> le(0, i) -> lt(i, 4) -> Int, |a| |i| |l| |u| atArray(3, Int, a, i, l, u))",
+        error.TypeMismatch,
+    );
+}
+
+test "floorDiv needs a positive divisor and bounds its quotient" {
+    const ty = "(x: Int) -> (d: Int) -> lt(0, d) -> {k: Int | struct { floor: le(mul(k, d), x), ceil: lt(x, add(mul(k, d), d)) }}";
+    try expectAccepted("@as(" ++ ty ++ ", |x| |d| |q| floorDiv(x, d, q))", ty);
+    try expectRejected(
+        "@as((x: Int) -> (d: Int) -> le(0, d) -> Int, |x| |d| |q| value(Int, |k| Int, floorDiv(x, d, q)))",
+        error.TypeMismatch,
+    );
+}
+
+test "fit gives a value in its range, not the value it was given" {
+    const ty = "Int -> {r: Int | union(enum) { within: struct { low: le(0, r), high: le(r, 255) }, empty: lt(255, 0) }}";
+    try expectAccepted("@as(" ++ ty ++ ", |v| fit(0, 255, v))", ty);
+    try expectRejected("@as((v: Int) -> {r: Int | Eq(Int, r, v)}, |v| fit(0, 255, v))", error.TypeMismatch);
+}
+
+test "the opaque integer operations stay unreduced" {
+    try expectAccepted("@as(Int, shl(1, 2))", "Int");
+    try expectNormal("divTrunc(7, 2)", "divTrunc(7, 2)");
+    try expectNormal("divFloor(-7, 2)", "divFloor(-7, 2)");
+    try expectNormal("shr(4, 1)", "shr(4, 1)");
+    try expectRejected("@as(Eq(Int, shr(4, 1), 2), refl(Int, 2))", error.TypeMismatch);
+}
+
 test "an array type takes a length and an element type" {
     try expectAccepted("@as(Type, Array(3, Int))", "Type");
     try expectRejected("@as(Type, Array(Int, Int))", error.TypeMismatch);
@@ -138,6 +178,7 @@ test "an array type takes a length and an element type" {
 
 test "float operations stay unreduced, and each width is its own type" {
     try expectAccepted("@as(Float(64) -> Float(64), |x| fdiv(64, fadd(64, x, x), x))", "Float(64) -> Float(64)");
+    try expectAccepted("@as(Float(32) -> Float(32), |x| fmul(32, fsub(32, x, x), x))", "Float(32) -> Float(32)");
     try expectNormal("|x| fadd(64, fdiv(64, x, x), x)", "|x| fadd(64, fdiv(64, x, x), x)");
     try expectRejected("@as(Float(32) -> Float(64), |x| x)", error.TypeMismatch);
     try expectRejected("@as(Float(32) -> Float(32), |x| fadd(64, x, x))", error.TypeMismatch);

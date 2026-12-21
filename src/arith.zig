@@ -21,7 +21,9 @@
 //! some goals that hold for integers stay unproven.
 //!
 //! Only facts that share an atom with the goal, directly or through other
-//! facts, take part. When the cases or the constraints of a case outgrow
+//! facts, take part. A goal with no atoms, such as `Empty` on a path that
+//! must be impossible, holds only when the facts contradict each other, so
+//! each group of facts connected through their atoms is tried alone. When the cases or the constraints of a case outgrow
 //! their limit, or a coefficient outgrows `i128`, the procedure gives up,
 //! which is an error, never a proof.
 //!
@@ -82,17 +84,56 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     defer arena.deinit();
     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
 
-    // The negated goal comes first, and the facts connected to it follow.
-    var parts: std.ArrayList(Formula) = .empty;
-    try parts.append(p.arena, try p.formula(goal, false));
+    const negated = try p.formula(goal, false);
     const translated = try p.arena.alloc(Formula, facts.len);
     for (facts, translated) |fact, *f| f.* = try p.formula(fact, true);
-
     const related = try p.arena.alloc(bool, p.atoms.items.len);
     @memset(related, false);
-    mark(parts.items[0], related);
     const taken = try p.arena.alloc(bool, facts.len);
     @memset(taken, false);
+
+    // The negated goal comes first, and the facts connected to it follow.
+    var parts: std.ArrayList(Formula) = .empty;
+    try parts.append(p.arena, negated);
+    mark(negated, related);
+    if (std.mem.indexOfScalar(bool, related, true) != null) {
+        try connect(p.arena, translated, taken, related, &parts);
+        return switch (try p.decide(parts.items, related, limits)) {
+            .refuted => .proven,
+            .open => |values| unproven(c, facts, taken, values),
+        };
+    }
+
+    // A goal with no atoms, such as `Empty` on a path that must be
+    // impossible, holds only when the facts contradict each other, and
+    // facts that share no atom cannot. Each group of facts connected
+    // through their atoms is tried alone, after the negated goal alone.
+    var gave_up = false;
+    var seed: usize = 0;
+    while (true) {
+        if (p.decide(parts.items, related, limits)) |outcome| {
+            if (outcome == .refuted) return .proven;
+        } else |err| switch (err) {
+            error.GaveUp => gave_up = true,
+            else => |other| return other,
+        }
+        while (seed < taken.len and taken[seed]) seed += 1;
+        if (seed == taken.len) break;
+        @memset(related, false);
+        parts.clearRetainingCapacity();
+        try parts.append(p.arena, negated);
+        taken[seed] = true;
+        mark(translated[seed], related);
+        try parts.append(p.arena, translated[seed]);
+        try connect(p.arena, translated, taken, related, &parts);
+    }
+    if (gave_up) return error.GaveUp;
+    return unproven(c, facts, taken, null);
+}
+
+/// Appends to `parts` each fact of `translated` not yet `taken` that shares
+/// a `related` atom, directly or through other facts, marking its atoms.
+fn connect(arena: Allocator, translated: []const Formula, taken: []bool, related: []bool, parts: *std.ArrayList(Formula)) Allocator.Error!void {
     var grew = true;
     while (grew) {
         grew = false;
@@ -100,38 +141,15 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
             if (t.* or !touches(f, related)) continue;
             t.* = true;
             mark(f, related);
-            try parts.append(p.arena, f);
+            try parts.append(arena, f);
             grew = true;
         }
     }
-
-    const whole: Formula = .{ .all = parts.items };
-    if (count(whole, limits.cases) > limits.cases) return error.GaveUp;
-
-    // Constraints hold one column per related atom.
-    const column = try p.arena.alloc(u32, related.len);
-    var columns: u32 = 0;
-    for (related, column) |r, *col| if (r) {
-        col.* = columns;
-        columns += 1;
-    };
-    for (try p.cases(whole)) |case| {
-        if (case.len > limits.constraints) return error.GaveUp;
-        var steps: std.ArrayList(Step) = .empty;
-        if (try p.refute(case, column, columns, limits.constraints, &steps)) continue;
-        const values = try backSubstitute(p.arena, steps.items, columns) orelse return unproven(c, facts, taken, null);
-        var e: Evaluation = .{ .p = &p, .related = related, .column = column, .values = values };
-        const holds = e.holds(whole) catch |err| switch (err) {
-            error.GaveUp => false,
-            else => |other| return other,
-        };
-        if (!holds) return unproven(c, facts, taken, null);
-        const out = try c.arena.alloc(Assignment, e.read.items.len);
-        for (e.read.items, out) |i, *a| a.* = .{ .atom = p.atoms.items[i], .value = e.free(i) };
-        return unproven(c, facts, taken, out);
-    }
-    return .proven;
 }
+
+/// Whether some formulas have no solution, and if they have one, the values
+/// that satisfy them when the procedure finds them.
+const Outcome = union(enum) { refuted, open: ?[]const Assignment };
 
 /// The verdict for a goal left unproven, with the `facts` that were `taken`.
 fn unproven(c: *Core, facts: []const *const Value, taken: []const bool, values: ?[]const Assignment) Allocator.Error!Verdict {
@@ -243,6 +261,37 @@ const Prover = struct {
         return @intCast(p.atoms.items.len - 1);
     }
 
+    /// Whether `parts`, which read only the `related` atoms, have no
+    /// solution.
+    fn decide(p: *Prover, parts: []const Formula, related: []const bool, limits: Limits) Error!Outcome {
+        const whole: Formula = .{ .all = parts };
+        if (count(whole, limits.cases) > limits.cases) return error.GaveUp;
+
+        // Constraints hold one column per related atom.
+        const column = try p.arena.alloc(u32, related.len);
+        var columns: u32 = 0;
+        for (related, column) |r, *col| if (r) {
+            col.* = columns;
+            columns += 1;
+        };
+        for (try p.cases(whole)) |case| {
+            if (case.len > limits.constraints) return error.GaveUp;
+            var steps: std.ArrayList(Step) = .empty;
+            if (try p.refute(case, column, columns, limits.constraints, &steps)) continue;
+            const values = try backSubstitute(p.arena, steps.items, columns) orelse return .{ .open = null };
+            var e: Evaluation = .{ .p = p, .related = related, .column = column, .values = values };
+            const holds = e.holds(whole) catch |err| switch (err) {
+                error.GaveUp => false,
+                else => |other| return other,
+            };
+            if (!holds) return .{ .open = null };
+            const out = try p.c.arena.alloc(Assignment, e.read.items.len);
+            for (e.read.items, out) |a, *o| o.* = .{ .atom = p.atoms.items[a], .value = e.free(a) };
+            return .{ .open = out };
+        }
+        return .refuted;
+    }
+
     /// The cases `f` splits into, each the leaves of one conjunction.
     fn cases(p: *Prover, f: Formula) Allocator.Error![]const []const Leaf {
         switch (f) {
@@ -282,24 +331,45 @@ const Prover = struct {
             if (!try keep(p.arena, &rows, .{ .coefs = coefs, .bound = leaf.bound })) return true;
         }
         while (true) {
-            var best: ?usize = null;
-            var best_size: usize = 0;
+            // The next column is the one that leaves the fewest rows, within
+            // the limit, among those whose elimination is exact if any are:
+            // every upper bound on it, or every lower bound, has coefficient
+            // 1, so the rows left have an integer solution exactly when the
+            // rows before had one. Otherwise only a rational solution is
+            // certain, and a contradiction found by integer rounding later,
+            // such as `256 * k == 1`, can be missed.
+            var best: ?struct { column: usize, size: usize, over: bool, inexact: bool } = null;
             for (0..columns) |j| {
                 var up: usize = 0;
                 var down: usize = 0;
+                var unit_up = true;
+                var unit_down = true;
                 for (rows.items) |r| {
-                    if (r.coefs[j] > 0) up += 1;
-                    if (r.coefs[j] < 0) down += 1;
+                    if (r.coefs[j] > 0) {
+                        up += 1;
+                        unit_up = unit_up and r.coefs[j] == 1;
+                    }
+                    if (r.coefs[j] < 0) {
+                        down += 1;
+                        unit_down = unit_down and r.coefs[j] == -1;
+                    }
                 }
                 if (up + down == 0) continue;
                 const size = rows.items.len - up - down + up * down;
-                if (best == null or size < best_size) {
-                    best = j;
-                    best_size = size;
+                const over = size > limit;
+                const inexact = !(unit_up or unit_down);
+                if (best) |b| {
+                    if (over != b.over) {
+                        if (over) continue;
+                    } else if (inexact != b.inexact) {
+                        if (inexact) continue;
+                    } else if (size >= b.size) continue;
                 }
+                best = .{ .column = j, .size = size, .over = over, .inexact = inexact };
             }
-            const j = best orelse return false;
-            if (best_size > limit) return error.GaveUp;
+            const chosen = best orelse return false;
+            if (chosen.over) return error.GaveUp;
+            const j = chosen.column;
             try steps.append(p.arena, .{ .rows = rows.items, .column = j });
             var next: std.ArrayList(Row) = .empty;
             for (rows.items) |r| if (r.coefs[j] == 0) try next.append(p.arena, r);

@@ -5,9 +5,9 @@
 //! those lines in order and nothing else, and exit with status 1 when one is
 //! an error and 0 otherwise.
 //!
-//! A case is a `.zig` file. A case that must not parse ends in
-//! `.zig.invalid` instead, because `zig build test` compiles every `.zig`
-//! file under `tests/`.
+//! A case is a `.zig` file. A case that must not compile, such as one that
+//! does not parse, ends in `.zig.invalid` instead, because `zig build test`
+//! compiles every `.zig` file under `tests/`.
 //!
 //! usage: run_cases <zct> <cases directory>
 

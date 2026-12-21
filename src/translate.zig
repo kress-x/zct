@@ -20,13 +20,22 @@
 //! value joins its paths in a `Subset` of the value's type, whose proof
 //! carries the type's range past the join.
 //!
+//! Wrapping arithmetic, `@truncate` and `<<` by a literal are exact
+//! modular arithmetic: `x` wraps to `x - k * 2^n`, where `k` is the floor of
+//! `(x - min) / 2^n`. Signed division and remainder, and shifts by a
+//! variable, give some value of their type, with no more facts about it.
+//!
 //! So far a checked function may use `const` and `var` declarations, `=`,
-//! `+=`, `/=`, `if`, `switch` on integers, enums and bools, blocks, calls
-//! to the file's functions and `return`, with expressions of parameters,
-//! locals, integer, char, bool and enum literals, `+`, `/`, comparisons,
-//! `and`, `or`, `!` and `.len`. A called function is any function of its
-//! signature, since contracts come in a later task. Any other construct is
-//! an error at it, and the first one ends that function's translation.
+//! compound assignments of the operators below, `if`, `switch` on
+//! integers, enums and bools, blocks, calls to the file's functions,
+//! `assert`, `@memcpy`, `unreachable` and `return`, with expressions of
+//! parameters, locals, integer, char, bool and enum literals, `+`, `-`,
+//! `*`, their wrapping forms, `/`, `%`, `<<`, `>>`, unary `-` and `-%`,
+//! `@divTrunc`, `@divFloor`, `@rem`, `@mod`, `@intCast`, `@truncate`,
+//! indexing, slicing, comparisons, `and`, `or`, `!` and `.len`. A called
+//! function is any function of its signature, since contracts come in a
+//! later task. Any other construct is an error at it, and the first one
+//! ends that function's translation.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -171,6 +180,12 @@ const Int = struct {
             .{ .name = name, .min = 0, .max = (one << n) - 1 };
     }
 
+    /// The number of bits of `int`.
+    fn width(int: Int) u7 {
+        const magnitude: u7 = @intCast(128 - @clz(int.max));
+        return if (int.min < 0) magnitude + 1 else magnitude;
+    }
+
     /// Whether every value of `a` is a value of `b`.
     fn within(a: Int, b: Int) bool {
         return b.min <= a.min and a.max <= b.max;
@@ -289,6 +304,9 @@ const K = union(enum) {
     cond: struct { cond: Cond, then: *const K, @"else": *const K },
     value: struct { node: Node.Index, ty: Type, mode: Mode },
     boolean: bool,
+    /// The path must be impossible, as the failing path of an `assert` is:
+    /// a hole that claims `Empty`, reported at `token`. Provisional name.
+    absurd: struct { token: Ast.TokenIndex, claim: []const u8, kind: []const u8 },
 };
 
 const k_true: K = .{ .boolean = true };
@@ -311,6 +329,26 @@ const ArmMode = union(enum) { statement: *const Frame, value: struct { ty: Type,
 
 /// A comparison: known, a decision on integers, or a bool to switch on.
 const Comparison = union(enum) { known: bool, decide: Compare, boolean: struct { value: Value, negate: bool } };
+
+/// An arithmetic operator, of an expression or a compound assignment.
+/// Provisional name.
+const Op = enum { add, sub, mul, add_wrap, sub_wrap, mul_wrap, div, mod, shl, shr };
+
+fn opOf(tag: Node.Tag) ?Op {
+    return switch (tag) {
+        .add, .assign_add => .add,
+        .sub, .assign_sub => .sub,
+        .mul, .assign_mul => .mul,
+        .add_wrap, .assign_add_wrap => .add_wrap,
+        .sub_wrap, .assign_sub_wrap => .sub_wrap,
+        .mul_wrap, .assign_mul_wrap => .mul_wrap,
+        .div, .assign_div => .div,
+        .mod, .assign_mod => .mod,
+        .shl, .assign_shl => .shl,
+        .shr, .assign_shr => .shr,
+        else => null,
+    };
+}
 
 /// The translation of one function.
 const Translation = struct {
@@ -467,7 +505,7 @@ const Translation = struct {
     /// parameter `x` itself, or the length of the slice `x`.
     fn bounded(t: *Translation, x: Operand, ty: Type) Allocator.Error!Term {
         return switch (ty) {
-            .slice => |slice| t.call(.len, &.{ try t.coreType(slice.elem.*), try t.ref(x) }),
+            .slice => |slice| t.call(.len, &.{ try t.refined(slice.elem.*), try t.ref(x) }),
             else => t.ref(x),
         };
     }
@@ -528,8 +566,8 @@ const Translation = struct {
             .int, .comptime_int => t.c.builtin(.Int),
             .bool => t.c.builtin(.Bool),
             .float => |float| t.call(.Float, &.{try t.c.int(float.bits)}),
-            .slice => |slice| t.call(if (slice.mutable) .Slice else .SliceConst, &.{try t.coreType(slice.elem.*)}),
-            .array => |array| t.call(.Array, &.{ try t.c.int(array.len), try t.coreType(array.elem.*) }),
+            .slice => |slice| t.call(if (slice.mutable) .Slice else .SliceConst, &.{try t.refined(slice.elem.*)}),
+            .array => |array| t.call(.Array, &.{ try t.c.int(array.len), try t.refined(array.elem.*) }),
             .void => t.c.recordType(&.{}),
             .enumeration => |e| {
                 const variants = try t.c.arena.alloc(core.Field, e.variants.len);
@@ -546,7 +584,7 @@ const Translation = struct {
         const r = try t.c.variable(0);
         const x, const range = switch (ty) {
             .int => |int| .{ r, int },
-            .slice => |slice| .{ try t.call(.len, &.{ try t.coreType(slice.elem.*), r }), usize_type },
+            .slice => |slice| .{ try t.call(.len, &.{ try t.refined(slice.elem.*), r }), usize_type },
             else => return null,
         };
         const fields = try t.c.arena.dupe(core.Field, &.{
@@ -637,20 +675,22 @@ const Translation = struct {
                     _ = try t.expression(rhs);
                     return null;
                 }
+                if (tree.nodeTag(lhs) == .array_access) {
+                    try t.store(lhs, rhs);
+                    return null;
+                }
                 const index = try t.assignee(lhs);
                 const value = try t.expressionAs(rhs, t.locals.items[index].value.ty, .plain);
                 t.locals.items[index].value = value;
                 return null;
             },
-            .assign_add, .assign_div => {
+            .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_div, .assign_mod, .assign_shl, .assign_shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
                 const index = try t.assignee(lhs);
                 const old = t.locals.items[index].value;
-                const operand = try t.expression(rhs);
-                const result = if (tree.nodeTag(node) == .assign_add)
-                    try t.add(node, old, operand, try std.fmt.allocPrint(t.file.arena, "{s} + {s}", .{ t.text(lhs), t.text(rhs) }))
-                else
-                    try t.divide(node, old, operand);
+                const operator = tree.tokenSlice(tree.nodeMainToken(node));
+                const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
+                const result = try t.operation(node, opOf(tree.nodeTag(node)).?, lhs, rhs, claim);
                 if (!result.coerces(old.ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), old.ty.name() });
                 t.locals.items[index].value = .{ .operand = result.operand, .ty = old.ty };
                 return null;
@@ -665,9 +705,25 @@ const Translation = struct {
             },
             .@"switch", .switch_comma => return try t.switchNode(node, .{ .statement = rest }),
             .call_one, .call_one_comma, .call, .call_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const full = tree.fullCall(&buffer, node).?;
+                if (full.ast.params.len == 1 and t.isAssert(full.ast.fn_expr)) {
+                    const cond = full.ast.params[0];
+                    const holds = try t.kPointer(.{ .frame = rest.* });
+                    const fails = try t.kPointer(.{ .absurd = .{ .token = tree.firstToken(node), .claim = t.text(cond), .kind = "assert" } });
+                    return try t.branch(.{ .expr = cond }, holds, fails, t.return_motive);
+                }
                 _ = try t.callExpression(node);
                 return null;
             },
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@memcpy") or params.len != 2) return t.unsupported(node);
+                try t.memcpy(node, params[0], params[1]);
+                return null;
+            },
+            .unreachable_literal => return try t.impossible(tree.nodeMainToken(node), t.return_motive),
             .block_two, .block_two_semicolon, .block, .block_semicolon => {
                 const lbrace = tree.nodeMainToken(node);
                 if (tree.tokenTag(lbrace - 1) == .colon) return t.unsupportedAt(lbrace - 2, "labeled block", .{});
@@ -782,13 +838,13 @@ const Translation = struct {
             else => unreachable,
         } };
         if (tag != .equal_equal and tag != .bang_equal) return t.mismatch(node, a.ty, b.ty);
-        const negate = tag == .bang_equal;
+        const unequal = tag == .bang_equal;
         if (a.ty == .bool and b.ty == .bool) {
-            if (a.operand == .boolean and b.operand == .boolean) return .{ .known = (a.operand.boolean == b.operand.boolean) != negate };
-            return .{ .boolean = .{ .value = try t.sumEquality(a, b, &.{ "false", "true" }), .negate = negate } };
+            if (a.operand == .boolean and b.operand == .boolean) return .{ .known = (a.operand.boolean == b.operand.boolean) != unequal };
+            return .{ .boolean = .{ .value = try t.sumEquality(a, b, &.{ "false", "true" }), .negate = unequal } };
         }
         if (a.ty == .enumeration and a.ty.coerces(b.ty))
-            return .{ .boolean = .{ .value = try t.sumEquality(a, b, a.ty.enumeration.variants), .negate = negate } };
+            return .{ .boolean = .{ .value = try t.sumEquality(a, b, a.ty.enumeration.variants), .negate = unequal } };
         return t.mismatch(node, a.ty, b.ty);
     }
 
@@ -858,6 +914,7 @@ const Translation = struct {
             .cond => |c| t.branch(c.cond, c.then, c.@"else", motive),
             .value => |v| t.joinArm(v.node, v.ty, v.mode),
             .boolean => |b| t.ref(.{ .boolean = b }),
+            .absurd => |a| t.absurdAt(a.token, motive, a.claim, a.kind),
         };
     }
 
@@ -876,6 +933,7 @@ const Translation = struct {
             },
             .if_simple => return t.unsupported(node),
             .@"switch", .switch_comma => return t.switchNode(node, .{ .value = .{ .ty = ty, .mode = mode } }),
+            .unreachable_literal => return t.impossible(tree.nodeMainToken(node), try t.refined(ty)),
             else => {
                 const mark = t.binders.items.len;
                 const value = try t.expressionAs(node, ty, mode);
@@ -908,6 +966,17 @@ const Translation = struct {
                 if (ty != .enumeration) return t.unsupported(node);
                 return t.enumValue(node, ty.enumeration, tree.tokenSlice(tree.nodeMainToken(node)));
             },
+            .unreachable_literal => {
+                const level = try t.bind(.let, .many, "_", try t.impossible(tree.nodeMainToken(node), try t.coreType(ty)));
+                return .{ .operand = .{ .level = level }, .ty = ty };
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                const truncate = std.mem.eql(u8, name, "@truncate");
+                if ((truncate or std.mem.eql(u8, name, "@intCast")) and params.len == 1) return t.cast(node, truncate, params[0], ty);
+            },
             else => {},
         }
         const value = try t.expression(node);
@@ -924,7 +993,13 @@ const Translation = struct {
             .number_literal, .char_literal => return t.literal(node),
             .negation => switch (tree.nodeTag(tree.nodeData(node).node)) {
                 .number_literal, .char_literal => return t.literal(node),
-                else => return t.unsupported(node),
+                else => return t.negate(node),
+            },
+            .negation_wrap => {
+                const x = try t.expression(tree.nodeData(node).node);
+                if (x.ty != .int) return t.unsupportedAt(tree.nodeMainToken(node), "'-%' on '{s}'", .{x.ty.name()});
+                const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.c.int(0), try t.ref(x.operand) })) };
+                return t.wrap(node, r, x.ty.int);
             },
             .identifier => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
@@ -942,25 +1017,23 @@ const Translation = struct {
                     }
                 }
                 if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return t.unsupported(node);
-                const value = try t.expression(lhs);
-                switch (value.ty) {
-                    .slice => |slice| {
-                        const len = try t.bind(.let, .many, "_", try t.call(.len, &.{ try t.coreType(slice.elem.*), try t.ref(value.operand) }));
-                        return .{ .operand = .{ .level = len }, .ty = .{ .int = usize_type } };
-                    },
-                    // Zig knows an array's length at compile time.
-                    .array => |array| return .{ .operand = .{ .int = array.len }, .ty = .{ .int = usize_type } },
-                    else => return t.unsupported(node),
-                }
+                return try t.length(try t.expression(lhs)) orelse t.unsupported(node);
             },
             .grouped_expression => return t.expression(tree.nodeData(node).node_and_token[0]),
-            .add => {
+            .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .div, .mod, .shl, .shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
-                return t.add(node, try t.expression(lhs), try t.expression(rhs), t.text(node));
+                return t.operation(node, opOf(tree.nodeTag(node)).?, lhs, rhs, t.text(node));
             },
-            .div => {
-                const lhs, const rhs = tree.nodeData(node).node_and_node;
-                return t.divide(node, try t.expression(lhs), try t.expression(rhs));
+            .array_access => return t.element(node),
+            .slice_open, .slice, .slice_sentinel => return t.sliceOf(node),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                for ([_][]const u8{ "@divTrunc", "@divFloor", "@rem", "@mod" }) |builtin| {
+                    if (std.mem.eql(u8, name, builtin) and params.len == 2) return t.divisionBuiltin(node, name, params[0], params[1]);
+                }
+                return t.unsupported(node);
             },
             .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => {
                 const term = try t.branch(.{ .expr = node }, &k_true, &k_false, try t.c.builtin(.Bool));
@@ -1044,7 +1117,7 @@ const Translation = struct {
         const tree = t.file.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.prongType(tree.nodeData(node).node_and_token[0]),
-            .enum_literal => return null,
+            .enum_literal, .unreachable_literal => return null,
             .@"if", .if_simple, .@"switch", .switch_comma => return t.joinOf(node),
             else => {},
         }
@@ -1193,66 +1266,426 @@ const Translation = struct {
         return t.unpack(term, f.ret);
     }
 
-    /// `a + b`, which the claim `claim` spells: the sum must fit its type,
-    /// unless it is a float.
-    fn add(t: *Translation, node: Node.Index, a: Value, b: Value, claim: []const u8) Error!Value {
-        const ty = try t.peer(node, a.ty, b.ty);
-        if (ty == .float) return t.floatOp(.fadd, ty, a, b);
-        const sum: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.add, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
+    /// The binary operation `node`, `lhs op rhs`, or the compound
+    /// assignment `lhs op= rhs`, which the claim `claim` spells.
+    fn operation(t: *Translation, node: Node.Index, op: Op, lhs: Node.Index, rhs: Node.Index, claim: []const u8) Error!Value {
+        const a = try t.expression(lhs);
+        if (op == .shl or op == .shr) return t.shift(node, op, a, rhs);
+        const b = try t.expression(rhs);
+        return switch (op) {
+            .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap => t.arithmetic(node, op, a, b, claim),
+            .div, .mod => t.division(node, op, lhs, rhs, a, b),
+            .shl, .shr => unreachable,
+        };
+    }
+
+    /// `a op b` for `+`, `-`, `*` and their wrapping forms: the result
+    /// must fit its type, a wrapping one wraps, and a float's is opaque.
+    fn arithmetic(t: *Translation, node: Node.Index, op: Op, a: Value, b: Value, claim: []const u8) Error!Value {
+        const ty = try t.peer(node, a, b);
+        const wrapping = op == .add_wrap or op == .sub_wrap or op == .mul_wrap;
+        if (wrapping and ty != .int) {
+            const main = t.file.tree.nodeMainToken(node);
+            return t.unsupportedAt(main, "'{s}' on '{s}'", .{ t.file.tree.tokenSlice(main), ty.name() });
+        }
+        if (ty == .float) return t.floatOp(switch (op) {
+            .add => .fadd,
+            .sub => .fsub,
+            .mul => .fmul,
+            else => unreachable,
+        }, ty, a, b);
+        const builtin: core.Builtin = switch (op) {
+            .add, .add_wrap => .add,
+            .sub, .sub_wrap => .sub,
+            .mul, .mul_wrap => .mul,
+            else => unreachable,
+        };
+        const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(builtin, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
         switch (ty) {
             .comptime_int => {},
             .bool, .float, .slice, .array, .void, .enumeration => unreachable,
             .int => |int| {
-                const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
-                try t.obligation(node, try t.call(.le, &.{ try t.ref(sum), try t.c.int(int.max) }), "{s} <= {d}", .{ claim, int.max }, kind);
-                if (int.min < 0) try t.obligation(node, try t.call(.le, &.{ try t.c.int(int.min), try t.ref(sum) }), "{s} >= {d}", .{ claim, int.min }, kind);
+                if (wrapping) return t.wrap(node, r, int);
+                // An unsigned sum or product cannot go below 0, nor an
+                // unsigned difference above the maximum.
+                const signed = int.min < 0;
+                try t.fits(node, r, int, claim, signed or op != .sub, signed or op == .sub);
             },
         }
-        return .{ .operand = sum, .ty = ty };
+        return .{ .operand = r, .ty = ty };
     }
 
-    /// `x / d` on unsigned integers, as `div(x, d, p, q)`: `d` must not be
-    /// 0. The quotient's bounds come from the type of `div` as an erased
-    /// `let` of its proof.
-    fn divide(t: *Translation, node: Node.Index, x: Value, d: Value) Error!Value {
-        const tree = t.file.tree;
-        const ty = try t.peer(node, x.ty, d.ty);
-        // Zig's default float mode defines division by zero.
-        if (ty == .float) return t.floatOp(.fdiv, ty, x, d);
-        const main = tree.nodeMainToken(node);
-        if (ty == .int and ty.int.min < 0) return t.unsupportedAt(main, "'{s}' on signed integers", .{tree.tokenSlice(main)});
-        const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const p = try t.hole(node, "{s} >= 0", .{t.text(lhs)}, "negative dividend");
-        const q = try t.hole(node, "{s} != 0", .{t.text(rhs)}, "division by zero");
-        const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.div, &.{ try t.ref(x.operand), try t.ref(d.operand), p, q })) };
-        _ = try t.bind(.let, .zero, "_", try t.call(.proof, &.{ try t.c.builtin(.Int), try t.quotientBounds(x.operand, d.operand), try t.ref(r) }));
-        const quotient = try t.bind(.let, .many, "_", try t.call(.value, &.{ try t.c.builtin(.Int), try t.quotientBounds(x.operand, d.operand), try t.ref(r) }));
-        return .{ .operand = .{ .level = quotient }, .ty = ty };
+    /// Obligations that `x`, which the claim `claim` spells, is at most the
+    /// maximum of `int` and at least its minimum, as `max` and `min` ask.
+    fn fits(t: *Translation, node: Node.Index, x: Operand, int: Int, claim: []const u8, max: bool, min: bool) Allocator.Error!void {
+        const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
+        if (max) try t.obligation(node, try t.call(.le, &.{ try t.ref(x), try t.c.int(int.max) }), "{s} <= {d}", .{ claim, int.max }, kind);
+        if (min) try t.obligation(node, try t.call(.le, &.{ try t.c.int(int.min), try t.ref(x) }), "{s} >= {d}", .{ claim, int.min }, kind);
     }
 
-    /// The property in the type of `div(x, d, ...)`, at the current depth.
-    fn quotientBounds(t: *Translation, x: Operand, d: Operand) Allocator.Error!Term {
+    /// `-x` on a value that is not a literal: only a signed integer's
+    /// minimum has no negation.
+    fn negate(t: *Translation, node: Node.Index) Error!Value {
+        const x = try t.expression(t.file.tree.nodeData(node).node);
+        const signed = x.ty == .comptime_int or (x.ty == .int and x.ty.int.min < 0);
+        if (!signed) return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'-' on '{s}'", .{x.ty.name()});
+        const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.c.int(0), try t.ref(x.operand) })) };
+        if (x.ty == .int) try t.fits(node, r, x.ty.int, t.text(node), true, false);
+        return .{ .operand = r, .ty = x.ty };
+    }
+
+    /// `x` wrapped into the range of `int`: `x - k * m`, where `m` is the
+    /// number of values of `int` and `k` the floor of `(x - min) / m`.
+    fn wrap(t: *Translation, node: Node.Index, x: Operand, int: Int) Allocator.Error!Value {
+        const m = int.max - int.min + 1;
+        const shifted: Operand = if (int.min == 0) x else .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x), try t.c.int(int.min) })) };
+        const q = try t.hole(node, "{d} > 0", .{m}, "internal");
+        const k = try t.quotient(.floorDiv, shifted, .{ .int = m }, &.{q});
+        const product = try t.call(.mul, &.{ try t.ref(k), try t.c.int(m) });
+        const r = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x), product }));
+        return .{ .operand = .{ .level = r }, .ty = .{ .int = int } };
+    }
+
+    /// `b(x, d, proofs...)`, a `div` or `floorDiv`, unpacked into its value
+    /// and the proof of its bounds.
+    fn quotient(t: *Translation, b: core.Builtin, x: Operand, d: Operand, proofs: []const Term) Allocator.Error!Operand {
+        var args: std.ArrayList(Term) = .empty;
+        try args.appendSlice(t.c.arena, &.{ try t.ref(x), try t.ref(d) });
+        try args.appendSlice(t.c.arena, proofs);
+        const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(b, args.items)) };
+        const range = b == .div;
+        _ = try t.bind(.let, .zero, "_", try t.call(.proof, &.{ try t.c.builtin(.Int), try t.quotientBounds(x, d, range), try t.ref(r) }));
+        return .{ .level = try t.bind(.let, .many, "_", try t.call(.value, &.{ try t.c.builtin(.Int), try t.quotientBounds(x, d, range), try t.ref(r) })) };
+    }
+
+    /// The property in the type of `div(x, d, ...)`, or without `low` and
+    /// `high` of `floorDiv(x, d, ...)`, at the current depth.
+    fn quotientBounds(t: *Translation, x: Operand, d: Operand, range: bool) Allocator.Error!Term {
         const inner = t.depth() + 1;
         const r = try t.c.variable(0);
         const x_term = try t.refAt(x, inner);
         const d_term = try t.refAt(d, inner);
         const product = try t.call(.mul, &.{ r, d_term });
-        const fields = try t.c.arena.dupe(core.Field, &.{
+        var fields: std.ArrayList(core.Field) = .empty;
+        if (range) try fields.appendSlice(t.c.arena, &.{
             .{ .name = "low", .term = try t.call(.le, &.{ try t.c.int(0), r }) },
             .{ .name = "high", .term = try t.call(.le, &.{ r, x_term }) },
+        });
+        try fields.appendSlice(t.c.arena, &.{
             .{ .name = "floor", .term = try t.call(.le, &.{ product, x_term }) },
             .{ .name = "ceil", .term = try t.call(.lt, &.{ x_term, try t.call(.add, &.{ product, d_term }) }) },
         });
-        return t.c.lambda("r", try t.c.recordType(fields));
+        return t.c.lambda("r", try t.c.recordType(fields.items));
+    }
+
+    /// Some value of `int`, which no fact relates to `v` beyond its range,
+    /// as `fit(min, max, v)` unpacked.
+    fn fitted(t: *Translation, int: Int, v: Term) Allocator.Error!Value {
+        const s: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.fit, &.{ try t.c.int(int.min), try t.c.int(int.max), v })) };
+        const r = try t.c.variable(0);
+        const within = try t.c.arena.dupe(core.Field, &.{
+            .{ .name = "low", .term = try t.call(.le, &.{ try t.c.int(int.min), r }) },
+            .{ .name = "high", .term = try t.call(.le, &.{ r, try t.c.int(int.max) }) },
+        });
+        const variants = try t.c.arena.dupe(core.Field, &.{
+            .{ .name = "within", .term = try t.c.recordType(within) },
+            .{ .name = "empty", .term = try t.call(.lt, &.{ try t.c.int(int.max), try t.c.int(int.min) }) },
+        });
+        const p = try t.c.lambda("r", try t.c.sumType(variants));
+        _ = try t.bind(.let, .zero, "_", try t.call(.proof, &.{ try t.c.builtin(.Int), p, try t.ref(s) }));
+        const level = try t.bind(.let, .many, "_", try t.call(.value, &.{ try t.c.builtin(.Int), p, try t.ref(s) }));
+        return .{ .operand = .{ .level = level }, .ty = .{ .int = int } };
+    }
+
+    /// `lhs / rhs` or `lhs % rhs`, whose operands are `x` and `d`: on
+    /// unsigned integers, or a float's opaque `/`.
+    fn division(t: *Translation, node: Node.Index, op: Op, lhs: Node.Index, rhs: Node.Index, x: Value, d: Value) Error!Value {
+        const tree = t.file.tree;
+        const ty = try t.peer(node, x, d);
+        const main = tree.nodeMainToken(node);
+        const operator = tree.tokenSlice(main);
+        switch (ty) {
+            // Zig's default float mode defines division by zero.
+            .float => if (op == .div) return t.floatOp(.fdiv, ty, x, d) else return t.unsupportedAt(main, "'{s}' on '{s}'", .{ operator, ty.name() }),
+            .int => |int| if (int.min < 0) return t.unsupportedAt(main, "'{s}' on signed integers", .{operator}),
+            else => {},
+        }
+        return t.unsignedDivision(node, op == .mod, lhs, rhs, x, d, ty);
+    }
+
+    /// `x / d`, or its remainder if `remainder`, on values that must not be
+    /// negative, as `div(x, d, p, q)`: `d` must not be 0. The quotient's
+    /// bounds come from the type of `div`.
+    fn unsignedDivision(t: *Translation, node: Node.Index, remainder: bool, lhs: Node.Index, rhs: Node.Index, x: Value, d: Value, ty: Type) Error!Value {
+        const p = try t.hole(node, "{s} >= 0", .{t.text(lhs)}, "negative dividend");
+        const q = try t.hole(node, "{s} != 0", .{t.text(rhs)}, "division by zero");
+        const k = try t.quotient(.div, x.operand, d.operand, &.{ p, q });
+        if (!remainder) return .{ .operand = k, .ty = ty };
+        // The product as the type of `div` spells it, so that its bounds
+        // apply to the remainder.
+        const product = try t.call(.mul, &.{ try t.ref(k), try t.ref(d.operand) });
+        const r = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x.operand), product }));
+        return .{ .operand = .{ .level = r }, .ty = ty };
+    }
+
+    /// `@divTrunc`, `@divFloor`, `@rem` or `@mod`, as `name` says, of `lhs`
+    /// and `rhs`. On signed integers its result is only known to fit its
+    /// type.
+    fn divisionBuiltin(t: *Translation, node: Node.Index, name: []const u8, lhs: Node.Index, rhs: Node.Index) Error!Value {
+        const x = try t.expression(lhs);
+        const d = try t.expression(rhs);
+        const ty = try t.peer(node, x, d);
+        const remainder = std.mem.eql(u8, name, "@rem") or std.mem.eql(u8, name, "@mod");
+        const int = switch (ty) {
+            .float => return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'{s}' on '{s}'", .{ name, ty.name() }),
+            .int => |int| int,
+            else => return t.unsignedDivision(node, remainder, lhs, rhs, x, d, ty),
+        };
+        if (int.min >= 0) return t.unsignedDivision(node, remainder, lhs, rhs, x, d, ty);
+        const empty = try t.c.sumType(&.{});
+        const zero = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(d.operand), try t.c.int(0) });
+        try t.obligation(node, try t.c.pi(.many, "_", zero, empty), "{s} != 0", .{t.text(rhs)}, "division by zero");
+        // Zig defines `@rem` and `@mod` of the minimum by -1 as 0.
+        if (!remainder) {
+            const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
+            const both = try t.c.arena.dupe(core.Field, &.{
+                .{ .name = "x", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(x.operand), try t.c.int(int.min) }) },
+                .{ .name = "d", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(d.operand), try t.c.int(-1) }) },
+            });
+            try t.obligation(node, try t.c.pi(.many, "_", try t.c.recordType(both), empty), "{s} != {d} or {s} != -1", .{ t.text(lhs), int.min, t.text(rhs) }, kind);
+        }
+        const a = try t.ref(x.operand);
+        const b = try t.ref(d.operand);
+        const floor = std.mem.eql(u8, name, "@divFloor") or std.mem.eql(u8, name, "@mod");
+        const q = try t.call(if (floor) .divFloor else .divTrunc, &.{ a, b });
+        // The remainder as a term of its own, so that it is not equal to the
+        // quotient.
+        return t.fitted(int, if (remainder) try t.call(.sub, &.{ a, try t.call(.mul, &.{ b, q }) }) else q);
+    }
+
+    /// `a << rhs` or `a >> rhs`: the amount must be less than the bit width
+    /// of `a`'s type. By a literal amount, `<<` wraps `a * 2^n` and `>>` is
+    /// the floor of `a / 2^n`; by any other, the result is only known to fit
+    /// its type.
+    fn shift(t: *Translation, node: Node.Index, op: Op, a: Value, rhs: Node.Index) Error!Value {
+        const tree = t.file.tree;
+        const main = tree.nodeMainToken(node);
+        const b = try t.expression(rhs);
+        if ((a.ty != .int and a.ty != .comptime_int) or (b.ty != .int and b.ty != .comptime_int)) return t.mismatch(node, a.ty, b.ty);
+        const amount: ?u7 = if (b.operand == .int and b.operand.int >= 0 and b.operand.int <= 64) @intCast(b.operand.int) else null;
+        const int = switch (a.ty) {
+            .int => |int| int,
+            else => {
+                const n = amount orelse return t.unsupportedAt(main, "'{s}' of 'comptime_int' by '{s}'", .{ tree.tokenSlice(main), t.text(rhs) });
+                return t.shiftBy(node, op, a, n, .comptime_int);
+            },
+        };
+        const bits = int.width();
+        try t.obligation(node, try t.call(.lt, &.{ try t.ref(b.operand), try t.c.int(bits) }), "{s} < {d}", .{ t.text(rhs), bits }, "shift amount");
+        if (amount) |n| if (n < bits) return t.shiftBy(node, op, a, n, a.ty);
+        return t.fitted(int, try t.call(if (op == .shl) .shl else .shr, &.{ try t.ref(a.operand), try t.ref(b.operand) }));
+    }
+
+    /// `a` shifted by the literal `n`, as a value of `ty`.
+    fn shiftBy(t: *Translation, node: Node.Index, op: Op, a: Value, n: u7, ty: Type) Allocator.Error!Value {
+        const power = @as(i128, 1) << n;
+        if (op == .shr) {
+            const q = try t.hole(node, "{d} > 0", .{power}, "internal");
+            return .{ .operand = try t.quotient(.floorDiv, a.operand, .{ .int = power }, &.{q}), .ty = ty };
+        }
+        const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.mul, &.{ try t.ref(a.operand), try t.c.int(power) })) };
+        return switch (ty) {
+            .int => |int| t.wrap(node, r, int),
+            else => .{ .operand = r, .ty = ty },
+        };
+    }
+
+    /// `@intCast(x)` or `@truncate(x)`, as `truncate` says, to `ty`: a cast
+    /// must fit, and a truncation wraps.
+    fn cast(t: *Translation, node: Node.Index, truncate: bool, operand: Node.Index, ty: Type) Error!Value {
+        const tree = t.file.tree;
+        const main = tree.nodeMainToken(node);
+        const target = switch (ty) {
+            .int => |int| int,
+            else => return t.unsupportedAt(main, "'{s}' to '{s}'", .{ tree.tokenSlice(main), ty.name() }),
+        };
+        const x = try t.expression(operand);
+        const source: ?Int = switch (x.ty) {
+            .int => |int| int,
+            .comptime_int => null,
+            else => return t.unsupportedAt(main, "'{s}' of '{s}'", .{ tree.tokenSlice(main), x.ty.name() }),
+        };
+        if (truncate) return t.wrap(node, x.operand, target);
+        const kind = try std.fmt.allocPrint(t.file.arena, "{s} cast", .{target.name});
+        if (source == null or source.?.max > target.max)
+            try t.obligation(node, try t.call(.le, &.{ try t.ref(x.operand), try t.c.int(target.max) }), "{s} <= {d}", .{ t.text(operand), target.max }, kind);
+        if (source == null or source.?.min < target.min)
+            try t.obligation(node, try t.call(.le, &.{ try t.c.int(target.min), try t.ref(x.operand) }), "{s} >= {d}", .{ t.text(operand), target.min }, kind);
+        return .{ .operand = x.operand, .ty = ty };
+    }
+
+    /// The length of the slice or array `v`, if it is one.
+    fn length(t: *Translation, v: Value) Allocator.Error!?Value {
+        switch (v.ty) {
+            .slice => |slice| {
+                const len = try t.bind(.let, .many, "_", try t.call(.len, &.{ try t.refined(slice.elem.*), try t.ref(v.operand) }));
+                return .{ .operand = .{ .level = len }, .ty = .{ .int = usize_type } };
+            },
+            // Zig knows an array's length at compile time.
+            .array => |array| return .{ .operand = .{ .int = array.len }, .ty = .{ .int = usize_type } },
+            else => return null,
+        }
+    }
+
+    /// The read of the element that the `array_access` `node` names, given
+    /// the proofs that its index is in bounds.
+    fn read(t: *Translation, node: Node.Index) Error!struct { term: Term, elem: Type } {
+        const tree = t.file.tree;
+        const lhs, const rhs = tree.nodeData(node).node_and_node;
+        const base = try t.expression(lhs);
+        switch (base.ty) {
+            .slice, .array => {},
+            else => return t.unsupported(node),
+        }
+        const i = try t.expressionAs(rhs, .{ .int = usize_type }, .plain);
+        const kind = "index out of bounds";
+        const l = try t.hole(node, "{s} >= 0", .{t.text(rhs)}, kind);
+        switch (base.ty) {
+            .slice => |slice| {
+                const u = try t.hole(node, "{s} < {s}.len", .{ t.text(rhs), t.text(lhs) }, kind);
+                return .{ .term = try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, u }), .elem = slice.elem.* };
+            },
+            .array => |array| {
+                const u = try t.hole(node, "{s} < {d}", .{ t.text(rhs), array.len }, kind);
+                return .{ .term = try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, u }), .elem = array.elem.* };
+            },
+            else => unreachable,
+        }
+    }
+
+    /// The element that the `array_access` `node` names: its index must be
+    /// in bounds. Two reads are not known to be equal.
+    fn element(t: *Translation, node: Node.Index) Error!Value {
+        const r = try t.read(node);
+        return t.unpack(r.term, r.elem);
+    }
+
+    /// `target = rhs`, where the `array_access` `target` names an element
+    /// of a mutable slice: the index must be in bounds, as for a read. The
+    /// contents of slices are not modeled, which is sound because no two
+    /// reads are known to be equal.
+    fn store(t: *Translation, target: Node.Index, rhs: Node.Index) Error!void {
+        const tree = t.file.tree;
+        const lhs = tree.nodeData(target).node_and_node[0];
+        const base = try t.expression(lhs);
+        if (base.ty != .slice or !base.ty.slice.mutable) return t.unsupportedAt(tree.nodeMainToken(target), "assignment to an element of '{s}'", .{base.ty.name()});
+        const r = try t.read(target);
+        _ = try t.bind(.let, .zero, "_", r.term);
+        _ = try t.expressionAs(rhs, r.elem, .plain);
+    }
+
+    /// The slice `xs[a..b]` or `xs[a..]` of a slice: `a <= b <= xs.len`.
+    /// Its length is `b - a`.
+    fn sliceOf(t: *Translation, node: Node.Index) Error!Value {
+        const tree = t.file.tree;
+        const full = tree.fullSlice(node).?;
+        if (full.ast.sentinel != .none) return t.unsupported(node);
+        const base = try t.expression(full.ast.sliced);
+        if (base.ty != .slice) return t.unsupported(node);
+        const elem = try t.refined(base.ty.slice.elem.*);
+        const usize_ty: Type = .{ .int = usize_type };
+        const a = try t.expressionAs(full.ast.start, usize_ty, .plain);
+        const xs = t.text(full.ast.sliced);
+        const start = t.text(full.ast.start);
+        const kind = "index out of bounds";
+        const p = try t.hole(node, "{s} >= 0", .{start}, kind);
+        var b: Value = undefined;
+        var q: Term = undefined;
+        var r: Term = undefined;
+        if (full.ast.end.unwrap()) |end| {
+            b = try t.expressionAs(end, usize_ty, .plain);
+            q = try t.hole(node, "{s} <= {s}", .{ start, t.text(end) }, "slice start after end");
+            r = try t.hole(node, "{s} <= {s}.len", .{ t.text(end), xs }, kind);
+        } else {
+            b = (try t.length(base)).?;
+            q = try t.hole(node, "{s} <= {s}.len", .{ start, xs }, kind);
+            r = try t.hole(node, "{s}.len <= {s}.len", .{ xs, xs }, "internal");
+        }
+        const s: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.slice, &.{ elem, try t.ref(base.operand), try t.ref(a.operand), try t.ref(b.operand), p, q, r })) };
+        const ty = try t.coreType(base.ty);
+        _ = try t.bind(.let, .zero, "_", try t.call(.proof, &.{ ty, try t.sliceLength(elem, a.operand, b.operand), try t.ref(s) }));
+        const level = try t.bind(.let, .many, "_", try t.call(.value, &.{ ty, try t.sliceLength(elem, a.operand, b.operand), try t.ref(s) }));
+        return .{ .operand = .{ .level = level }, .ty = base.ty };
+    }
+
+    /// The property in the type of `slice(elem, s, a, b, ...)`, at the
+    /// current depth.
+    fn sliceLength(t: *Translation, elem: Term, a: Operand, b: Operand) Allocator.Error!Term {
+        const inner = t.depth() + 1;
+        const len = try t.call(.len, &.{ elem, try t.c.variable(0) });
+        const difference = try t.call(.sub, &.{ try t.refAt(b, inner), try t.refAt(a, inner) });
+        return t.c.lambda("t", try t.call(.Eq, &.{ try t.c.builtin(.Int), len, difference }));
+    }
+
+    /// `@memcpy(dst, src)` on slices: their lengths must be equal. The
+    /// contents are not modeled.
+    fn memcpy(t: *Translation, node: Node.Index, dst_node: Node.Index, src_node: Node.Index) Error!void {
+        const dst = try t.expression(dst_node);
+        const src = try t.expression(src_node);
+        const ok = dst.ty == .slice and dst.ty.slice.mutable and src.ty == .slice and src.ty.slice.elem.coerces(dst.ty.slice.elem.*);
+        if (!ok) return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'@memcpy' of '{s}' to '{s}'", .{ src.ty.name(), dst.ty.name() });
+        const dst_len = (try t.length(dst)).?;
+        const src_len = (try t.length(src)).?;
+        const goal = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(dst_len.operand), try t.ref(src_len.operand) });
+        try t.obligation(node, goal, "{s}.len == {s}.len", .{ t.text(dst_node), t.text(src_node) }, "@memcpy lengths");
+    }
+
+    /// Whether the callee `node` is `std.debug.assert`, or `assert` where
+    /// the file declares `const assert = std.debug.assert;`.
+    fn isAssert(t: *Translation, node: Node.Index) bool {
+        const tree = t.file.tree;
+        const full_name = "std.debug.assert";
+        switch (tree.nodeTag(node)) {
+            .field_access => return std.mem.eql(u8, t.text(node), full_name) and t.localIndex("std") == null,
+            .identifier => {
+                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                if (!std.mem.eql(u8, name, "assert") or t.localIndex(name) != null) return false;
+                for (tree.rootDecls()) |member| {
+                    const decl = tree.fullVarDecl(member) orelse continue;
+                    if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
+                    const init = decl.ast.init_node.unwrap() orelse return false;
+                    return tree.tokenTag(decl.ast.mut_token) == .keyword_const and std.mem.eql(u8, t.text(init), full_name);
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn peerCoerces(v: Value, to: Type) bool {
+        return if (v.ty == .comptime_int) v.coerces(to) else v.ty.coerces(to);
+    }
+
+    /// `absurd(motive, h)`, where the hole `h` claims that the path is
+    /// impossible.
+    fn absurdAt(t: *Translation, token: Ast.TokenIndex, motive: Term, claim: []const u8, kind: []const u8) Allocator.Error!Term {
+        return t.call(.absurd, &.{ motive, try t.holeAt(token, "{s}", .{claim}, kind) });
+    }
+
+    /// `unreachable` at `token`, as a value of type `motive`.
+    fn impossible(t: *Translation, token: Ast.TokenIndex, motive: Term) Allocator.Error!Term {
+        return t.absurdAt(token, motive, "this path is impossible", "unreachable");
     }
 
     /// The type of the arithmetic `a op b` by Zig's peer type resolution:
-    /// an integer, `comptime_int` or float type.
-    fn peer(t: *Translation, node: Node.Index, a: Type, b: Type) Error!Type {
-        const ty = if (a.coerces(b)) b else if (b.coerces(a)) a else return t.mismatch(node, a, b);
+    /// an integer, `comptime_int` or float type. A `comptime_int` coerces
+    /// to an integer type only if it fits; a value of an integer type known
+    /// at compile time, such as an array's length, keeps its type.
+    fn peer(t: *Translation, node: Node.Index, a: Value, b: Value) Error!Type {
+        const ty = if (peerCoerces(a, b.ty)) b.ty else if (peerCoerces(b, a.ty)) a.ty else return t.mismatch(node, a.ty, b.ty);
         return switch (ty) {
             .int, .comptime_int, .float => ty,
-            .bool, .slice, .array, .void, .enumeration => t.mismatch(node, a, b),
+            .bool, .slice, .array, .void, .enumeration => t.mismatch(node, a.ty, b.ty),
         };
     }
 

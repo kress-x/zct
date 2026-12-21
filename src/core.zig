@@ -31,12 +31,36 @@ pub const Builtin = enum {
     /// bounds as a refinement, and no rule reduces it. Provisional name, as
     /// are the names of the refinement's fields.
     div,
+    /// `floorDiv(x, d, q)` is `x` divided by `d`, rounded toward negative
+    /// infinity, for any sign of `x`, given a proof `q` of `0 < d`. Its type
+    /// gives only the `floor` and `ceil` bounds of `div`. Wrapping arithmetic
+    /// and `>>` use it. Provisional name.
+    floorDiv,
+    /// `divTrunc`, `divFloor`, `shl` and `shr` take two integers and are
+    /// opaque: no rule reduces them and their type says nothing about the
+    /// result, so the checker knows only that equal arguments give equal
+    /// results. Signed division and shifts by a run-time amount use them
+    /// under `fit`. Provisional names.
+    divTrunc,
+    divFloor,
+    shl,
+    shr,
+    /// `fit(lo, hi, v)` is some integer between `lo` and `hi`, or proof that
+    /// the range is empty. It is not claimed equal to `v`, so it needs no
+    /// precondition; `v` only keeps equal computations equal. It gives a
+    /// result whose range zct knows but whose value it does not model, such
+    /// as signed division. Provisional name, as are the names of its fields
+    /// and variants.
+    fit,
     /// `Float(bits)` is the type of Zig's `f32` or `f64`, by its number of
-    /// bits. Floats are opaque: `fadd` and `fdiv` take the number of bits
-    /// and two floats, and no rule reduces them, so the checker knows only
-    /// that equal arguments give equal results. Provisional names.
+    /// bits. Floats are opaque: `fadd`, `fsub`, `fmul` and `fdiv` take the
+    /// number of bits and two floats, and no rule reduces them, so the
+    /// checker knows only that equal arguments give equal results.
+    /// Provisional names.
     Float,
     fadd,
+    fsub,
+    fmul,
     fdiv,
     le,
     lt,
@@ -55,7 +79,16 @@ pub const Builtin = enum {
     SliceConst,
     len,
     at,
+    /// `slice(T, s, a, b, p, q, r)` is `s[a..b]`, given proofs `p` of
+    /// `0 <= a`, `q` of `a <= b` and `r` of `b <= len(T, s)`. Its type says
+    /// that the result's length is `b - a`; its contents are not modeled.
+    /// Provisional name.
+    slice,
     Array,
+    /// `atArray(n, T, a, i, l, u)` reads element `i` of an array of `n`
+    /// elements, given proofs `l` of `0 <= i` and `u` of `i < n`. Provisional
+    /// name.
+    atArray,
     Ptr,
     PtrConst,
     Bool,

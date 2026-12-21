@@ -1,0 +1,11 @@
+//! A shift amount must be less than the width of the shifted type. Zig
+//! rejects this file, since the amount of a runtime shift must have the
+//! type `u3` for a `u8`; zct reports the same mistake as an obligation it
+//! cannot prove. Provisional name.
+//@ check
+const std = @import("std");
+
+fn shift(a: u8, b: u8) u8 {
+    // expect: 10:14: error: cannot prove b < 8 (shift amount)
+    return a << b;
+}

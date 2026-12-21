@@ -158,6 +158,25 @@ test "unrelated facts do not make the procedure give up" {
     try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 2, .cases = 1 }));
 }
 
+test "a goal with no atoms is proven by facts that contradict each other, through other facts too" {
+    // `Empty` is the goal on a path that must be impossible.
+    try expectProven("(x: Int) -> le(x, 0) -> le(1, x) -> Empty");
+    try expectProven("(x: Int) -> (y: Int) -> le(x, y) -> le(y, 0) -> le(1, x) -> Empty");
+    try expectUnproven("(x: Int) -> (y: Int) -> le(x, y) -> le(y, 0) -> Empty");
+    try expectUnproven("Empty");
+}
+
+test "a goal with no atoms tries each group of connected facts alone" {
+    // The group of y and z has three constraints, past the limit, and the
+    // group of x refutes itself.
+    const source =
+        \\(x: Int) -> (y: Int) -> (z: Int) ->
+        \\le(y, z) -> le(z, y) -> lt(y, add(z, 5)) -> le(x, 0) -> le(1, x) -> Empty
+    ;
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 2 }));
+    try std.testing.expectError(error.GaveUp, prove("(y: Int) -> (z: Int) -> le(y, z) -> le(z, y) -> lt(y, add(z, 5)) -> Empty", .{ .constraints = 2 }));
+}
+
 test "too many related facts make the procedure give up" {
     const source = "(a: Int) -> (b: Int) -> (c: Int) -> (d: Int) -> le(a, b) -> le(b, c) -> le(c, d) -> le(a, d)";
     try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 4 }));

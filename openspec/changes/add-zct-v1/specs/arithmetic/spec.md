@@ -36,11 +36,15 @@ When the procedure stops at its size limit, the obligation SHALL be reported as 
 - **THEN** zct reports an error at the operation, saying the arithmetic procedure gave up
 
 ### Requirement: Only related facts are used
-The procedure SHALL receive only the facts that share a variable with the obligation, directly or through other facts, so unrelated facts in scope do not slow it down or make it give up.
+The procedure SHALL receive only the facts that share a variable with the obligation, directly or through other facts, so unrelated facts in scope do not slow it down or make it give up. An obligation with no variables, such as a path that must be impossible, SHALL be tried against each group of facts that share variables, directly or through other facts, one group at a time.
 
 #### Scenario: Unrelated facts in a long function
 - **WHEN** a function has many facts about variables that never meet the variables of an obligation
 - **THEN** zct proves or rejects that obligation exactly as it would without those facts
+
+#### Scenario: Impossible path
+- **WHEN** `unreachable` stands on a path whose facts contradict each other, and the function has many facts about other variables
+- **THEN** zct proves the path impossible exactly as it would without those other facts
 
 ### Requirement: Disjunctions split into cases
 Facts and goals that are disjunctions SHALL be split into cases up to a fixed limit. Past the limit, the obligation SHALL be reported as an error saying the procedure gave up.
