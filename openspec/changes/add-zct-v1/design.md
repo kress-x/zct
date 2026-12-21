@@ -154,7 +154,7 @@ Claude's call, accepted by Chris on the condition that M5 compares the two ("if 
 
 ### D7. Arithmetic procedure
 
-Fourier-Motzkin elimination over the rationals, with `a < b` read as `a + 1 <= b`: if the facts plus the negated goal have no rational solution, they have no integer solution, so a proof is sound. Atoms are variables, `len(xs)` and any non-linear subterm. Conjunctions split; disjunctions split into cases up to a fixed limit.
+Fourier-Motzkin elimination over the rationals, with `a < b` read as `a + 1 <= b`: if the facts plus the negated goal have no rational solution, they have no integer solution, so a proof is sound. A constraint whose coefficients share a factor is divided by it, with its bound rounded down, which is sound because atoms are integers and keeps coefficients small. Atoms are variables, `len(xs)` and any non-linear subterm. Conjunctions split; disjunctions split into cases up to a fixed limit.
 
 Fourier-Motzkin can grow exponentially, so the procedure gets only facts connected to the goal through shared variables, and stops at a fixed constraint limit. Stopping is an error, never a pass.
 
@@ -244,4 +244,4 @@ Claude picked these names, and none is settled until Chris chooses it, the `//@`
 - Concepts: ghost code, spec function, lemma, resource, trust gap, ownership gap, the `deinit` convention.
 - Change `add-zct-v1` and the capabilities `annotations`, `contracts`, `zig-subset`, `arithmetic`, `proofs`, `laws-digest`, `ownership`, `diagnostics`, `cli`, `check-speed`, `evaluator-comparison`.
 - Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, and the `// expect:` comment format.
-- Inside the core, which users meet only in messages: the file `src/syntax.zig` and the printed syntax it reads, such as `switch (s, |x| M) { ... }` with its motive; every built-in name in `core.Builtin`, such as `refine`, `PtrConst` and `absurd`; the variant names `none`, `some`, `err` and `ok`; the multiplicity prefixes `0` and `1`, as in `(1 x: A) -> B`, `let 0 x = v; body` and `switch (1 s, |x| M)`; the type `Multiplicity`; and the errors `NoSuchField` and `MultiplicityMismatch`.
+- Inside the core, which users meet only in messages: the file `src/syntax.zig` and the printed syntax it reads, such as `switch (s, |x| M) { ... }` with its motive; every built-in name in `core.Builtin`, such as `refine`, `PtrConst` and `absurd`; the variant names `none`, `some`, `err` and `ok`; the multiplicity prefixes `0` and `1`, as in `(1 x: A) -> B`, `let 0 x = v; body` and `switch (1 s, |x| M)`; the type `Multiplicity`; the file `src/arith.zig` and its `Limits` and `Verdict`; and the errors `NoSuchField`, `MultiplicityMismatch` and `GaveUp`.

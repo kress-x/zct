@@ -1,0 +1,221 @@
+//! The arithmetic procedure (design D7 and the arithmetic spec): it proves
+//! goals in linear integer arithmetic from the facts in scope, treats
+//! non-linear terms as atoms, uses only facts related to the goal, and gives
+//! up, as an error, past its limits.
+
+const std = @import("std");
+const zct = @import("zct");
+const Core = zct.core.Core;
+const Value = zct.normalize.Value;
+const Limits = zct.arith.Limits;
+
+/// Asks the procedure whether the parameter types of the function type
+/// `source`, the facts in scope, prove its result type. Parameters such as
+/// `(x: Int)` only bring variables into scope. The result type must not be
+/// a function type, which would read as more parameters.
+fn prove(source: []const u8, limits: Limits) zct.arith.Error!zct.arith.Verdict {
+    return proveWith(std.testing.allocator, source, limits);
+}
+
+/// `prove`, with `gpa` for the procedure's own data.
+fn proveWith(gpa: std.mem.Allocator, source: []const u8, limits: Limits) zct.arith.Error!zct.arith.Verdict {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const term = zct.syntax.parse(&c, source) catch unreachable;
+    _ = zct.check.infer(&c, .empty, term) catch unreachable;
+    var ty = try zct.normalize.eval(&c, null, term);
+    var facts: std.ArrayList(*const Value) = .empty;
+    var depth: u32 = 0;
+    while (ty.* == .pi) : (depth += 1) {
+        try facts.append(arena.allocator(), ty.pi.domain);
+        ty = try zct.normalize.instantiate(&c, ty.pi.codomain, try zct.normalize.variable(&c, depth));
+    }
+    return zct.arith.prove(&c, gpa, depth, facts.items, ty, limits);
+}
+
+fn expectProven(source: []const u8) !void {
+    try std.testing.expectEqual(.proven, try prove(source, .{}));
+}
+
+fn expectUnproven(source: []const u8) !void {
+    try std.testing.expectEqual(.unproven, try prove(source, .{}));
+}
+
+test "a chain of linear facts proves a goal, and a broken chain does not" {
+    try expectProven("(i: Int) -> (j: Int) -> (xs: Slice(Int)) -> lt(i, j) -> le(j, len(Int, xs)) -> lt(i, len(Int, xs))");
+    try expectUnproven("(i: Int) -> (j: Int) -> (xs: Slice(Int)) -> lt(i, j) -> lt(i, len(Int, xs))");
+    try expectUnproven("(i: Int) -> (j: Int) -> (xs: Slice(Int)) -> lt(i, j) -> le(len(Int, xs), j) -> lt(i, len(Int, xs))");
+}
+
+test "a goal that holds for every value needs no fact" {
+    try expectProven("(x: Int) -> le(add(x, 1), add(x, 2))");
+    try expectUnproven("(x: Int) -> le(add(x, 2), add(x, 1))");
+}
+
+test "a < b is read as a + 1 <= b" {
+    try expectProven("(x: Int) -> (y: Int) -> lt(x, y) -> le(add(x, 1), y)");
+    try expectProven("(x: Int) -> (y: Int) -> le(add(x, 1), y) -> lt(x, y)");
+    try expectUnproven("(x: Int) -> (y: Int) -> le(x, y) -> lt(x, y)");
+}
+
+test "facts whose only solutions are fractions prove a goal on the same atoms" {
+    // 2x = 1 has no integer solution.
+    try expectProven("(x: Int) -> le(1, mul(2, x)) -> le(mul(2, x), 1) -> le(5, x)");
+    try expectUnproven("(x: Int) -> le(0, mul(2, x)) -> le(mul(2, x), 1) -> le(5, x)");
+}
+
+test "a product of two non-literals is one atom, and a product with a literal is linear" {
+    try expectProven("(a: Int) -> (b: Int) -> le(mul(a, b), 100) -> le(add(mul(a, b), 1), 101)");
+    try expectUnproven("(a: Int) -> (b: Int) -> le(mul(a, b), 100) -> le(add(mul(a, b), 1), 100)");
+    try expectUnproven("(a: Int) -> (b: Int) -> le(a, 10) -> le(b, 10) -> le(mul(a, b), 100)");
+    try expectProven("(a: Int) -> le(a, 10) -> le(mul(3, a), 30)");
+    try expectProven("(a: Int) -> le(a, 10) -> le(mul(a, 3), 30)");
+    try expectUnproven("(a: Int) -> le(a, 10) -> le(mul(3, a), 29)");
+    try expectProven("(a: Int) -> (b: Int) -> le(a, b) -> le(sub(a, b), 0)");
+}
+
+test "an equality on Int holds in both directions, as a fact and as a goal" {
+    try expectProven("(x: Int) -> (y: Int) -> Eq(Int, x, y) -> le(y, x)");
+    try expectProven("(x: Int) -> le(x, 3) -> le(3, x) -> Eq(Int, x, 3)");
+    try expectUnproven("(x: Int) -> le(x, 3) -> Eq(Int, x, 3)");
+}
+
+test "a fact that is a disjunction is split into cases" {
+    try expectProven("(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> (Eq(Int, x, 0) -> Empty) -> le(2, x)");
+    try expectUnproven("(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> le(2, x)");
+}
+
+test "a goal that is a disjunction is proven when the cases cover every value" {
+    try expectProven("(x: Int) -> union(enum) { low: le(x, 0), high: le(1, x) }");
+    try expectUnproven("(x: Int) -> union(enum) { low: le(x, 0), high: le(2, x) }");
+}
+
+test "a record of comparisons is a conjunction, as a fact and as a goal" {
+    try expectProven("(x: Int) -> struct { lo: le(0, x), hi: le(x, 5) } -> le(x, 5)");
+    try expectProven("(x: Int) -> le(0, x) -> le(x, 5) -> struct { lo: le(0, x), hi: le(x, 9) }");
+    try expectUnproven("(x: Int) -> le(0, x) -> le(x, 5) -> struct { lo: le(0, x), hi: le(x, 4) }");
+}
+
+test "a function into Empty is a negation, and a function into anything else tells nothing" {
+    try expectProven("(x: Int) -> (le(x, 0) -> Empty) -> le(1, x)");
+    try expectUnproven("(x: Int) -> (le(x, 0) -> Int) -> le(1, x)");
+    try expectUnproven("(x: Int) -> (le(x, 0) -> Bool) -> le(1, x)");
+}
+
+test "an equality at a type other than Int tells nothing" {
+    try expectUnproven("(p: Bool) -> (q: Bool) -> Eq(Bool, p, q) -> Eq(Bool, q, p)");
+}
+
+test "a sum with a variant that proves nothing tells nothing" {
+    try expectUnproven("(x: Int) -> Option(le(x, 0)) -> le(x, 0)");
+    try expectUnproven("(x: Int) -> union(enum) { small: le(x, 0), other: Int } -> le(x, 0)");
+}
+
+test "only facts that share an atom with the goal, directly or through other facts, take part" {
+    // Contradictory facts prove any goal they are related to, and no other.
+    try expectProven("(i: Int) -> (y: Int) -> (z: Int) -> lt(y, z) -> lt(z, y) -> le(i, y) -> le(i, 0)");
+    try expectUnproven("(i: Int) -> (y: Int) -> (z: Int) -> lt(y, z) -> lt(z, y) -> le(i, 0)");
+}
+
+test "unrelated facts do not make the procedure give up" {
+    const source =
+        \\(i: Int) -> (j: Int) -> (y: Int) -> (z: Int) ->
+        \\le(y, z) -> le(z, y) -> lt(y, add(z, 5)) -> le(0, y) ->
+        \\union(enum) { low: le(y, 0), high: le(1, y) } ->
+        \\le(i, j) -> le(i, j)
+    ;
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 2, .cases = 1 }));
+}
+
+test "too many related facts make the procedure give up" {
+    const source = "(a: Int) -> (b: Int) -> (c: Int) -> (d: Int) -> le(a, b) -> le(b, c) -> le(c, d) -> le(a, d)";
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 4 }));
+    try std.testing.expectError(error.GaveUp, prove(source, .{ .constraints = 3 }));
+}
+
+test "the procedure gives up when elimination would outgrow the constraint limit" {
+    // Six constraints, with the negated goal y >= 20. Eliminating either x
+    // or y first combines two upper bounds with three lower bounds into
+    // seven constraints.
+    const source =
+        \\(x: Int) -> (y: Int) ->
+        \\le(add(x, y), 10) -> le(sub(x, y), 10) -> le(sub(y, x), 10) ->
+        \\le(0, add(add(x, y), 10)) -> le(0, x) ->
+        \\lt(y, 20)
+    ;
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 7 }));
+    try std.testing.expectError(error.GaveUp, prove(source, .{ .constraints = 6 }));
+}
+
+test "each elimination step takes the atom that leaves the fewest constraints" {
+    // Six constraints. Eliminating x first would leave nine; y, then z,
+    // then x never leave more than five.
+    const source =
+        \\(x: Int) -> (y: Int) -> (z: Int) ->
+        \\le(x, add(y, 3)) -> le(x, add(z, 4)) -> le(x, 10) -> le(1, x) -> le(2, x) ->
+        \\lt(x, 11)
+    ;
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 6 }));
+}
+
+test "eliminating an atom scales each constraint by the other's coefficient" {
+    // 2x <= 3y <= 6, so x <= 3, and x = 3, y = 2 is a solution.
+    try expectProven("(x: Int) -> (y: Int) -> le(mul(2, x), mul(3, y)) -> le(y, 2) -> le(x, 3)");
+    try expectUnproven("(x: Int) -> (y: Int) -> le(mul(2, x), mul(3, y)) -> le(y, 2) -> le(x, 2)");
+}
+
+test "eliminating an atom divides by the common factor of its two coefficients" {
+    // Multiplying each constraint by the other's coefficient of y, 3^20,
+    // would take the coefficients of x past 2^127.
+    try expectProven(
+        \\(x: Int) -> (y: Int) ->
+        \\le(mul(1267650600228229401496703205376, x), mul(3486784401, y)) ->
+        \\lt(mul(3486784401, y), mul(1267650600228229401496703205376, x)) ->
+        \\le(x, 0)
+    );
+}
+
+test "a fact that cannot hold proves its goal without splitting the other facts" {
+    // Splitting the 16 disjunctions first would make 65536 cases, which
+    // need more memory than the procedure gets here.
+    const split = "union(enum) { a: le(i, 0), b: le(1, i) } -> ";
+    const source = comptime blk: {
+        var s: []const u8 = "(i: Int) -> ";
+        for (0..16) |_| s = s ++ split;
+        break :blk s ++ "struct { a: le(i, 0), b: Empty } -> le(i, 5)";
+    };
+    const buffer = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(buffer);
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    try std.testing.expectEqual(.proven, try proveWith(fixed.allocator(), source, .{}));
+}
+
+test "the procedure gives up past the disjunction limit" {
+    const source = "(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> (Eq(Int, x, 0) -> Empty) -> le(2, x)";
+    // Both facts split in two: x != 0 is x < 0 or x > 0.
+    try std.testing.expectEqual(.proven, try prove(source, .{ .cases = 4 }));
+    try std.testing.expectError(error.GaveUp, prove(source, .{ .cases = 3 }));
+}
+
+/// The largest i128, 2^127 - 1.
+const max = "170141183460469231731687303715884105727";
+
+test "the procedure gives up when a number outgrows 128 bits" {
+    // Wrapping around would prove the goal in each of these: while reading
+    // a term,
+    try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(0, add(add(x, " ++ max ++ "), " ++ max ++ ")) -> le(2, x)", .{}));
+    try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(sub(sub(x, " ++ max ++ "), 1), 0) -> lt(x, 0)", .{}));
+    try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(mul(" ++ max ++ ", mul(2, x)), 0) -> le(0, x)", .{}));
+    // and while eliminating x, which adds max * y to max * y in the first,
+    // and the bound max to max in the second.
+    const coefficient = "(x: Int) -> (y: Int) -> le(add(x, mul({0s}, y)), 0) -> le(mul({0s}, y), x) -> le(0, add(y, 1)) -> le(0, add(y, 2)) -> le(0, y)";
+    const bound = "(x: Int) -> le(x, {0s}) -> lt(x, sub(0, {0s}))";
+    try std.testing.expectError(error.GaveUp, prove(std.fmt.comptimePrint(coefficient, .{max}), .{}));
+    try std.testing.expectError(error.GaveUp, prove(std.fmt.comptimePrint(bound, .{max}), .{}));
+    // With small numbers they stay unproven: y = -1 and x = 0 are solutions.
+    try expectUnproven(std.fmt.comptimePrint(coefficient, .{"3"}));
+    try expectUnproven(std.fmt.comptimePrint(bound, .{"3"}));
+    // A coefficient of -2^127 alone has a common factor of 2^127.
+    try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(sub(sub(0, mul(" ++ max ++ ", x)), x), 0) -> le(0, x)", .{}));
+}
