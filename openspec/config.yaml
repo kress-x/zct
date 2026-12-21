@@ -1,0 +1,21 @@
+schema: spec-driven
+
+context: |
+  zig-comment-types is a private project of kxress. Its repository stays private, and code ported from projects without a license, such as abstract-algorithm, optlam, HVM4 and the Interaction Calculus, keeps a comment naming its source.
+  Zig is pinned to 0.17.1 in mise.toml. Its std.zig.Ast API differs from 0.16.0, so check API claims against 0.17.1.
+  Chris set three conditions: the syntax must be as Zig-like and pragmatic as Zig itself; checking must be fast, which `zig build bench` measures against a one-second budget; and the checker's normalizer must be compared with an interaction-net evaluator before v1 is done.
+  It must run on macOS and Linux. Windows is optional. It depends on nothing beyond the Zig standard library.
+
+rules:
+  proposal:
+    - List every capability whose behavior changes. Behavior is written only in specs.
+  design:
+    - Record the design of internals here, not in a documentation file.
+    - Mark each choice that Chris did not make as "Claude's call", and each claim that no test or measurement backs with ⚠️.
+  tasks:
+    - End each milestone with its tests passing. From M2 on, it also ends with `zig build bench` within its budget.
+
+operations:
+  apply:
+    guidance:
+      - Commit and push each finished task, with the kxress identity.

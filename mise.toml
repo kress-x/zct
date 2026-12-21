@@ -1,0 +1,15 @@
+# Tool versions for local work. Run `mise install` to install them.
+[tools]
+zig = "0.17.1"
+# The OpenSpec CLI that the openspec-* skills run.
+node = "24.23.0"
+"npm:@fission-ai/openspec" = "2.3.0"
+
+[tasks.ci]
+description = "Run the checks of the project: OpenSpec validation, and the Zig tests once build.zig exists"
+shell = "bash -c"
+env = { OPENSPEC_NO_UPDATE_CHECK = "1" }
+run = [
+  "openspec validate --all --strict",
+  "if [ -f build.zig ]; then zig build test; fi",
+]
