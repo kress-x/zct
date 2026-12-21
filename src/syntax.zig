@@ -38,11 +38,12 @@ const Parser = struct {
     fn term(p: *Parser) Error!Term {
         const c = p.core;
         if (p.eat("let")) {
+            const q = p.multiplicity();
             const name = try p.ident();
             try p.expect("=");
             const value = try p.term();
             try p.expect(";");
-            return c.let(name, value, try p.under(name));
+            return c.let(q, name, value, try p.under(name));
         }
         if (p.eat("|")) {
             const name = try p.ident();
@@ -60,19 +61,20 @@ const Parser = struct {
         }
         const start = p.pos;
         if (p.eat("(")) {
+            const q = p.multiplicity();
             if (p.maybeIdent()) |name| {
                 if (p.eat(":")) {
                     const domain = try p.term();
                     try p.expect(")");
                     try p.expect("->");
-                    return c.pi(name, domain, try p.under(name));
+                    return c.pi(q, name, domain, try p.under(name));
                 }
             }
             p.pos = start;
         }
         const left = try p.application();
         // Nothing can refer to the binder of `A -> B`.
-        if (p.eat("->")) return c.pi("", left, try p.under(""));
+        if (p.eat("->")) return c.pi(.many, "", left, try p.under(""));
         return left;
     }
 
@@ -157,6 +159,7 @@ const Parser = struct {
         }
         if (p.eat("switch")) {
             try p.expect("(");
+            const q = p.multiplicity();
             const scrutinee = try p.term();
             try p.expect(",");
             try p.expect("|");
@@ -165,7 +168,7 @@ const Parser = struct {
             const motive = try p.under(motive_name);
             try p.expect(")");
             try p.expect("{");
-            return c.match(scrutinee, motive_name, motive, try p.list(core.Branch, branch));
+            return c.match(q, scrutinee, motive_name, motive, try p.list(core.Branch, branch));
         }
         if (try p.integer()) |n| return c.int(n);
         const name = try p.ident();
@@ -223,6 +226,20 @@ const Parser = struct {
             try p.expect("|");
         }
         return .{ .name = name, .binder = binder, .body = try p.under(binder) };
+    }
+
+    /// The multiplicity `0` or `1` before a binder or scrutinee, or `many`
+    /// when there is none. A `0` or `1` followed by `,` is a literal
+    /// scrutinee instead.
+    fn multiplicity(p: *Parser) core.Multiplicity {
+        const start = p.pos;
+        const q: core.Multiplicity = if (p.eat("0")) .zero else if (p.eat("1")) .one else return .many;
+        p.skipSpace();
+        if (p.pos < p.src.len and p.src[p.pos] == ',') {
+            p.pos = start;
+            return .many;
+        }
+        return q;
     }
 
     /// A decimal literal, with an optional `-`, if the text continues with one.

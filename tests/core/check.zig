@@ -21,7 +21,7 @@ fn expectRejected(c: *Core, t: Term, expected: zct.check.Error) !void {
 
 fn idType(c: *Core) !Term {
     // (A: Type) -> (x: A) -> A
-    return c.pi("A", try c.sort(.type0), try c.pi("x", try c.variable(0), try c.variable(1)));
+    return c.pi(.many, "A", try c.sort(.type0), try c.pi(.many, "x", try c.variable(0), try c.variable(1)));
 }
 
 test "the polymorphic identity is accepted, and its type is in Type1" {
@@ -35,11 +35,11 @@ test "the polymorphic identity is accepted, and its type is in Type1" {
 
 /// (A: Type) -> (B: Type) -> (C: Type) -> (B -> C) -> (A -> B) -> A -> C
 fn composeType(c: *Core) !Term {
-    const b_to_c = try c.pi("b", try c.variable(1), try c.variable(1)); // under A, B, C
-    const a_to_b = try c.pi("a", try c.variable(3), try c.variable(3)); // under A, B, C, g
-    const a_to_c = try c.pi("x", try c.variable(4), try c.variable(3)); // under A, B, C, g, f
-    const sig = try c.pi("g", b_to_c, try c.pi("f", a_to_b, a_to_c));
-    return c.pi("A", try c.sort(.type0), try c.pi("B", try c.sort(.type0), try c.pi("C", try c.sort(.type0), sig)));
+    const b_to_c = try c.pi(.many, "b", try c.variable(1), try c.variable(1)); // under A, B, C
+    const a_to_b = try c.pi(.many, "a", try c.variable(3), try c.variable(3)); // under A, B, C, g
+    const a_to_c = try c.pi(.many, "x", try c.variable(4), try c.variable(3)); // under A, B, C, g, f
+    const sig = try c.pi(.many, "g", b_to_c, try c.pi(.many, "f", a_to_b, a_to_c));
+    return c.pi(.many, "A", try c.sort(.type0), try c.pi(.many, "B", try c.sort(.type0), try c.pi(.many, "C", try c.sort(.type0), sig)));
 }
 
 /// |A| |B| |C| |g| |f| |x| body, where body sees g as 2, f as 1 and x as 0.
@@ -74,15 +74,15 @@ test "Type is in Type1, not in Type, and Type1 has no type" {
 
 /// (X -> Type) -> Type, with X the variable at `x`.
 fn powerPower(c: *Core, x: u32) !Term {
-    return c.pi("p", try c.pi("y", try c.variable(x), try c.sort(.type0)), try c.sort(.type0));
+    return c.pi(.many, "p", try c.pi(.many, "y", try c.variable(x), try c.sort(.type0)), try c.sort(.type0));
 }
 
 /// Hurkens' universe from his simplification of Girard's paradox:
 /// (X: Type) -> (((X -> Type) -> Type) -> X) -> (X -> Type) -> Type.
 /// The paradox needs it in Type, so that it can be applied to itself.
 fn universe(c: *Core) !Term {
-    const tau = try c.pi("h", try powerPower(c, 0), try c.variable(1));
-    return c.pi("X", try c.sort(.type0), try c.pi("tau", tau, try powerPower(c, 1)));
+    const tau = try c.pi(.many, "h", try powerPower(c, 0), try c.variable(1));
+    return c.pi(.many, "X", try c.sort(.type0), try c.pi(.many, "tau", tau, try powerPower(c, 1)));
 }
 
 test "Hurkens' universe is in Type1 only" {
@@ -100,26 +100,26 @@ test "the paradox's step that applies the universe to itself is rejected, while 
     const u = try universe(&c);
 
     // @as((Y: Type) -> U -> ((((Y -> Type) -> Type) -> Y) -> (Y -> Type) -> Type), |Y| |t| t(Y))
-    const at_y = try c.pi("tau", try c.pi("h", try powerPower(&c, 1), try c.variable(2)), try powerPower(&c, 2));
+    const at_y = try c.pi(.many, "tau", try c.pi(.many, "h", try powerPower(&c, 1), try c.variable(2)), try powerPower(&c, 2));
     const small = try c.lambda("Y", try c.lambda("t", try c.app(try c.variable(0), try c.variable(1))));
     try expectType(
         &c,
-        try c.ann(small, try c.pi("Y", try c.sort(.type0), try c.pi("t", u, at_y))),
+        try c.ann(small, try c.pi(.many, "Y", try c.sort(.type0), try c.pi(.many, "t", u, at_y))),
         "(Y: Type) -> ((X: Type) -> (((X -> Type) -> Type) -> X) -> (X -> Type) -> Type) -> (((Y -> Type) -> Type) -> Y) -> (Y -> Type) -> Type",
     );
 
     // @as(U -> (((U -> Type) -> Type) -> U) -> (U -> Type) -> Type, |t| t(U))
-    const pp_u = try c.pi("p", try c.pi("y", u, try c.sort(.type0)), try c.sort(.type0));
-    const at_u = try c.pi("tau", try c.pi("h", pp_u, u), pp_u);
+    const pp_u = try c.pi(.many, "p", try c.pi(.many, "y", u, try c.sort(.type0)), try c.sort(.type0));
+    const at_u = try c.pi(.many, "tau", try c.pi(.many, "h", pp_u, u), pp_u);
     const self = try c.lambda("t", try c.app(try c.variable(0), u));
-    try expectRejected(&c, try c.ann(self, try c.pi("t", u, at_u)), error.TypeMismatch);
+    try expectRejected(&c, try c.ann(self, try c.pi(.many, "t", u, at_u)), error.TypeMismatch);
 }
 
 /// (A: Type) -> (B: Type) -> (A -> A) -> expected, with `expected` under A, B and f.
 fn takesEndo(c: *Core, expected: Term) !Term {
-    const a_to_a = try c.pi("a", try c.variable(1), try c.variable(2));
+    const a_to_a = try c.pi(.many, "a", try c.variable(1), try c.variable(2));
     const t = try c.sort(.type0);
-    return c.pi("A", t, try c.pi("B", t, try c.pi("f", a_to_a, expected)));
+    return c.pi(.many, "A", t, try c.pi(.many, "B", t, try c.pi(.many, "f", a_to_a, expected)));
 }
 
 /// (F: Type -> Type) -> (A: Type) -> (B: Type) -> F(A) -> expected, with
@@ -127,8 +127,8 @@ fn takesEndo(c: *Core, expected: Term) !Term {
 fn takesApplied(c: *Core, expected: Term) !Term {
     const t = try c.sort(.type0);
     const f_of_a = try c.app(try c.variable(2), try c.variable(1));
-    const sig = try c.pi("A", t, try c.pi("B", t, try c.pi("x", f_of_a, expected)));
-    return c.pi("F", try c.pi("t", t, t), sig);
+    const sig = try c.pi(.many, "A", t, try c.pi(.many, "B", t, try c.pi(.many, "x", f_of_a, expected)));
+    return c.pi(.many, "F", try c.pi(.many, "t", t, t), sig);
 }
 
 /// |names...| x, returning the innermost binder; `names` run outermost first.
@@ -145,9 +145,9 @@ test "types are equal only when their domains and arguments are" {
     var c: Core = .init(arena.allocator());
 
     const f = try returnLast(&c, &.{ "A", "B", "f" });
-    const b_to_a = try c.pi("b", try c.variable(1), try c.variable(3));
+    const b_to_a = try c.pi(.many, "b", try c.variable(1), try c.variable(3));
     try expectRejected(&c, try c.ann(f, try takesEndo(&c, b_to_a)), error.TypeMismatch);
-    const a_to_a = try c.pi("b", try c.variable(2), try c.variable(3));
+    const a_to_a = try c.pi(.many, "b", try c.variable(2), try c.variable(3));
     try expectType(&c, try c.ann(f, try takesEndo(&c, a_to_a)), "(A: Type) -> Type -> (A -> A) -> A -> A");
 
     const x = try returnLast(&c, &.{ "F", "A", "B", "x" });
@@ -162,9 +162,9 @@ test "a let's value is known in the types after it" {
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
     // let A = Type; @as(A -> A, |x| x)
-    const a_to_a = try c.pi("y", try c.variable(0), try c.variable(1));
+    const a_to_a = try c.pi(.many, "y", try c.variable(0), try c.variable(1));
     const body = try c.ann(try c.lambda("x", try c.variable(0)), a_to_a);
-    try expectType(&c, try c.let("A", try c.sort(.type0), body), "Type -> Type");
+    try expectType(&c, try c.let(.many, "A", try c.sort(.type0), body), "Type -> Type");
 }
 
 test "applying a term that is not a function is rejected" {
@@ -179,12 +179,12 @@ test "a function type whose domain or codomain is not a type is rejected" {
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
     // @as((A: Type) -> A -> Type, |A| |a| body): a is a value of A, not a type.
-    const ty = try c.pi("A", try c.sort(.type0), try c.pi("a", try c.variable(0), try c.sort(.type0)));
-    const from_a = try c.pi("x", try c.variable(0), try c.variable(2)); // a -> A
+    const ty = try c.pi(.many, "A", try c.sort(.type0), try c.pi(.many, "a", try c.variable(0), try c.sort(.type0)));
+    const from_a = try c.pi(.many, "x", try c.variable(0), try c.variable(2)); // a -> A
     try expectRejected(&c, try c.ann(try c.lambda("A", try c.lambda("a", from_a)), ty), error.NotAType);
-    const to_a = try c.pi("x", try c.variable(1), try c.variable(1)); // A -> a
+    const to_a = try c.pi(.many, "x", try c.variable(1), try c.variable(1)); // A -> a
     try expectRejected(&c, try c.ann(try c.lambda("A", try c.lambda("a", to_a)), ty), error.NotAType);
-    const a_to_a = try c.pi("x", try c.variable(1), try c.variable(2)); // A -> A
+    const a_to_a = try c.pi(.many, "x", try c.variable(1), try c.variable(2)); // A -> A
     try expectType(&c, try c.ann(try c.lambda("A", try c.lambda("a", a_to_a)), ty), "(A: Type) -> A -> Type");
 }
 

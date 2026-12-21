@@ -25,7 +25,7 @@ const Term = core.Term;
 pub const Value = union(enum) {
     sort: core.Sort,
     int: i128,
-    pi: struct { name: []const u8, domain: *const Value, codomain: Closure },
+    pi: struct { multiplicity: core.Multiplicity, name: []const u8, domain: *const Value, codomain: Closure },
     lambda: struct { name: []const u8, body: Closure },
     /// A recursive definition not yet applied; `term` is its `rec` node.
     rec: Closure,
@@ -75,6 +75,7 @@ pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
         .sort => |s| make(c, .{ .sort = s }),
         .variable => |i| lookup(env, i),
         .pi => |n| make(c, .{ .pi = .{
+            .multiplicity = n.multiplicity,
             .name = n.name,
             .domain = try eval(c, env, n.domain),
             .codomain = .{ .env = env, .term = n.codomain },
@@ -146,7 +147,7 @@ fn definitionSource(b: core.Builtin) ?[]const u8 {
         .Option => "|T| union(enum) { none, some: T }",
         .Result => "|E| |T| union(enum) { err: E, ok: T }",
         .Empty => "union(enum) {}",
-        .absurd => "|A| |e| switch (e, |_| A) {}",
+        .absurd => "|A| |e| switch (0 e, |_| A) {}",
         else => null,
     };
 }
@@ -237,7 +238,7 @@ pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
     return switch (v.*) {
         .sort => |s| c.sort(s),
         .int => |n| c.int(n),
-        .pi => |p| c.pi(p.name, try quote(c, depth, p.domain), try quoteUnder(c, depth, p.codomain)),
+        .pi => |p| c.pi(p.multiplicity, p.name, try quote(c, depth, p.domain), try quoteUnder(c, depth, p.codomain)),
         .lambda => |l| c.lambda(l.name, try quoteUnder(c, depth, l.body)),
         .rec => |r| quoteRec(c, depth, r),
         .neutral => |n| quoteSpine(c, depth, n.head, n.spine),
@@ -263,6 +264,7 @@ fn quoteMatch(c: *Core, depth: u32, scrutinee: *const Value, closure: Closure) A
         .body = try quoteUnder(c, depth, .{ .env = closure.env, .term = b.body }),
     };
     return c.match(
+        node.multiplicity,
         try quote(c, depth, scrutinee),
         node.motive_name,
         try quoteUnder(c, depth, .{ .env = closure.env, .term = node.motive }),

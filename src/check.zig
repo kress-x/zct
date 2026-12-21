@@ -23,6 +23,28 @@
 //! show anything about `.false`: the prong would see `.false(p)` for some
 //! unknown `p`, and equality by normalization has no eta rule to tell that
 //! `p` is `.{}`.
+//!
+//! Every binding has a multiplicity (design D4): `0` for specs and ghost
+//! code, `1` for a resource, and `many` for anything else. The checker
+//! counts the uses of each binder, and rejects a `1`-binding that is not
+//! used exactly once and a `0`-binding used outside a type:
+//!
+//! - Types are erased, so uses in them do not count: annotation types, the
+//!   parts of a function type, field and payload types, and motives.
+//! - Uses inside a function's argument count as often as its parameter's
+//!   multiplicity says, and so do uses inside a `let` value and a `switch`
+//!   scrutinee at theirs: not at all at `0`, and as many at `many`.
+//! - A lambda's parameter takes the multiplicity of its function type, and a
+//!   prong's payload the multiplicity of its `switch`, except a payload of
+//!   type `struct {}`, which binds at `many` so a prong may ignore it.
+//! - The prongs of a `switch` join their uses: a binder used a different
+//!   number of times in two prongs counts as used many times.
+//! - A field access uses its record many times, since it drops the other
+//!   fields.
+//! - Outside types and ghost code, a `switch` at `0` must have no prongs,
+//!   since nothing at run time could tell which prong to take.
+//!
+//! Function types that differ in a multiplicity are different types.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -31,6 +53,7 @@ const normalize = @import("normalize.zig");
 const syntax = @import("syntax.zig");
 const Core = core.Core;
 const Term = core.Term;
+const Multiplicity = core.Multiplicity;
 const Value = normalize.Value;
 const eval = normalize.eval;
 const instantiate = normalize.instantiate;
@@ -45,6 +68,9 @@ pub const Error = Allocator.Error || error{
     NotAFunction,
     /// The term is used as a type but is not one.
     NotAType,
+    /// A binder is used more or fewer times than its multiplicity allows.
+    /// Provisional name.
+    MultiplicityMismatch,
     /// `Type1` is used where its type would be needed.
     Type1HasNoType,
     /// The term needs an expected type, as a lambda does.
@@ -57,21 +83,41 @@ pub const Error = Allocator.Error || error{
     NoSuchField,
 };
 
-/// The binders in scope: their values and their types, innermost first.
+/// The binders in scope: their values and their types, innermost first,
+/// and how their uses here count.
 pub const Context = struct {
     env: normalize.Env = null,
     types: normalize.Env = null,
     depth: u32 = 0,
+    /// Whether uses here are erased, as in a type, and so not counted.
+    erased: bool = false,
+    /// Each use here of a binder below this level counts as many uses, as in
+    /// an argument that a function may use many times.
+    many_below: u32 = 0,
 
     pub const empty: Context = .{};
 
-    /// `ctx` with one more binder, of type `ty` and value `value`.
+    /// `ctx` with one more binder, of type `ty` and value `value`, not yet
+    /// used.
     fn bind(ctx: Context, c: *Core, value: *const Value, ty: *const Value) Allocator.Error!Context {
-        return .{
-            .env = try push(c, ctx.env, value),
-            .types = try push(c, ctx.types, ty),
-            .depth = ctx.depth + 1,
-        };
+        try c.uses.resize(c.arena, ctx.depth + 1);
+        c.uses.items[ctx.depth] = .zero;
+        var inner = ctx;
+        inner.env = try push(c, ctx.env, value);
+        inner.types = try push(c, ctx.types, ty);
+        inner.depth = ctx.depth + 1;
+        return inner;
+    }
+
+    /// `ctx` for a part whose uses count `q` times each.
+    fn scaled(ctx: Context, q: Multiplicity) Context {
+        var inner = ctx;
+        switch (q) {
+            .zero => inner.erased = true,
+            .one => {},
+            .many => inner.many_below = ctx.depth,
+        }
+        return inner;
     }
 
     /// `ctx` with one more binder whose value is unknown.
@@ -89,6 +135,11 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
         .variable => |i| {
             var cell = ctx.types.?;
             for (0..i) |_| cell = cell.next.?;
+            if (!ctx.erased) {
+                const level = ctx.depth - 1 - i;
+                const used = &c.uses.items[level];
+                used.* = if (used.* == .zero and level >= ctx.many_below) .one else .many;
+            }
             return cell.value;
         },
         .pi => |n| {
@@ -102,13 +153,15 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             const func_ty = try infer(c, ctx, n.func);
             if (func_ty.* != .pi) return error.NotAFunction;
             const pi = func_ty.pi;
-            try check(c, ctx, n.arg, pi.domain);
+            try check(c, ctx.scaled(pi.multiplicity), n.arg, pi.domain);
             return instantiate(c, pi.codomain, try eval(c, ctx.env, n.arg));
         },
         .let => |n| {
-            const value_ty = try infer(c, ctx, n.value);
+            const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
             const value = try eval(c, ctx.env, n.value);
-            return infer(c, try ctx.bind(c, value, value_ty), n.body);
+            const ty = try infer(c, try ctx.bind(c, value, value_ty), n.body);
+            try release(c, ctx, n.multiplicity);
+            return ty;
         },
         .ann => |n| {
             // `Type1` has no type, but it is a type: the type of `Type`.
@@ -130,17 +183,22 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             return make(c, .{ .sort = larger });
         },
         .field => |n| {
-            const ty = try infer(c, ctx, n.record);
+            const ty = try infer(c, ctx.scaled(.many), n.record);
             if (ty.* != .record_type) return error.NoSuchField;
             return normalize.find(ty.record_type, n.name) orelse error.NoSuchField;
         },
         .match => |n| {
-            const ty = try infer(c, ctx, n.scrutinee);
+            if (n.multiplicity == .zero and !ctx.erased and n.branches.len > 0) return error.MultiplicityMismatch;
+            const ty = try infer(c, ctx.scaled(n.multiplicity), n.scrutinee);
             if (ty.* != .sum_type) return error.TypeMismatch;
             const variants = ty.sum_type;
             _ = try sortOf(c, try ctx.assume(c, ty), n.motive);
             if (n.branches.len != variants.len) return error.TypeMismatch;
-            for (n.branches, variants) |b, v| {
+            // Each prong starts from the uses before it, and the uses after
+            // the switch join those of the prongs.
+            const before = try c.arena.dupe(Multiplicity, c.uses.items[0..ctx.depth]);
+            const joined = try c.arena.dupe(Multiplicity, before);
+            for (n.branches, variants, 0..) |b, v, i| {
                 if (!std.mem.eql(u8, b.name, v.name)) return error.TypeMismatch;
                 // The branch proves the motive for this variant applied to its
                 // payload. A payload of type `struct {}` is `.{}`, its one value.
@@ -148,8 +206,14 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
                 const payload = if (unit) try make(c, .{ .record = &.{} }) else try variable(c, ctx.depth);
                 const injected = try make(c, .{ .inject = .{ .name = v.name, .payload = payload } });
                 const goal = try eval(c, try push(c, ctx.env, injected), n.motive);
+                @memcpy(c.uses.items[0..ctx.depth], before);
                 try check(c, try ctx.bind(c, payload, v.value), b.body, goal);
+                try release(c, ctx, if (unit) .many else n.multiplicity);
+                for (joined, c.uses.items[0..ctx.depth]) |*j, u| {
+                    if (i == 0 or j.* == u) j.* = u else j.* = .many;
+                }
             }
+            @memcpy(c.uses.items[0..ctx.depth], joined);
             return eval(c, try push(c, ctx.env, try eval(c, ctx.env, n.scrutinee)), n.motive);
         },
     }
@@ -169,26 +233,26 @@ pub fn builtinType(c: *Core, b: core.Builtin) Allocator.Error!Term {
 fn typeSource(b: core.Builtin) []const u8 {
     return switch (b) {
         .Int => "Type",
-        .add, .sub, .mul => "Int -> Int -> Int",
-        .le, .lt => "Int -> Int -> Type",
-        .Eq => "(A: Type) -> A -> A -> Type",
-        .refl => "(A: Type) -> (x: A) -> Eq(A, x, x)",
-        .rewrite => "(A: Type) -> (x: A) -> (y: A) -> (P: A -> Type) -> Eq(A, x, y) -> P(x) -> P(y)",
-        .Pair, .Subset => "(A: Type) -> (A -> Type) -> Type",
-        .pair => "(A: Type) -> (B: A -> Type) -> (a: A) -> B(a) -> Pair(A, B)",
-        .fst => "(A: Type) -> (B: A -> Type) -> Pair(A, B) -> A",
-        .snd => "(A: Type) -> (B: A -> Type) -> (p: Pair(A, B)) -> B(fst(A, B, p))",
-        .refine => "(A: Type) -> (P: A -> Type) -> (a: A) -> P(a) -> Subset(A, P)",
-        .value => "(A: Type) -> (P: A -> Type) -> Subset(A, P) -> A",
-        .proof => "(A: Type) -> (P: A -> Type) -> (s: Subset(A, P)) -> P(value(A, P, s))",
-        .Slice, .SliceConst, .Ptr, .PtrConst => "Type -> Type",
-        .len => "(T: Type) -> Slice(T) -> Int",
-        .at => "(T: Type) -> (s: Slice(T)) -> (i: Int) -> le(0, i) -> lt(i, len(T, s)) -> T",
-        .Array => "Int -> Type -> Type",
+        .add, .sub, .mul => "(1 x: Int) -> (1 y: Int) -> Int",
+        .le, .lt => "(0 x: Int) -> (0 y: Int) -> Type",
+        .Eq => "(0 A: Type) -> (0 x: A) -> (0 y: A) -> Type",
+        .refl => "(0 A: Type) -> (0 x: A) -> Eq(A, x, x)",
+        .rewrite => "(0 A: Type) -> (0 x: A) -> (0 y: A) -> (0 P: A -> Type) -> (0 e: Eq(A, x, y)) -> (1 px: P(x)) -> P(y)",
+        .Pair, .Subset => "(0 A: Type) -> (0 P: A -> Type) -> Type",
+        .pair => "(0 A: Type) -> (0 B: A -> Type) -> (1 a: A) -> (1 b: B(a)) -> Pair(A, B)",
+        .fst => "(0 A: Type) -> (0 B: A -> Type) -> Pair(A, B) -> A",
+        .snd => "(0 A: Type) -> (0 B: A -> Type) -> (p: Pair(A, B)) -> B(fst(A, B, p))",
+        .refine => "(0 A: Type) -> (0 P: A -> Type) -> (1 a: A) -> (0 p: P(a)) -> Subset(A, P)",
+        .value => "(0 A: Type) -> (0 P: A -> Type) -> (1 s: Subset(A, P)) -> A",
+        .proof => "(0 A: Type) -> (0 P: A -> Type) -> (0 s: Subset(A, P)) -> P(value(A, P, s))",
+        .Slice, .SliceConst, .Ptr, .PtrConst => "(0 T: Type) -> Type",
+        .len => "(0 T: Type) -> Slice(T) -> Int",
+        .at => "(0 T: Type) -> (s: Slice(T)) -> (1 i: Int) -> (0 l: le(0, i)) -> (0 u: lt(i, len(T, s))) -> T",
+        .Array => "(0 n: Int) -> (0 T: Type) -> Type",
         .Bool, .Empty => "Type",
-        .Option => "Type -> Type",
-        .Result => "Type -> Type -> Type",
-        .absurd => "(A: Type) -> Empty -> A",
+        .Option => "(0 T: Type) -> Type",
+        .Result => "(0 E: Type) -> (0 T: Type) -> Type",
+        .absurd => "(0 A: Type) -> (0 e: Empty) -> A",
     };
 }
 
@@ -199,12 +263,14 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             const pi = ty.pi;
             const inner = try ctx.assume(c, pi.domain);
             const codomain = try instantiate(c, pi.codomain, try variable(c, ctx.depth));
-            return check(c, inner, n.body, codomain);
+            try check(c, inner, n.body, codomain);
+            return release(c, ctx, pi.multiplicity);
         },
         .let => |n| {
-            const value_ty = try infer(c, ctx, n.value);
+            const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
             const value = try eval(c, ctx.env, n.value);
-            return check(c, try ctx.bind(c, value, value_ty), n.body, ty);
+            try check(c, try ctx.bind(c, value, value_ty), n.body, ty);
+            return release(c, ctx, n.multiplicity);
         },
         .hole => return error.UnfilledHole,
         .record => |fields| {
@@ -226,9 +292,21 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
     }
 }
 
-/// The sort of `t`, which must be a type.
+/// Checks the uses of the binder at level `ctx.depth`, now out of scope,
+/// against its multiplicity `q`.
+fn release(c: *Core, ctx: Context, q: Multiplicity) Error!void {
+    if (ctx.erased) return;
+    const used = c.uses.items[ctx.depth];
+    const allowed = switch (q) {
+        .zero, .one => used == q,
+        .many => true,
+    };
+    if (!allowed) return error.MultiplicityMismatch;
+}
+
+/// The sort of `t`, which must be a type. Uses in a type do not count.
 fn sortOf(c: *Core, ctx: Context, t: Term) Error!core.Sort {
-    const ty = try infer(c, ctx, t);
+    const ty = try infer(c, ctx.scaled(.zero), t);
     return switch (ty.*) {
         .sort => |s| s,
         else => error.NotAType,
@@ -241,7 +319,7 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
         .sort => |s| return b.* == .sort and b.sort == s,
         .int => |n| return b.* == .int and b.int == n,
         .pi => |p| {
-            if (b.* != .pi) return false;
+            if (b.* != .pi or b.pi.multiplicity != p.multiplicity) return false;
             if (!try convertible(c, depth, p.domain, b.pi.domain)) return false;
             const v = try variable(c, depth);
             return convertible(c, depth + 1, try instantiate(c, p.codomain, v), try instantiate(c, b.pi.codomain, v));

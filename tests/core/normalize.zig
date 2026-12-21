@@ -45,7 +45,7 @@ test "a let is replaced by its value, and annotations are dropped" {
     var c: core.Core = .init(arena.allocator());
     // let A = @as(Type1, Type); A -> A
     const value = try c.ann(try c.sort(.type0), try c.sort(.type1));
-    const t = try c.let("A", value, try c.pi("x", try c.variable(0), try c.variable(1)));
+    const t = try c.let(.many, "A", value, try c.pi(.many, "x", try c.variable(0), try c.variable(1)));
     try expectNormal(&c, t, "Type -> Type");
 }
 
@@ -55,7 +55,7 @@ test "function types normalize in their domain and codomain" {
     var c: core.Core = .init(arena.allocator());
     // (A: (|T| T)(Type)) -> (|T| T)(A)
     const id = try c.lambda("T", try c.variable(0));
-    const t = try c.pi("A", try c.app(id, try c.sort(.type0)), try c.app(id, try c.variable(0)));
+    const t = try c.pi(.many, "A", try c.app(id, try c.sort(.type0)), try c.app(id, try c.variable(0)));
     try expectNormal(&c, t, "(A: Type) -> A");
 }
 
@@ -71,7 +71,7 @@ test "a hole stays a hole, applied to its arguments" {
 /// rec f: Nat -> Type decreases |n| n = |n| f(pred(n)), under the binders
 /// Nat and pred, then `inner` more binders.
 fn countdown(c: *core.Core, inner: u32) !core.Term {
-    const ty = try c.pi("n", try c.variable(1 + inner), try c.sort(.type0));
+    const ty = try c.pi(.many, "n", try c.variable(1 + inner), try c.sort(.type0));
     const measure = try c.lambda("n", try c.variable(0));
     // Under f and n, pred is two binders further out than at the definition.
     const call = try c.app(try c.variable(1), try c.app(try c.variable(2 + inner), try c.variable(0)));

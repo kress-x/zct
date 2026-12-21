@@ -53,6 +53,13 @@ pub const Builtin = enum {
     absurd,
 };
 
+/// How many times a binding may be used at run time (design D4). Specs and
+/// ghost code bind at `zero`, so naming a resource in a spec does not use it
+/// up; uses inside types never count. Resources bind at `one`, used exactly
+/// once. `many` allows any number, and is what a binder without a
+/// multiplicity gets. Provisional name.
+pub const Multiplicity = enum { zero, one, many };
+
 /// A field of a record, or a variant of a sum with its payload type.
 pub const Field = struct { name: []const u8, term: Term };
 
@@ -64,13 +71,15 @@ pub const Node = union(enum) {
     sort: Sort,
     /// De Bruijn index: 0 is the nearest enclosing binder.
     variable: u32,
-    /// `(name: domain) -> codomain`; the codomain is under the binder.
-    pi: struct { name: []const u8, domain: Term, codomain: Term },
+    /// `(q name: domain) -> codomain`; the codomain is under the binder. A
+    /// function of this type uses its argument as multiplicity `q` allows.
+    pi: struct { multiplicity: Multiplicity, name: []const u8, domain: Term, codomain: Term },
     /// Checked against a function type, which gives the parameter its type.
     lambda: struct { name: []const u8, body: Term },
     app: struct { func: Term, arg: Term },
-    /// `let name = value; body`; the body is under the binder.
-    let: struct { name: []const u8, value: Term, body: Term },
+    /// `let q name = value; body`; the body is under the binder, which has
+    /// multiplicity `q`.
+    let: struct { multiplicity: Multiplicity, name: []const u8, value: Term, body: Term },
     /// `term` checked against `ty`.
     ann: struct { term: Term, ty: Term },
     /// A proof the checker must find. Holes are numbered in creation order.
@@ -93,11 +102,12 @@ pub const Node = union(enum) {
     sum_type: []const Field,
     /// `.a(x)`, checked against a sum type with a variant `a`.
     inject: struct { name: []const u8, payload: Term },
-    /// `switch (s, |x| M) { .a => |p| b }`. The motive `M`, under one binder,
+    /// `switch (q s, |x| M) { .a => |p| b }`. The motive `M`, under one binder,
     /// gives the result type for each value of `s`, so a branch can prove
     /// something about the variant it handles. The branches follow the order
-    /// of the variants in the sum type of `s`.
-    match: struct { scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch },
+    /// of the variants in the sum type of `s`. The switch uses `s` as
+    /// multiplicity `q` allows, and its payloads bind at `q`.
+    match: struct { multiplicity: Multiplicity, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch },
 };
 
 pub const Core = struct {
@@ -109,6 +119,9 @@ pub const Core = struct {
     builtin_types: std.EnumArray(Builtin, ?Term) = .initFill(null),
     /// The definition of each built-in that has one, read on first use.
     builtin_definitions: std.EnumArray(Builtin, ?Term) = .initFill(null),
+    /// The checker's count of the uses of each binder in scope, by de Bruijn
+    /// level.
+    uses: std.ArrayList(Multiplicity) = .empty,
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };
@@ -132,8 +145,8 @@ pub const Core = struct {
         return c.add(.{ .variable = index });
     }
 
-    pub fn pi(c: *Core, name: []const u8, domain: Term, codomain: Term) Allocator.Error!Term {
-        return c.add(.{ .pi = .{ .name = name, .domain = domain, .codomain = codomain } });
+    pub fn pi(c: *Core, multiplicity: Multiplicity, name: []const u8, domain: Term, codomain: Term) Allocator.Error!Term {
+        return c.add(.{ .pi = .{ .multiplicity = multiplicity, .name = name, .domain = domain, .codomain = codomain } });
     }
 
     pub fn lambda(c: *Core, name: []const u8, body: Term) Allocator.Error!Term {
@@ -144,8 +157,8 @@ pub const Core = struct {
         return c.add(.{ .app = .{ .func = func, .arg = arg } });
     }
 
-    pub fn let(c: *Core, name: []const u8, value: Term, body: Term) Allocator.Error!Term {
-        return c.add(.{ .let = .{ .name = name, .value = value, .body = body } });
+    pub fn let(c: *Core, multiplicity: Multiplicity, name: []const u8, value: Term, body: Term) Allocator.Error!Term {
+        return c.add(.{ .let = .{ .multiplicity = multiplicity, .name = name, .value = value, .body = body } });
     }
 
     pub fn ann(c: *Core, term: Term, ty: Term) Allocator.Error!Term {
@@ -189,19 +202,22 @@ pub const Core = struct {
         return c.add(.{ .inject = .{ .name = name, .payload = payload } });
     }
 
-    pub fn match(c: *Core, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch) Allocator.Error!Term {
-        return c.add(.{ .match = .{ .scrutinee = scrutinee, .motive_name = motive_name, .motive = motive, .branches = branches } });
+    pub fn match(c: *Core, multiplicity: Multiplicity, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch) Allocator.Error!Term {
+        return c.add(.{ .match = .{ .multiplicity = multiplicity, .scrutinee = scrutinee, .motive_name = motive_name, .motive = motive, .branches = branches } });
     }
 
     /// Prints `t` in a Zig-like syntax: `(x: A) -> B`, `A -> B` when `B` does
     /// not use `x`, `|x| body`, `f(a, b)`, `let x = v; body`, `@as(T, t)`,
     /// `?0` for holes, `rec f: T decreases m = body`, `{x: A | P}` for
     /// `Subset(A, |x| P)`, and records, sums and `switch` as Zig writes them,
-    /// with the motive after the scrutinee. A variant or injection whose
-    /// payload is `struct {}` or `.{}` leaves it out, and so does a prong
-    /// that does not use its payload. A binder whose name is already in
-    /// scope, or names a sort, a keyword or a built-in, gets primes, so each
-    /// name refers to one thing.
+    /// with the motive after the scrutinee. A multiplicity other than `many`
+    /// comes before its binder or scrutinee, as in `(1 x: A) -> B`,
+    /// `let 0 x = v; body` and `switch (1 s, |x| M)`, so such a function type
+    /// always names its binder, `_` when it has no name. A variant or
+    /// injection whose payload is `struct {}` or `.{}` leaves it out, and so
+    /// does a prong that does not use its payload. A binder whose name is
+    /// already in scope, or names a sort, a keyword or a built-in, gets
+    /// primes, so each name refers to one thing.
     /// A variable bound outside `t` prints as `#i`, its index past `t`'s binders.
     pub fn print(c: *const Core, gpa: Allocator, w: *Io.Writer, t: Term) (Io.Writer.Error || Allocator.Error)!void {
         var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -276,9 +292,9 @@ const Printer = struct {
             else
                 try p.w.print("#{d}", .{i - p.names.items.len}),
             .pi => |n| {
-                if (p.core.mentions(n.codomain, 0)) {
-                    const name = try p.fresh(n.name);
-                    try p.w.print("({s}: ", .{name});
+                if (n.multiplicity != .many or p.core.mentions(n.codomain, 0)) {
+                    const name = try p.fresh(if (n.name.len == 0) "_" else n.name);
+                    try p.w.print("({s}{s}: ", .{ prefix(n.multiplicity), name });
                     try p.term(n.domain, true);
                     try p.w.writeAll(") -> ");
                     try p.under(name, n.codomain);
@@ -324,7 +340,7 @@ const Printer = struct {
             },
             .let => |n| {
                 const name = try p.fresh(n.name);
-                try p.w.print("let {s} = ", .{name});
+                try p.w.print("let {s}{s} = ", .{ prefix(n.multiplicity), name });
                 try p.term(n.value, true);
                 try p.w.writeAll("; ");
                 try p.under(name, n.body);
@@ -388,7 +404,7 @@ const Printer = struct {
                 }
             },
             .match => |n| {
-                try p.w.writeAll("switch (");
+                try p.w.print("switch ({s}", .{prefix(n.multiplicity)});
                 try p.term(n.scrutinee, true);
                 const motive_name = try p.fresh(n.motive_name);
                 try p.w.print(", |{s}| ", .{motive_name});
@@ -410,6 +426,15 @@ const Printer = struct {
                 try p.w.writeAll(if (n.branches.len == 0) "}" else " }");
             },
         }
+    }
+
+    /// What comes before a binder or scrutinee to give its multiplicity.
+    fn prefix(q: Multiplicity) []const u8 {
+        return switch (q) {
+            .zero => "0 ",
+            .one => "1 ",
+            .many => "",
+        };
     }
 
     fn under(p: *Printer, name: []const u8, body: Term) Error!void {

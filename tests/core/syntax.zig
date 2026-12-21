@@ -44,6 +44,19 @@ test "every printed form reads back as the same term" {
     try expectRoundTrip("|y| #1(y)");
 }
 
+test "multiplicities read back on binders and scrutinees, and a lone 0 or 1 stays a literal" {
+    try expectRoundTrip("(1 x: Int) -> Int");
+    try expectRoundTrip("(0 A: Type) -> A -> A");
+    try expectRoundTrip("let 1 x = 5; x");
+    try expectRoundTrip("let 0 x = 5; 0");
+    try expectRoundTrip("|s| switch (1 s, |_| Int) { .none => 0, .some => |n| n }");
+    try expectRoundTrip("switch (0 0, |_| Int) {}");
+    try expectRoundTrip("switch (0, |_| Int) {}");
+    try expectRoundTrip("switch (1, |_| Int) {}");
+    try expectPrinted("(1)", "1");
+    try expectPrinted("(10)", "10");
+}
+
 test "names resolve to the nearest binder, and primed names are distinct" {
     try expectRoundTrip("|x| |x'| x");
     try expectRoundTrip("|x| |x'| x'");
@@ -163,7 +176,7 @@ test "a prong built without a capture name prints one when it needs it" {
     var c: Core = .init(arena.allocator());
     const int = try c.builtin(.Int);
     const prong = try c.lambda("n", try c.variable(0));
-    const t = try c.lambda("b", try c.match(try c.variable(0), "x", int, &.{
+    const t = try c.lambda("b", try c.match(.many, try c.variable(0), "x", int, &.{
         .{ .name = "false", .binder = "", .body = prong },
         .{ .name = "true", .binder = "", .body = try c.variable(0) },
     }));
