@@ -8,11 +8,16 @@
 //! function type lives in the larger sort of its domain and codomain. A
 //! function over `Type` is therefore never itself in `Type`, which blocks
 //! Girard's paradox.
+//!
+//! Built-ins take their types from a table written in the syntax
+//! `syntax.parse` reads. Borrow tags make no difference here: `Ptr(T)` and
+//! `PtrConst(T)` are the same type to the checker.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const normalize = @import("normalize.zig");
+const syntax = @import("syntax.zig");
 const Core = core.Core;
 const Term = core.Term;
 const Value = normalize.Value;
@@ -101,7 +106,42 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
         },
         .lambda, .hole => return error.CannotInfer,
         .rec => return error.Unsupported,
+        .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
+        .builtin => |b| return eval(c, null, try builtinType(c, b)),
     }
+}
+
+/// The type of built-in `b`, a closed term.
+pub fn builtinType(c: *Core, b: core.Builtin) Allocator.Error!Term {
+    if (c.builtin_types.get(b)) |t| return t;
+    const t = syntax.parse(c, typeSource(b)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError, error.UnknownName => unreachable, // tests read every entry
+    };
+    c.builtin_types.set(b, t);
+    return t;
+}
+
+fn typeSource(b: core.Builtin) []const u8 {
+    return switch (b) {
+        .Int => "Type",
+        .add, .sub, .mul => "Int -> Int -> Int",
+        .le, .lt => "Int -> Int -> Type",
+        .Eq => "(A: Type) -> A -> A -> Type",
+        .refl => "(A: Type) -> (x: A) -> Eq(A, x, x)",
+        .rewrite => "(A: Type) -> (x: A) -> (y: A) -> (P: A -> Type) -> Eq(A, x, y) -> P(x) -> P(y)",
+        .Pair, .Subset => "(A: Type) -> (A -> Type) -> Type",
+        .pair => "(A: Type) -> (B: A -> Type) -> (a: A) -> B(a) -> Pair(A, B)",
+        .fst => "(A: Type) -> (B: A -> Type) -> Pair(A, B) -> A",
+        .snd => "(A: Type) -> (B: A -> Type) -> (p: Pair(A, B)) -> B(fst(A, B, p))",
+        .refine => "(A: Type) -> (P: A -> Type) -> (a: A) -> P(a) -> Subset(A, P)",
+        .value => "(A: Type) -> (P: A -> Type) -> Subset(A, P) -> A",
+        .proof => "(A: Type) -> (P: A -> Type) -> (s: Subset(A, P)) -> P(value(A, P, s))",
+        .Slice, .SliceConst, .Ptr, .PtrConst => "Type -> Type",
+        .len => "(T: Type) -> Slice(T) -> Int",
+        .at => "(T: Type) -> (s: Slice(T)) -> (i: Int) -> le(0, i) -> lt(i, len(T, s)) -> T",
+        .Array => "Int -> Type -> Type",
+    };
 }
 
 pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
@@ -139,6 +179,7 @@ fn sortOf(c: *Core, ctx: Context, t: Term) Error!core.Sort {
 pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Allocator.Error!bool {
     switch (a.*) {
         .sort => |s| return b.* == .sort and b.sort == s,
+        .int => |n| return b.* == .int and b.int == n,
         .pi => |p| {
             if (b.* != .pi) return false;
             if (!try convertible(c, depth, p.domain, b.pi.domain)) return false;
@@ -159,6 +200,7 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
                 .level => |l| b.neutral.head == .level and b.neutral.head.level == l,
                 .hole => |h| b.neutral.head == .hole and b.neutral.head.hole == h,
                 .rec => |r| b.neutral.head == .rec and sameClosure(r, b.neutral.head.rec),
+                .builtin => |x| b.neutral.head == .builtin and untagged(b.neutral.head.builtin) == untagged(x),
             };
             if (!same_head) return false;
             var x = n.spine;
@@ -172,6 +214,15 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return x == null and y == null;
         },
     }
+}
+
+/// `b` without its borrow tag.
+fn untagged(b: core.Builtin) core.Builtin {
+    return switch (b) {
+        .SliceConst => .Slice,
+        .PtrConst => .Ptr,
+        else => b,
+    };
 }
 
 fn sameClosure(a: normalize.Closure, b: normalize.Closure) bool {

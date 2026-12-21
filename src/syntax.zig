@@ -3,7 +3,8 @@
 //!
 //! Names resolve to the nearest enclosing binder. Printing primes a binder
 //! whose name is taken (`x'`), and a primed name is an ordinary name here, so
-//! printing and reading back give the same term.
+//! printing and reading back give the same term. A name no binder has may
+//! name a built-in.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -113,6 +114,16 @@ const Parser = struct {
             const past = p.digits() orelse return error.SyntaxError;
             return c.variable(@intCast(p.scope.items.len + past));
         }
+        if (p.eat("{")) {
+            const name = try p.ident();
+            try p.expect(":");
+            const domain = try p.term();
+            try p.expect("|");
+            const property = try c.lambda(name, try p.under(name));
+            try p.expect("}");
+            return c.app(try c.app(try c.builtin(.Subset), domain), property);
+        }
+        if (try p.integer()) |n| return c.int(n);
         const name = try p.ident();
         if (std.mem.eql(u8, name, "Type")) return c.sort(.type0);
         if (std.mem.eql(u8, name, "Type1")) return c.sort(.type1);
@@ -120,7 +131,21 @@ const Parser = struct {
         for (0..names.len) |i| {
             if (std.mem.eql(u8, names[names.len - 1 - i], name)) return c.variable(@intCast(i));
         }
+        if (std.meta.stringToEnum(core.Builtin, name)) |b| return c.builtin(b);
         return error.UnknownName;
+    }
+
+    /// A decimal literal, with an optional `-`, if the text continues with one.
+    fn integer(p: *Parser) Error!?i128 {
+        p.skipSpace();
+        const start = p.pos;
+        if (p.pos < p.src.len and p.src[p.pos] == '-') p.pos += 1;
+        if (p.pos == p.src.len or !std.ascii.isDigit(p.src[p.pos])) {
+            p.pos = start;
+            return null;
+        }
+        while (p.pos < p.src.len and std.ascii.isDigit(p.src[p.pos])) p.pos += 1;
+        return std.fmt.parseInt(i128, p.src[start..p.pos], 10) catch error.SyntaxError;
     }
 
     /// A term under one more binder, named `name`.

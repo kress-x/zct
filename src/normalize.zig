@@ -6,6 +6,10 @@
 //! unfolded body, its own recursive calls stay folded. Checking only ever
 //! needs one level at a time, and stopping there is what keeps it finite.
 //! Annotations have no effect on a value and are dropped.
+//!
+//! A built-in applied to all its arguments reduces when its rule applies:
+//! `add`, `sub` and `mul` on two literals, and each eliminator on its
+//! constructor. Otherwise it stays a neutral value, as a variable would.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,6 +19,7 @@ const Term = core.Term;
 
 pub const Value = union(enum) {
     sort: core.Sort,
+    int: i128,
     pi: struct { name: []const u8, domain: *const Value, codomain: Closure },
     lambda: struct { name: []const u8, body: Closure },
     /// A recursive definition not yet applied; `term` is its `rec` node.
@@ -41,6 +46,7 @@ pub const Head = union(enum) {
     /// A recursive call left folded by one-level unfolding; `term` is the
     /// `rec` node.
     rec: Closure,
+    builtin: core.Builtin,
 };
 
 /// `t` in normal form. `t` must be closed and well typed.
@@ -63,16 +69,82 @@ pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
         .ann => |n| eval(c, env, n.term),
         .hole => make(c, .{ .neutral = .{ .head = .{ .hole = t }, .spine = null } }),
         .rec => make(c, .{ .rec = .{ .env = env, .term = t } }),
+        .int => |n| make(c, .{ .int = n }),
+        .builtin => |b| make(c, .{ .neutral = .{ .head = .{ .builtin = b }, .spine = null } }),
     };
 }
 
 pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*const Value {
     return switch (func.*) {
         .lambda => |l| instantiate(c, l.body, arg),
-        .neutral => |n| make(c, .{ .neutral = .{ .head = n.head, .spine = try push(c, n.spine, arg) } }),
+        .neutral => |n| {
+            const spine = try push(c, n.spine, arg);
+            if (n.head == .builtin) {
+                if (try reduce(c, n.head.builtin, spine)) |v| return v;
+            }
+            return make(c, .{ .neutral = .{ .head = n.head, .spine = spine } });
+        },
         .rec => |r| apply(c, try unfold(c, r), arg),
-        .sort, .pi => unreachable, // the checker rejects applying a type
+        .sort, .int, .pi => unreachable, // the checker rejects applying these
     };
+}
+
+/// Built-in `b` applied to `spine`, reduced if `spine` holds all its
+/// arguments and its rule applies; null otherwise.
+fn reduce(c: *Core, b: core.Builtin, spine: Spine) Allocator.Error!?*const Value {
+    switch (b) {
+        .add, .sub, .mul => {
+            const args = saturated(spine, 2) orelse return null;
+            if (args[0].* != .int or args[1].* != .int) return null;
+            const x = args[0].int;
+            const y = args[1].int;
+            // A result past i128 stays unreduced: still an Int, just not a known one.
+            const result = switch (b) {
+                .add => std.math.add(i128, x, y),
+                .sub => std.math.sub(i128, x, y),
+                .mul => std.math.mul(i128, x, y),
+                else => unreachable,
+            } catch return null;
+            return try make(c, .{ .int = result });
+        },
+        // rewrite(A, x, y, P, refl(A, x), px) is px.
+        .rewrite => {
+            const args = saturated(spine, 6) orelse return null;
+            _ = constructor(args[4], .refl, 2) orelse return null;
+            return args[5];
+        },
+        .fst, .snd => {
+            const args = saturated(spine, 3) orelse return null;
+            const p = constructor(args[2], .pair, 4) orelse return null;
+            return if (b == .fst) p[2] else p[3];
+        },
+        .value, .proof => {
+            const args = saturated(spine, 3) orelse return null;
+            const r = constructor(args[2], .refine, 4) orelse return null;
+            return if (b == .value) r[2] else r[3];
+        },
+        else => return null,
+    }
+}
+
+/// The arguments in `spine`, first argument first, if there are exactly `n`.
+fn saturated(spine: Spine, comptime n: usize) ?[n]*const Value {
+    var args: [n]*const Value = undefined;
+    var cell = spine;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const next = cell orelse return null;
+        args[i] = next.value;
+        cell = next.next;
+    }
+    return if (cell == null) args else null;
+}
+
+/// The arguments of `v`, if it is built-in `b` applied to exactly `n`.
+fn constructor(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const Value {
+    if (v.* != .neutral or v.neutral.head != .builtin or v.neutral.head.builtin != b) return null;
+    return saturated(v.neutral.spine, n);
 }
 
 /// The body of a recursive definition, with its own name bound to itself
@@ -86,6 +158,7 @@ pub fn unfold(c: *Core, r: Closure) Allocator.Error!*const Value {
 pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
     return switch (v.*) {
         .sort => |s| c.sort(s),
+        .int => |n| c.int(n),
         .pi => |p| c.pi(p.name, try quote(c, depth, p.domain), try quoteUnder(c, depth, p.codomain)),
         .lambda => |l| c.lambda(l.name, try quoteUnder(c, depth, l.body)),
         .rec => |r| quoteRec(c, depth, r),
@@ -113,6 +186,7 @@ fn quoteSpine(c: *Core, depth: u32, head: Head, spine: Spine) Allocator.Error!Te
         .level => |l| c.variable(depth - 1 - l),
         .hole => |t| t,
         .rec => |r| quoteRec(c, depth, r),
+        .builtin => |b| c.builtin(b),
     };
     return c.app(try quoteSpine(c, depth, head, cell.next), try quote(c, depth, cell.value));
 }

@@ -53,3 +53,31 @@ test "text that is not a term is rejected" {
     try expectParseError("(Type", error.SyntaxError);
     try expectParseError("(A: Type) A", error.SyntaxError);
 }
+
+test "literals, built-ins and subsets read back" {
+    try expectRoundTrip("add(1, -2)");
+    try expectRoundTrip("{x: Int | le(0, x)}");
+    try expectRoundTrip("|P| Subset(Int, P)");
+    try expectRoundTrip("Subset(|x| x)");
+    try expectRoundTrip("|Int'| Int'");
+}
+
+test "a binder is primed when its name is a sort or a built-in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // The binder shadows the built-in: this is the identity.
+    try c.print(std.testing.allocator, &out.writer, try zct.syntax.parse(&c, "|Int| Int"));
+    try out.writer.writeAll(", ");
+    try c.print(std.testing.allocator, &out.writer, try c.lambda("Type", try c.variable(0)));
+    try out.writer.writeAll(", ");
+    try c.print(std.testing.allocator, &out.writer, try zct.syntax.parse(&c, "|x| Int"));
+    try std.testing.expectEqualStrings("|Int'| Int', |Type'| Type', |x| Int", out.written());
+}
+
+test "a literal past i128 or a subset without a bar is a syntax error" {
+    try expectParseError("170141183460469231731687303715884105728", error.SyntaxError);
+    try expectParseError("{x: Int le(0, x)}", error.SyntaxError);
+}

@@ -14,6 +14,38 @@ pub const Term = enum(u32) { _ };
 /// `Type : Type1`, and `Type1` has no type, so the core is predicative.
 pub const Sort = enum { type0, type1 };
 
+/// Constants with a fixed type, given by the table in `check.zig`. An
+/// application of one stays as it is unless a rule in `normalize.zig`
+/// reduces it, such as `add` on two literals or `fst` on a `pair`. The
+/// `...Const` variants carry the shared borrow tag; the checker ignores
+/// tags, and only the ownership passes read them. Provisional names.
+pub const Builtin = enum {
+    Int,
+    add,
+    sub,
+    mul,
+    le,
+    lt,
+    Eq,
+    refl,
+    rewrite,
+    Pair,
+    pair,
+    fst,
+    snd,
+    Subset,
+    refine,
+    value,
+    proof,
+    Slice,
+    SliceConst,
+    len,
+    at,
+    Array,
+    Ptr,
+    PtrConst,
+};
+
 pub const Node = union(enum) {
     sort: Sort,
     /// De Bruijn index: 0 is the nearest enclosing binder.
@@ -33,6 +65,9 @@ pub const Node = union(enum) {
     /// parameters as `ty` and gives the value each recursive call must make
     /// smaller. Only `body` is under a binder, for the definition itself.
     rec: struct { name: []const u8, ty: Term, measure: Term, body: Term },
+    /// An integer literal, of type `Int`.
+    int: i128,
+    builtin: Builtin,
 };
 
 pub const Core = struct {
@@ -40,6 +75,8 @@ pub const Core = struct {
     arena: Allocator,
     nodes: std.ArrayList(Node) = .empty,
     holes: u32 = 0,
+    /// The type of each built-in, read from its table entry on first use.
+    builtin_types: std.EnumArray(Builtin, ?Term) = .initFill(null),
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };
@@ -92,10 +129,19 @@ pub const Core = struct {
         return c.add(.{ .rec = .{ .name = name, .ty = ty, .measure = measure, .body = body } });
     }
 
+    pub fn int(c: *Core, n: i128) Allocator.Error!Term {
+        return c.add(.{ .int = n });
+    }
+
+    pub fn builtin(c: *Core, b: Builtin) Allocator.Error!Term {
+        return c.add(.{ .builtin = b });
+    }
+
     /// Prints `t` in a Zig-like syntax: `(x: A) -> B`, `A -> B` when `B` does
     /// not use `x`, `|x| body`, `f(a, b)`, `let x = v; body`, `@as(T, t)`,
-    /// `?0` for holes and `rec f: T decreases m = body`. A binder whose name
-    /// is already in scope gets primes, so each name refers to one binder.
+    /// `?0` for holes, `rec f: T decreases m = body`, and `{x: A | P}` for
+    /// `Subset(A, |x| P)`. A binder whose name is already in scope, or names
+    /// a sort or a built-in, gets primes, so each name refers to one thing.
     /// A variable bound outside `t` prints as `#i`, its index past `t`'s binders.
     pub fn print(c: *const Core, gpa: Allocator, w: *Io.Writer, t: Term) (Io.Writer.Error || Allocator.Error)!void {
         var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -107,7 +153,7 @@ pub const Core = struct {
     /// Whether variable `index` occurs in `t`.
     fn mentions(c: *const Core, t: Term, index: u32) bool {
         return switch (c.get(t)) {
-            .sort, .hole => false,
+            .sort, .hole, .int, .builtin => false,
             .variable => |i| i == index,
             .pi => |n| c.mentions(n.domain, index) or c.mentions(n.codomain, index + 1),
             .lambda => |n| c.mentions(n.body, index + 1),
@@ -176,6 +222,18 @@ const Printer = struct {
                 while (p.core.get(head) == .app) : (head = p.core.get(head).app.func) {
                     try args.append(p.arena, p.core.get(head).app.arg);
                 }
+                const node_head = p.core.get(head);
+                if (node_head == .builtin and node_head.builtin == .Subset and args.items.len == 2) {
+                    if (p.core.get(args.items[0]) == .lambda) {
+                        const property = p.core.get(args.items[0]).lambda;
+                        const name = try p.fresh(property.name);
+                        try p.w.print("{{{s}: ", .{name});
+                        try p.term(args.items[1], true);
+                        try p.w.writeAll(" | ");
+                        try p.under(name, property.body);
+                        return p.w.writeByte('}');
+                    }
+                }
                 try p.term(head, false);
                 try p.w.writeByte('(');
                 var i = args.items.len;
@@ -210,6 +268,8 @@ const Printer = struct {
                 try p.w.writeAll(" = ");
                 try p.under(name, n.body);
             },
+            .int => |n| try p.w.print("{d}", .{n}),
+            .builtin => |b| try p.w.writeAll(@tagName(b)),
         }
     }
 
@@ -219,13 +279,19 @@ const Printer = struct {
         try p.term(body, true);
     }
 
-    /// `name` with primes added until no enclosing binder has it.
+    /// `name` with primes added until no enclosing binder, sort or built-in
+    /// has it.
     fn fresh(p: *Printer, name: []const u8) Allocator.Error![]const u8 {
         var candidate = name;
-        while (p.inScope(candidate)) {
+        while (p.inScope(candidate) or reserved(candidate)) {
             candidate = try std.mem.concat(p.arena, u8, &.{ candidate, "'" });
         }
         return candidate;
+    }
+
+    fn reserved(name: []const u8) bool {
+        return std.mem.eql(u8, name, "Type") or std.mem.eql(u8, name, "Type1") or
+            std.meta.stringToEnum(Builtin, name) != null;
     }
 
     fn inScope(p: *const Printer, name: []const u8) bool {
