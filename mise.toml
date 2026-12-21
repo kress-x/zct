@@ -6,10 +6,10 @@ node = "24.23.0"
 "npm:@fission-ai/openspec" = "2.3.0"
 
 [tasks.ci]
-description = "Run the checks of the project: OpenSpec validation, and the Zig tests once build.zig exists"
+description = "Run the checks of the project: OpenSpec validation and the Zig tests"
 shell = "bash -c"
 env = { OPENSPEC_NO_UPDATE_CHECK = "1" }
 run = [
   "openspec validate --all --strict",
-  "if [ -f build.zig ]; then zig build test; fi",
+  "zig build test",
 ]
