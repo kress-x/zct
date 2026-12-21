@@ -1,0 +1,173 @@
+//! Reads core terms in the syntax `Core.print` writes, so that tests and the
+//! table of built-in types can be written as text. Provisional name: syntax.
+//!
+//! Names resolve to the nearest enclosing binder. Printing primes a binder
+//! whose name is taken (`x'`), and a primed name is an ordinary name here, so
+//! printing and reading back give the same term.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const core = @import("core.zig");
+const Core = core.Core;
+const Term = core.Term;
+
+pub const Error = Allocator.Error || error{
+    /// The text is not a term.
+    SyntaxError,
+    /// A name refers to no binder.
+    UnknownName,
+};
+
+/// The term `source` spells. Names in the term point into `source`.
+pub fn parse(c: *Core, source: []const u8) Error!Term {
+    var p: Parser = .{ .core = c, .src = source };
+    const t = try p.term();
+    p.skipSpace();
+    if (p.pos != p.src.len) return error.SyntaxError;
+    return t;
+}
+
+const Parser = struct {
+    core: *Core,
+    src: []const u8,
+    pos: usize = 0,
+    /// Names of the enclosing binders, innermost last.
+    scope: std.ArrayList([]const u8) = .empty,
+
+    fn term(p: *Parser) Error!Term {
+        const c = p.core;
+        if (p.eat("let")) {
+            const name = try p.ident();
+            try p.expect("=");
+            const value = try p.term();
+            try p.expect(";");
+            return c.let(name, value, try p.under(name));
+        }
+        if (p.eat("|")) {
+            const name = try p.ident();
+            try p.expect("|");
+            return c.lambda(name, try p.under(name));
+        }
+        if (p.eat("rec")) {
+            const name = try p.ident();
+            try p.expect(":");
+            const ty = try p.term();
+            try p.expect("decreases");
+            const measure = try p.term();
+            try p.expect("=");
+            return c.rec(name, ty, measure, try p.under(name));
+        }
+        const start = p.pos;
+        if (p.eat("(")) {
+            if (p.maybeIdent()) |name| {
+                if (p.eat(":")) {
+                    const domain = try p.term();
+                    try p.expect(")");
+                    try p.expect("->");
+                    return c.pi(name, domain, try p.under(name));
+                }
+            }
+            p.pos = start;
+        }
+        const left = try p.application();
+        // Nothing can refer to the binder of `A -> B`.
+        if (p.eat("->")) return c.pi("", left, try p.under(""));
+        return left;
+    }
+
+    fn application(p: *Parser) Error!Term {
+        var t = try p.atom();
+        // Arguments follow the function with no space, as printing writes them.
+        while (p.pos < p.src.len and p.src[p.pos] == '(') {
+            p.pos += 1;
+            while (true) {
+                t = try p.core.app(t, try p.term());
+                if (p.eat(")")) break;
+                try p.expect(",");
+            }
+        }
+        return t;
+    }
+
+    fn atom(p: *Parser) Error!Term {
+        const c = p.core;
+        if (p.eat("(")) {
+            const t = try p.term();
+            try p.expect(")");
+            return t;
+        }
+        if (p.eat("@as")) {
+            try p.expect("(");
+            const ty = try p.term();
+            try p.expect(",");
+            const t = try p.term();
+            try p.expect(")");
+            return c.ann(t, ty);
+        }
+        if (p.eat("?")) {
+            // Holes are numbered in creation order, so the number is not kept.
+            _ = p.digits();
+            return c.hole();
+        }
+        if (p.eat("#")) {
+            const past = p.digits() orelse return error.SyntaxError;
+            return c.variable(@intCast(p.scope.items.len + past));
+        }
+        const name = try p.ident();
+        if (std.mem.eql(u8, name, "Type")) return c.sort(.type0);
+        if (std.mem.eql(u8, name, "Type1")) return c.sort(.type1);
+        const names = p.scope.items;
+        for (0..names.len) |i| {
+            if (std.mem.eql(u8, names[names.len - 1 - i], name)) return c.variable(@intCast(i));
+        }
+        return error.UnknownName;
+    }
+
+    /// A term under one more binder, named `name`.
+    fn under(p: *Parser, name: []const u8) Error!Term {
+        try p.scope.append(p.core.arena, name);
+        defer _ = p.scope.pop();
+        return p.term();
+    }
+
+    fn skipSpace(p: *Parser) void {
+        while (p.pos < p.src.len and std.ascii.isWhitespace(p.src[p.pos])) p.pos += 1;
+    }
+
+    /// Consumes `token` if the text continues with it. A word must end there,
+    /// so `let` does not match the start of `letter`.
+    fn eat(p: *Parser, token: []const u8) bool {
+        p.skipSpace();
+        const rest = p.src[p.pos..];
+        if (!std.mem.startsWith(u8, rest, token)) return false;
+        if (isNameChar(token[token.len - 1]) and rest.len > token.len and isNameChar(rest[token.len])) return false;
+        p.pos += token.len;
+        return true;
+    }
+
+    fn expect(p: *Parser, token: []const u8) Error!void {
+        if (!p.eat(token)) return error.SyntaxError;
+    }
+
+    fn maybeIdent(p: *Parser) ?[]const u8 {
+        p.skipSpace();
+        const start = p.pos;
+        if (start == p.src.len or !(std.ascii.isAlphabetic(p.src[start]) or p.src[start] == '_')) return null;
+        while (p.pos < p.src.len and isNameChar(p.src[p.pos])) p.pos += 1;
+        return p.src[start..p.pos];
+    }
+
+    fn ident(p: *Parser) Error![]const u8 {
+        return p.maybeIdent() orelse error.SyntaxError;
+    }
+
+    fn digits(p: *Parser) ?u32 {
+        const start = p.pos;
+        while (p.pos < p.src.len and std.ascii.isDigit(p.src[p.pos])) p.pos += 1;
+        return std.fmt.parseInt(u32, p.src[start..p.pos], 10) catch null;
+    }
+
+    fn isNameChar(ch: u8) bool {
+        return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '\'';
+    }
+};
