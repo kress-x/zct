@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Ast = std.zig.Ast;
+const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 /// A 1-based line and column; the column counts bytes.
@@ -21,10 +22,29 @@ pub fn locate(text: []const u8, offset: usize) Location {
     return loc;
 }
 
-/// Writes the first parse error of `tree`, read from `path`, and its notes,
-/// with the message and location the Zig compiler gives them. `tree` must
-/// have an error.
-pub fn writeParseError(tree: Ast, path: []const u8, w: *Writer) Writer.Error!void {
+/// One line zct prints about a file.
+pub const Message = struct {
+    kind: Kind,
+    /// The byte offset in the file of what the message is about.
+    offset: usize,
+    text: []const u8,
+
+    pub const Kind = enum { @"error", note };
+};
+
+/// Writes `message` about the file at `path` with contents `text`, in the
+/// Zig compiler's format.
+pub fn write(w: *Writer, path: []const u8, text: []const u8, message: Message) Writer.Error!void {
+    const loc = locate(text, message.offset);
+    try w.print("{s}:{d}:{d}: {t}: {s}\n", .{ path, loc.line, loc.column, message.kind, message.text });
+}
+
+/// Appends the first parse error of `tree` and its notes to `messages`, with
+/// the text and location the Zig compiler gives them. `tree` must have an
+/// error. Byte `i` of `tree.source` is byte `base + i` of the file, for `i`
+/// below `len`; a message about a later byte, which zct added to the text it
+/// parsed, points at byte `base + len` instead.
+pub fn appendParseError(arena: Allocator, tree: Ast, base: usize, len: usize, messages: *std.ArrayList(Message)) Allocator.Error!void {
     const first = tree.errors[0];
     // As the compiler does, an invalid token that starts like a string,
     // character or comment is reported at its first bad byte, which is more
@@ -38,24 +58,31 @@ pub fn writeParseError(tree: Ast, path: []const u8, w: *Writer) Writer.Error!voi
             else => {},
         } else slice.len;
         const err: Ast.Error = .{ .tag = .invalid_byte, .token = token, .extra = .{ .offset = bad } };
-        return writeMessage(tree, path, "error", err, start + bad, w);
+        return messages.append(arena, .{ .kind = .@"error", .offset = fileOffset(base, len, start + bad), .text = try render(arena, tree, err) });
     }
-    try writeMessage(tree, path, "error", first, tree.tokenStart(first.token) + tree.errorOffset(first), w);
+    try messages.append(arena, .{
+        .kind = .@"error",
+        .offset = fileOffset(base, len, tree.tokenStart(first.token) + tree.errorOffset(first)),
+        .text = try render(arena, tree, first),
+    });
     for (tree.errors[1..]) |err| {
         if (!err.is_note) break;
-        try writeMessage(tree, path, "note", err, tree.tokenStart(err.token), w);
+        try messages.append(arena, .{ .kind = .note, .offset = fileOffset(base, len, tree.tokenStart(err.token)), .text = try render(arena, tree, err) });
     }
+}
+
+fn fileOffset(base: usize, len: usize, i: usize) usize {
+    return base + @min(i, len);
 }
 
 fn isQuotedStart(text: []const u8) bool {
     return text[0] == '"' or text[0] == '\'' or text[0] == '/' or std.mem.startsWith(u8, text, "\\\\");
 }
 
-fn writeMessage(tree: Ast, path: []const u8, kind: []const u8, err: Ast.Error, offset: usize, w: *Writer) Writer.Error!void {
-    const loc = locate(tree.source, offset);
-    try w.print("{s}:{d}:{d}: {s}: ", .{ path, loc.line, loc.column, kind });
-    try tree.renderError(err, w);
-    try w.writeByte('\n');
+fn render(arena: Allocator, tree: Ast, err: Ast.Error) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    tree.renderError(err, &out.writer) catch return error.OutOfMemory;
+    return out.written();
 }
 
 const testing = std.testing;
@@ -68,12 +95,14 @@ test "a location counts lines and bytes from 1" {
     try testing.expectEqual(Location{ .line = 3, .column = 1 }, locate(text, 6));
 }
 
-fn expectParseError(source: [:0]const u8, expected: []const u8) !void {
-    var tree = try Ast.parse(testing.allocator, source, .{});
-    defer tree.deinit(testing.allocator);
-    var out: Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try writeParseError(tree, "a.zig", &out.writer);
+fn expectParseError(text: [:0]const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tree = try Ast.parse(arena.allocator(), text, .{});
+    var messages: std.ArrayList(Message) = .empty;
+    try appendParseError(arena.allocator(), tree, 0, text.len, &messages);
+    var out: Writer.Allocating = .init(arena.allocator());
+    for (messages.items) |message| try write(&out.writer, "a.zig", text, message);
     try testing.expectEqualStrings(expected, out.written());
 }
 

@@ -94,12 +94,21 @@ Trade-off: a typo in an annotation is caught only by zct, not by the Zig compile
 ### D3. Pipeline
 
 1. Parse each file with `std.zig.Ast` and scan the source for `//@` blocks.
-2. Parse each block: its leading word, then the Zig text after it with `std.zig.Ast`, wrapped in a synthetic declaration. Attach it to its token.
+2. Parse each block: its leading word, then the Zig text after it with `std.zig.Ast`. Attach it to its token.
 3. Resolve names across the files given, following relative `@import`s and `--module name=path`.
 4. Translate checked functions, laws, lemmas and spec functions into core terms.
 5. Type-check them, filling holes with the arithmetic procedure.
 6. Run the ownership passes on checked functions: use counting, then borrow dataflow.
 7. Print diagnostics, the trust notes and the summary.
+
+Blocks (Claude's calls, made in task 3.2; the wording of every annotation error is Claude's too):
+
+- A word and its text fill one line; only ghost code spans lines, as consecutive `//@` lines with nothing but indentation before them.
+- The text after a word is parsed as one expression, and ghost code as the statements of a block, both in ZON mode from a copy of the file from the block's first `//@` to the end of its last line with everything else blanked, so the parser's errors land at the file's line and column.
+- A `//@` after code on the same line is an error ("annotation must be on its own line"), because it would sit after the token it seems to annotate.
+- `//@ check` at the top of a file may follow `//!` doc comments, which Zig requires before any declaration.
+- Ghost code may also sit just before a block's closing brace.
+- A misplaced block is reported and dropped. A malformed block is reported and kept, marked malformed, so later phases skip what depends on it; a block that is both reports only its parse error.
 
 zct never runs the code it checks. Every variable stays a symbol, so one proof covers every input. Data lives in index-based arrays and arenas, one arena per file and one per function check, freed when the check ends.
 
@@ -244,5 +253,5 @@ Claude picked these names, and none is settled until Chris chooses it, the `//@`
 - The laws digest and its file `laws.digest`.
 - Concepts: ghost code, spec function, lemma, resource, trust gap, ownership gap, the `deinit` convention.
 - Change `add-zct-v1` and the capabilities `annotations`, `contracts`, `zig-subset`, `arithmetic`, `proofs`, `laws-digest`, `ownership`, `diagnostics`, `cli`, `check-speed`, `evaluator-comparison`.
-- Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, the files `src/source.zig` and `tests/run_cases.zig`, the `.zig.invalid` suffix, and the `// expect:` comment format.
+- Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, the files `src/source.zig`, `src/annotations.zig` and `tests/run_cases.zig`, the types `source.Message`, `annotations.Block` and `annotations.Text`, the `.zig.invalid` suffix, and the `// expect:` comment format.
 - Inside the core, which users meet only in messages: the file `src/syntax.zig` and the printed syntax it reads, such as `switch (s, |x| M) { ... }` with its motive; every built-in name in `core.Builtin`, such as `refine`, `PtrConst` and `absurd`; the variant names `none`, `some`, `err` and `ok`; the multiplicity prefixes `0` and `1`, as in `(1 x: A) -> B`, `let 0 x = v; body` and `switch (1 s, |x| M)`; the type `Multiplicity`; the file `src/arith.zig` and its `Limits`, `Verdict`, `Unproven` and `Assignment`; the type `check.Unfilled`; and the errors `NoSuchField`, `MultiplicityMismatch` and `GaveUp`.

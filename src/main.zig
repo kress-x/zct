@@ -16,4 +16,5 @@ test {
     _ = cli;
     _ = @import("files.zig");
     _ = @import("source.zig");
+    _ = @import("annotations.zig");
 }

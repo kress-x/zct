@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const files = @import("files.zig");
 const source = @import("source.zig");
+const annotations = @import("annotations.zig");
 
 /// The process exit status.
 pub const Status = enum(u8) {
@@ -53,9 +54,15 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             },
         };
         const tree = try std.zig.Ast.parse(arena.allocator(), text, .{});
+        var messages: std.ArrayList(source.Message) = .empty;
         if (tree.errors.len > 0) {
-            try source.writeParseError(tree, path, stderr);
-            status = .errors;
+            try source.appendParseError(arena.allocator(), tree, 0, text.len, &messages);
+        } else {
+            _ = try annotations.scan(arena.allocator(), tree, &messages);
+        }
+        for (messages.items) |message| {
+            try source.write(stderr, path, text, message);
+            if (message.kind == .@"error") status = .errors;
         }
     }
     return status;
