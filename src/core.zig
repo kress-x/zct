@@ -63,6 +63,14 @@ pub const Builtin = enum {
     Result,
     Empty,
     absurd,
+    /// `decideLt(x, y)`, `decideLe(x, y)` and `decideEq(x, y)` compare two
+    /// integers at run time: each is a `union(enum) { false, true }` whose
+    /// payload proves the comparison or its negation, which is how a Zig
+    /// condition becomes a fact on each path. No rule reduces them.
+    /// Provisional names.
+    decideLt,
+    decideLe,
+    decideEq,
 };
 
 /// How many times a binding may be used at run time (design D4). Specs and

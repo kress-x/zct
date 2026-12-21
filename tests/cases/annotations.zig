@@ -9,7 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 // expect: 13:5: error: unsupported construct: 'ensures'
-// expect: 16:5: error: unsupported construct: 'var' declaration
+// expect: 17:9: error: unsupported construct: 'invariant'
 //@ ensures |r| r <= xs.len
 /// Counts the bytes of `xs` equal to `v`.
 fn count(xs: []const u8, v: u8) usize {
@@ -22,7 +22,7 @@ fn count(xs: []const u8, v: u8) usize {
 }
 
 // expect: 27:5: error: unsupported construct: 'decreases'
-// expect: 29:5: error: unsupported construct: 'if'
+// expect: 30:14: error: unsupported construct: indexing
 /// Whether `xs` holds `v`.
 //@ decreases xs.len
 fn contains(xs: []const u8, v: u8) bool {

@@ -232,6 +232,30 @@ test "Empty has no values, and absurd turns one into anything" {
     try expectRejected("@as(Bool -> Int, |b| switch (b, |_| Int) {})", error.TypeMismatch);
 }
 
+test "a decision gives each prong a proof of the comparison or of its negation" {
+    try expectAccepted(
+        "@as(Int -> Int -> Int, |x| |y| switch (decideLt(x, y), |_| Int) { .false => |p| let 0 q = @as(le(y, x), p); 0, .true => |p| let 0 q = @as(lt(x, y), p); 1 })",
+        "Int -> Int -> Int",
+    );
+    try expectAccepted(
+        "@as(Int -> Int -> Int, |x| |y| switch (decideLe(x, y), |_| Int) { .false => |p| let 0 q = @as(lt(y, x), p); 0, .true => |p| let 0 q = @as(le(x, y), p); 1 })",
+        "Int -> Int -> Int",
+    );
+    try expectAccepted(
+        "@as(Int -> Int, |x| switch (decideEq(x, 3), |_| Int) { .false => |p| let 0 q = @as(Eq(Int, x, 3) -> Empty, p); 0, .true => |p| let 0 q = @as(Eq(Int, x, 3), p); 1 })",
+        "Int -> Int",
+    );
+    try expectRejected("@as(Int -> Int -> Int, |x| |y| switch (decideLe(x, y), |_| Int) { .false => |p| let 0 q = @as(le(x, y), p); 0, .true => |p| 1 })", error.TypeMismatch);
+}
+
+test "a decision stays stuck, even on literals" {
+    try expectNormal("decideLt(1, 2)", "decideLt(1, 2)");
+    try expectNormal(
+        "|x| switch (decideEq(x, 3), |_| Int) { .false => |_| 0, .true => |_| 1 }",
+        "|x| switch (decideEq(x, 3), |_| Int) { .false => 0, .true => 1 }",
+    );
+}
+
 test "a switch needs one prong per variant, in order, each given its payload" {
     try expectAccepted(
         "@as(Option(Int) -> Int, |o| switch (o, |_| Int) { .none => 0, .some => |n| n })",

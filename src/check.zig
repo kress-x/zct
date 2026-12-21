@@ -281,6 +281,9 @@ fn typeSource(b: core.Builtin) []const u8 {
         .Option => "(0 T: Type) -> Type",
         .Result => "(0 E: Type) -> (0 T: Type) -> Type",
         .absurd => "(0 A: Type) -> (0 e: Empty) -> A",
+        .decideLt => "(1 x: Int) -> (1 y: Int) -> union(enum) { false: le(y, x), true: lt(x, y) }",
+        .decideLe => "(1 x: Int) -> (1 y: Int) -> union(enum) { false: lt(y, x), true: le(x, y) }",
+        .decideEq => "(1 x: Int) -> (1 y: Int) -> union(enum) { false: Eq(Int, x, y) -> Empty, true: Eq(Int, x, y) }",
     };
 }
 

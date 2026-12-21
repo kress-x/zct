@@ -82,6 +82,14 @@ test "a refinement obligation is rejected with the related facts and values that
     );
 }
 
+test "a decision's payload is a fact in its prong, and its negation in the other" {
+    // Only the true prong knows i < n, so only its hole is filled.
+    try expectUnfilled(
+        "@as((i: Int) -> (n: Int) -> le(n, 10) -> Int, |i| |n| |h| switch (decideLt(i, n), |_| Int) { .false => |p| let 0 a = @as(le(add(i, 1), 10), ?); 0, .true => |p| let 0 b = @as(le(add(i, 1), 10), ?); 1 })",
+        "?0 le(add(#3, 1), 10) from le(#2, 10), le(#2, #3) with #3 = 10, #2 = 0",
+    );
+}
+
 test "a hole whose type is not arithmetic is rejected with no facts" {
     try expectUnfilled("@as(Type, ?)", "?0 Type");
 }
