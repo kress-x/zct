@@ -24,6 +24,11 @@
 //! facts, take part. When the cases or the constraints of a case outgrow
 //! their limit, or a coefficient outgrows `i128`, the procedure gives up,
 //! which is an error, never a proof.
+//!
+//! When a case has a solution, going back through its elimination steps
+//! gives each atom an integer value, the one nearest 0 that the constraints
+//! allow. The values are a counterexample only if the facts and the negated
+//! goal evaluate to true on them, each product computed from its factors.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,7 +48,16 @@ pub const Limits = struct {
 };
 
 /// Provisional name.
-pub const Verdict = enum { proven, unproven };
+pub const Verdict = union(enum) {
+    proven,
+    /// The values, when the procedure finds them, that satisfy the facts
+    /// and break the goal.
+    unproven: ?[]const Assignment,
+};
+
+/// A value for an atom that the facts or the goal read. Products are left
+/// out, since their factors give their values. Provisional name.
+pub const Assignment = struct { atom: *const Value, value: i128 };
 
 pub const Error = Allocator.Error || error{
     /// The procedure stopped at a limit before it could decide. Provisional
@@ -53,7 +67,8 @@ pub const Error = Allocator.Error || error{
 
 /// Whether `facts` prove `goal`, all of them well-typed types under `depth`
 /// binders.
-/// `gpa` holds the procedure's own data until it returns.
+/// `gpa` holds the procedure's own data until it returns; a counterexample
+/// is allocated from the core's arena.
 pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -94,7 +109,18 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     };
     for (try p.cases(whole)) |case| {
         if (case.len > limits.constraints) return error.GaveUp;
-        if (!try p.refute(case, column, columns, limits.constraints)) return .unproven;
+        var steps: std.ArrayList(Step) = .empty;
+        if (try p.refute(case, column, columns, limits.constraints, &steps)) continue;
+        const values = try backSubstitute(p.arena, steps.items, columns) orelse return .{ .unproven = null };
+        var e: Evaluation = .{ .p = &p, .related = related, .column = column, .values = values };
+        const holds = e.holds(whole) catch |err| switch (err) {
+            error.GaveUp => false,
+            else => |other| return other,
+        };
+        if (!holds) return .{ .unproven = null };
+        const out = try c.arena.alloc(Assignment, e.read.items.len);
+        for (e.read.items, out) |i, *a| a.* = .{ .atom = p.atoms.items[i], .value = e.free(i) };
+        return .{ .unproven = out };
     }
     return .proven;
 }
@@ -120,6 +146,9 @@ const Linear = struct {
 
 /// A leaf with one coefficient per column.
 const Row = struct { coefs: []i128, bound: i128 };
+
+/// One elimination step: the rows before it, and the column it eliminated.
+const Step = struct { rows: []const Row, column: usize };
 
 const Prover = struct {
     c: *Core,
@@ -227,8 +256,9 @@ const Prover = struct {
     }
 
     /// Whether `leaves` have no solution, by Fourier-Motzkin elimination.
-    /// Each step eliminates the atom that leaves the fewest constraints.
-    fn refute(p: *Prover, leaves: []const Leaf, column: []const u32, columns: u32, limit: usize) Error!bool {
+    /// Each step eliminates the atom that leaves the fewest constraints, and
+    /// is added to `steps`.
+    fn refute(p: *Prover, leaves: []const Leaf, column: []const u32, columns: u32, limit: usize, steps: *std.ArrayList(Step)) Error!bool {
         var rows: std.ArrayList(Row) = .empty;
         for (leaves) |leaf| {
             const coefs = try p.arena.alloc(i128, columns);
@@ -255,6 +285,7 @@ const Prover = struct {
             }
             const j = best orelse return false;
             if (best_size > limit) return error.GaveUp;
+            try steps.append(p.arena, .{ .rows = rows.items, .column = j });
             var next: std.ArrayList(Row) = .empty;
             for (rows.items) |r| if (r.coefs[j] == 0) try next.append(p.arena, r);
             for (rows.items) |up| if (up.coefs[j] > 0) for (rows.items) |down| if (down.coefs[j] < 0) {
@@ -264,6 +295,84 @@ const Prover = struct {
         }
     }
 };
+
+/// Evaluates formulas and `Int` terms, with the values of a case's
+/// columns for the free atoms, which are those that are not products.
+const Evaluation = struct {
+    p: *Prover,
+    related: []const bool,
+    column: []const u32,
+    values: []const i128,
+    /// The free atoms read so far, by index, each once.
+    read: std.ArrayList(u32) = .empty,
+
+    fn holds(e: *Evaluation, f: Formula) Error!bool {
+        switch (f) {
+            .leaf => |l| {
+                var sum: i128 = 0;
+                for (l.coefs) |cf| sum = try add(sum, try mul(cf.value, try e.term(e.p.atoms.items[cf.atom])));
+                return sum <= l.bound;
+            },
+            .all => |parts| {
+                for (parts) |part| if (!try e.holds(part)) return false;
+                return true;
+            },
+            .any => |parts| {
+                for (parts) |part| if (try e.holds(part)) return true;
+                return false;
+            },
+        }
+    }
+
+    fn term(e: *Evaluation, v: *const Value) Error!i128 {
+        if (v.* == .int) return v.int;
+        if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
+        if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
+        if (builtinArgs(v, .mul, 2)) |a| return mul(try e.term(a[0]), try e.term(a[1]));
+        const i = try e.p.atom(v);
+        if (std.mem.indexOfScalar(u32, e.read.items, i) == null) try e.read.append(e.p.arena, i);
+        return e.free(i);
+    }
+
+    /// The value of free atom `i`: its column's, or 0 when it has none,
+    /// as for an atom met only inside a product.
+    fn free(e: *const Evaluation, i: u32) i128 {
+        return if (i < e.related.len and e.related[i]) e.values[e.column[i]] else 0;
+    }
+};
+
+/// Integer values for the columns that satisfy the rows of every step, found
+/// by going back from the last step: each eliminated column takes the value
+/// nearest 0 between the bounds its rows give it, and any other column 0.
+/// Null when a column has no integer between its bounds, or a number
+/// outgrows `i128`.
+fn backSubstitute(arena: Allocator, steps: []const Step, columns: u32) Allocator.Error!?[]i128 {
+    const values = try arena.alloc(i128, columns);
+    @memset(values, 0);
+    var i = steps.len;
+    while (i > 0) {
+        i -= 1;
+        const j = steps[i].column;
+        var lo: i128 = std.math.minInt(i128);
+        var hi: i128 = std.math.maxInt(i128);
+        for (steps[i].rows) |r| {
+            const c = r.coefs[j];
+            if (c == 0) continue;
+            // c times the value of column j <= rest. Column j is eliminated
+            // only once, so its value is still 0 here.
+            var rest = r.bound;
+            for (r.coefs, values) |k, v| rest = sub(rest, mul(k, v) catch return null) catch return null;
+            if (c > 0) {
+                hi = @min(hi, std.math.divFloor(i128, rest, c) catch return null);
+            } else {
+                lo = @max(lo, std.math.divCeil(i128, rest, c) catch return null);
+            }
+        }
+        if (lo > hi) return null;
+        values[j] = std.math.clamp(0, lo, hi);
+    }
+    return values;
+}
 
 fn junction(parts: []const Formula, conjunction: bool) Formula {
     return if (conjunction) .{ .all = parts } else .{ .any = parts };

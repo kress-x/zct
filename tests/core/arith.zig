@@ -1,7 +1,8 @@
 //! The arithmetic procedure (design D7 and the arithmetic spec): it proves
 //! goals in linear integer arithmetic from the facts in scope, treats
 //! non-linear terms as atoms, uses only facts related to the goal, and gives
-//! up, as an error, past its limits.
+//! up, as an error, past its limits. When a goal stays unproven, it gives
+//! values that break it, if it finds any that evaluate correctly.
 
 const std = @import("std");
 const zct = @import("zct");
@@ -13,25 +14,54 @@ const Limits = zct.arith.Limits;
 /// `source`, the facts in scope, prove its result type. Parameters such as
 /// `(x: Int)` only bring variables into scope. The result type must not be
 /// a function type, which would read as more parameters.
-fn prove(source: []const u8, limits: Limits) zct.arith.Error!zct.arith.Verdict {
+fn prove(source: []const u8, limits: Limits) zct.arith.Error!std.meta.Tag(zct.arith.Verdict) {
     return proveWith(std.testing.allocator, source, limits);
 }
 
 /// `prove`, with `gpa` for the procedure's own data.
-fn proveWith(gpa: std.mem.Allocator, source: []const u8, limits: Limits) zct.arith.Error!zct.arith.Verdict {
+fn proveWith(gpa: std.mem.Allocator, source: []const u8, limits: Limits) zct.arith.Error!std.meta.Tag(zct.arith.Verdict) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    const term = zct.syntax.parse(&c, source) catch unreachable;
-    _ = zct.check.infer(&c, .empty, term) catch unreachable;
-    var ty = try zct.normalize.eval(&c, null, term);
+    return std.meta.activeTag(try proveIn(&c, gpa, source, limits));
+}
+
+/// `prove`, with the verdict and its values allocated in `c`.
+fn proveIn(c: *Core, gpa: std.mem.Allocator, source: []const u8, limits: Limits) zct.arith.Error!zct.arith.Verdict {
+    const term = zct.syntax.parse(c, source) catch unreachable;
+    _ = zct.check.infer(c, .empty, term) catch unreachable;
+    var ty = try zct.normalize.eval(c, null, term);
     var facts: std.ArrayList(*const Value) = .empty;
     var depth: u32 = 0;
     while (ty.* == .pi) : (depth += 1) {
-        try facts.append(arena.allocator(), ty.pi.domain);
-        ty = try zct.normalize.instantiate(&c, ty.pi.codomain, try zct.normalize.variable(&c, depth));
+        try facts.append(c.arena, ty.pi.domain);
+        ty = try zct.normalize.instantiate(c, ty.pi.codomain, try zct.normalize.variable(c, depth));
     }
-    return zct.arith.prove(&c, gpa, depth, facts.items, ty, limits);
+    return zct.arith.prove(c, gpa, depth, facts.items, ty, limits);
+}
+
+/// The values that the counterexample for `source` gives its first `n`
+/// parameters, by position, null for one it leaves out; null when the
+/// procedure finds no counterexample. `source` must stay unproven, and no
+/// atom may be given twice.
+fn counterexample(comptime n: usize, source: []const u8) !?[n]?i128 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const assignments = switch (try proveIn(&c, std.testing.allocator, source, .{})) {
+        .proven => return error.TestUnexpectedResult,
+        .unproven => |values| values orelse return null,
+    };
+    var out: [n]?i128 = @splat(null);
+    for (assignments) |a| {
+        const atom = a.atom;
+        if (atom.* == .neutral and atom.neutral.head == .level and atom.neutral.spine == null and atom.neutral.head.level < n) {
+            // Each atom has one value.
+            if (out[atom.neutral.head.level] != null) return error.TestUnexpectedResult;
+            out[atom.neutral.head.level] = a.value;
+        }
+    }
+    return out;
 }
 
 fn expectProven(source: []const u8) !void {
@@ -218,4 +248,67 @@ test "the procedure gives up when a number outgrows 128 bits" {
     try expectUnproven(std.fmt.comptimePrint(bound, .{"3"}));
     // A coefficient of -2^127 alone has a common factor of 2^127.
     try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(sub(sub(0, mul(" ++ max ++ ", x)), x), 0) -> le(0, x)", .{}));
+}
+
+test "an unproven goal comes with values that satisfy the facts and break it" {
+    // a + b overflows u32.
+    const values = (try counterexample(2,
+        \\(a: Int) -> (b: Int) ->
+        \\le(0, a) -> le(a, 4294967295) -> le(0, b) -> le(b, 4294967295) ->
+        \\le(add(a, b), 4294967295)
+    )).?;
+    const a = values[0].?;
+    const b = values[1].?;
+    try std.testing.expect(0 <= a and a <= 4294967295);
+    try std.testing.expect(0 <= b and b <= 4294967295);
+    try std.testing.expect(a + b > 4294967295);
+}
+
+test "each value is the one nearest 0 that the facts allow" {
+    try std.testing.expectEqual([1]?i128{3}, (try counterexample(1, "(x: Int) -> le(x, 10) -> le(x, 2)")).?);
+    try std.testing.expectEqual([1]?i128{-3}, (try counterexample(1, "(x: Int) -> le(sub(0, 10), x) -> le(sub(0, 2), x)")).?);
+    try std.testing.expectEqual([2]?i128{ 3, -2 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(3, x) -> le(y, sub(0, 2)) -> le(add(x, y), 0)")).?);
+}
+
+test "values satisfy a fact that is a disjunction through one of its cases" {
+    try std.testing.expectEqual([1]?i128{0}, (try counterexample(1, "(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> le(2, x)")).?);
+}
+
+test "values on which a product does not evaluate as its atom are dropped" {
+    // The atom x * x can be -1, but no value of x gives that.
+    try std.testing.expectEqual(null, try counterexample(1, "(x: Int) -> le(0, mul(x, x))"));
+}
+
+test "a bound that is not a whole number is rounded toward the values the facts allow" {
+    // y is -1, so 2x <= 3y gives x <= -1.5, and x takes -2.
+    try std.testing.expectEqual([2]?i128{ -2, -1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(2, x), mul(3, y)) -> le(y, sub(0, 1)) -> le(sub(0, 1), y) -> le(0, x)")).?);
+    // y is 1, so 3y <= 2x gives x >= 1.5, and x takes 2.
+    try std.testing.expectEqual([2]?i128{ 2, 1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(3, y), mul(2, x)) -> le(y, 1) -> le(1, y) -> le(x, 0)")).?);
+}
+
+test "a product takes the value its factors give" {
+    // x is 1, so the atom (x + 2 - 1) * x is 2, which breaks the goal.
+    try std.testing.expectEqual([1]?i128{1}, (try counterexample(1,
+        \\(x: Int) -> le(1, x) -> le(x, 1) ->
+        \\le(mul(sub(add(x, 2), 1), x), add(x, 1)) -> le(mul(sub(add(x, 2), 1), x), 1)
+    )).?);
+}
+
+test "values on which evaluation outgrows 128 bits are dropped" {
+    // x = 2^126 + 1 breaks the goal, but 2x does not fit in 128 bits.
+    try std.testing.expectEqual(null, try counterexample(1, "(x: Int) -> le(85070591730234615865843651857942052865, x) -> lt(add(x, x), 0)"));
+}
+
+test "a goal left open with no integer values for the facts comes without values" {
+    // 27 <= 11x + 13y <= 45 and -10 <= 7x - 9y <= 4 have rational solutions,
+    // which elimination keeps, but no integer one, so the goal stays unproven
+    // and back-substitution finds no values.
+    const src =
+        \\(x: Int) -> (y: Int) ->
+        \\le(27, add(mul(11, x), mul(13, y))) -> le(add(mul(11, x), mul(13, y)), 45) ->
+        \\le(sub(0, 10), sub(mul(7, x), mul(9, y))) -> le(sub(mul(7, x), mul(9, y)), 4) ->
+        \\le(add(x, 1), x)
+    ;
+    try std.testing.expectEqual(.unproven, try prove(src, .{}));
+    try std.testing.expectEqual(null, try counterexample(2, src));
 }
