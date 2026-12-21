@@ -26,6 +26,11 @@ pub const Builtin = enum {
     add,
     sub,
     mul,
+    /// `div(x, d, p, q)` is `x` divided by `d`, rounded down, given proofs
+    /// `p` of `0 <= x` and `q` of `0 < d`. Its type gives the quotient's
+    /// bounds as a refinement, and no rule reduces it. Provisional name, as
+    /// are the names of the refinement's fields.
+    div,
     le,
     lt,
     Eq,

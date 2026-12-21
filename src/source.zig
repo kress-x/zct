@@ -79,6 +79,28 @@ fn isQuotedStart(text: []const u8) bool {
     return text[0] == '"' or text[0] == '\'' or text[0] == '/' or std.mem.startsWith(u8, text, "\\\\");
 }
 
+/// Sorts `messages` by where they point, keeping each note after the error
+/// before it, and messages at the same place in the order they came.
+/// Provisional name.
+pub fn sortByLocation(arena: Allocator, messages: []Message) Allocator.Error!void {
+    const Keyed = struct {
+        key: usize,
+        message: Message,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.key < b.key;
+        }
+    };
+    const keyed = try arena.alloc(Keyed, messages.len);
+    var key: usize = 0;
+    for (messages, keyed) |message, *k| {
+        if (message.kind == .@"error") key = message.offset;
+        k.* = .{ .key = key, .message = message };
+    }
+    std.mem.sort(Keyed, keyed, {}, Keyed.lessThan);
+    for (messages, keyed) |*message, k| message.* = k.message;
+}
+
 fn render(arena: Allocator, tree: Ast, err: Ast.Error) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     tree.renderError(err, &out.writer) catch return error.OutOfMemory;
@@ -116,4 +138,19 @@ test "a parse error is reported where the compiler reports it" {
     // and at the first bad byte of an unterminated string.
     try expectParseError("const s = \"abc;\n", "a.zig:1:16: error: string literal contains invalid byte: '\\n'\n");
     try expectParseError("fn f() u8 {\n    return \"a\tb\";\n}\n", "a.zig:2:14: error: string literal contains invalid byte: '\\t'\n");
+}
+
+test "messages sort by location, each note after its error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var messages = [_]Message{
+        .{ .kind = .@"error", .offset = 10, .text = "late" },
+        .{ .kind = .note, .offset = 3, .text = "note of late" },
+        .{ .kind = .@"error", .offset = 5, .text = "early" },
+        .{ .kind = .@"error", .offset = 5, .text = "early too" },
+    };
+    try sortByLocation(arena.allocator(), &messages);
+    var texts: [messages.len][]const u8 = undefined;
+    for (messages, &texts) |m, *t| t.* = m.text;
+    try testing.expectEqualDeep([_][]const u8{ "early", "early too", "late", "note of late" }, texts);
 }

@@ -34,6 +34,10 @@ pub const Block = struct {
     text: ?Text = null,
     /// Whether the text did not parse. zct has reported why.
     malformed: bool = false,
+    /// Whether the block is a `check` at the top of the file, before any
+    /// token but `//!` comments, so every function in the file is checked,
+    /// even when a function follows it directly. Provisional name.
+    file_wide: bool = false,
 };
 
 /// Zig text from a block: an expression after a word, or ghost code as a
@@ -166,6 +170,7 @@ const Scanner = struct {
                 .invariant => s.fail(word_start, "'invariant' must come before a loop", .{}),
             };
         }
+        block.file_wide = word == .check and s.at_top;
         try s.blocks.append(s.arena, block);
     }
 

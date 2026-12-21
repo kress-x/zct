@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const files = @import("files.zig");
 const source = @import("source.zig");
 const annotations = @import("annotations.zig");
+const translate = @import("translate.zig");
 
 /// The process exit status.
 pub const Status = enum(u8) {
@@ -58,7 +59,9 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         if (tree.errors.len > 0) {
             try source.appendParseError(arena.allocator(), tree, 0, text.len, &messages);
         } else {
-            _ = try annotations.scan(arena.allocator(), tree, &messages);
+            const blocks = try annotations.scan(arena.allocator(), tree, &messages);
+            try translate.checkFile(gpa, arena.allocator(), tree, blocks, &messages);
+            try source.sortByLocation(arena.allocator(), messages.items);
         }
         for (messages.items) |message| {
             try source.write(stderr, path, text, message);

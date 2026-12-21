@@ -17,4 +17,5 @@ test {
     _ = @import("files.zig");
     _ = @import("source.zig");
     _ = @import("annotations.zig");
+    _ = @import("translate.zig");
 }

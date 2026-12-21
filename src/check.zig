@@ -47,7 +47,10 @@
 //! Function types that differ in a multiplicity are different types.
 //!
 //! A hole is a proof that the arithmetic procedure must find: its type must
-//! follow from the types of the binders in scope, the facts.
+//! follow from the types of the binders in scope, the facts. A context that
+//! collects unfilled holes records each one and goes on, as if the hole were
+//! filled, so one check finds every obligation that fails; otherwise the
+//! first one fails the check.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -101,9 +104,10 @@ pub const Context = struct {
     /// Each use here of a binder below this level counts as many uses, as in
     /// an argument that a function may use many times.
     many_below: u32 = 0,
-    /// Where `check` puts what it knew about a hole before it fails with
-    /// `UnfilledHole`.
-    unfilled: ?*Unfilled = null,
+    /// Where `check` records each hole the facts do not prove, instead of
+    /// failing with `UnfilledHole` or `GaveUp`. Allocated from the core's
+    /// arena.
+    unfilled: ?*std.ArrayList(Unfilled) = null,
 
     pub const empty: Context = .{};
 
@@ -138,14 +142,13 @@ pub const Context = struct {
 
 /// A hole whose type the facts in scope do not prove. Provisional name.
 pub const Unfilled = struct {
+    /// The hole's number, as `Node.hole` gives it.
+    hole: u32,
     /// The hole's type, under `depth` binders.
     goal: *const Value,
     depth: u32,
-    /// The facts that share an atom with the goal, outermost binder first.
-    facts: []const *const Value,
-    /// Values that satisfy the facts and break the goal, when the procedure
-    /// finds them.
-    values: ?[]const arith.Assignment,
+    /// What the procedure knew about the goal, or null when it gave up.
+    why: ?arith.Unproven,
 };
 
 pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
@@ -256,6 +259,7 @@ fn typeSource(b: core.Builtin) []const u8 {
     return switch (b) {
         .Int => "Type",
         .add, .sub, .mul => "(1 x: Int) -> (1 y: Int) -> Int",
+        .div => "(1 x: Int) -> (1 d: Int) -> (0 p: le(0, x)) -> (0 q: lt(0, d)) -> {r: Int | struct { low: le(0, r), high: le(r, x), floor: le(mul(r, d), x), ceil: lt(x, add(mul(r, d), d)) }}",
         .le, .lt => "(0 x: Int) -> (0 y: Int) -> Type",
         .Eq => "(0 A: Type) -> (0 x: A) -> (0 y: A) -> Type",
         .refl => "(0 A: Type) -> (0 x: A) -> Eq(A, x, x)",
@@ -294,20 +298,22 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             try check(c, try ctx.bind(c, value, value_ty), n.body, ty);
             return release(c, ctx, n.multiplicity);
         },
-        .hole => {
+        .hole => |number| {
             const facts = try c.arena.alloc(*const Value, ctx.depth);
             var cell = ctx.types;
             for (0..ctx.depth) |i| {
                 facts[ctx.depth - 1 - i] = cell.?.value;
                 cell = cell.?.next;
             }
-            switch (try arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) {
-                .proven => {},
-                .unproven => |why| {
-                    if (ctx.unfilled) |out| out.* = .{ .goal = ty, .depth = ctx.depth, .facts = why.facts, .values = why.values };
-                    return error.UnfilledHole;
-                },
-            }
+            const why: ?arith.Unproven = if (arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) |verdict| switch (verdict) {
+                .proven => return,
+                .unproven => |why| why,
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.GaveUp => if (ctx.unfilled == null) return error.GaveUp else null,
+            };
+            const out = ctx.unfilled orelse return error.UnfilledHole;
+            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .why = why });
         },
         .record => |fields| {
             if (ty.* != .record_type or ty.record_type.len != fields.len) return error.TypeMismatch;

@@ -1,7 +1,8 @@
 //! Holes (design D7 and the checking spec): the checker asks the arithmetic
 //! procedure to prove a hole's type from the types of the binders in scope.
 //! When it cannot, the hole is rejected with the facts it used and values
-//! that break the goal.
+//! that break the goal, or recorded when the context collects unfilled
+//! holes.
 
 const std = @import("std");
 const zct = @import("zct");
@@ -24,28 +25,43 @@ fn expectAccepted(source: []const u8, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
-/// Checks that `source` is rejected for a hole, with what the checker knew
-/// about it printed as `expected`: the goal, the facts after "from", and
-/// the values after "with".
+/// Checks that `source` is rejected for its holes, and that a context that
+/// collects them records what the checker knew about each, printed as
+/// `expected`, one hole per line: its number, the goal, the facts after
+/// "from" and the values after "with", or "gave up".
 fn expectUnfilled(source: []const u8, expected: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    var u: zct.check.Unfilled = undefined;
     const term = try zct.syntax.parse(&c, source);
-    try std.testing.expectError(error.UnfilledHole, zct.check.infer(&c, .{ .unfilled = &u }, term));
+    if (zct.check.infer(&c, .empty, term)) |_| {
+        return error.TestExpectedError;
+    } else |err| switch (err) {
+        error.UnfilledHole, error.GaveUp => {},
+        else => return err,
+    }
+    var unfilled: std.ArrayList(zct.check.Unfilled) = .empty;
+    _ = try zct.check.infer(&c, .{ .unfilled = &unfilled }, term);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const w = &out.writer;
-    try printValue(&c, u.depth, u.goal, w);
-    for (u.facts, 0..) |f, i| {
-        try w.writeAll(if (i == 0) " from " else ", ");
-        try printValue(&c, u.depth, f, w);
-    }
-    for (u.values orelse &.{}, 0..) |a, i| {
-        try w.writeAll(if (i == 0) " with " else ", ");
-        try printValue(&c, u.depth, a.atom, w);
-        try w.print(" = {d}", .{a.value});
+    for (unfilled.items, 0..) |u, n| {
+        if (n > 0) try w.writeAll("\n");
+        try w.print("?{d} ", .{u.hole});
+        try printValue(&c, u.depth, u.goal, w);
+        const why = u.why orelse {
+            try w.writeAll(" gave up");
+            continue;
+        };
+        for (why.facts, 0..) |f, i| {
+            try w.writeAll(if (i == 0) " from " else ", ");
+            try printValue(&c, u.depth, f, w);
+        }
+        for (why.values orelse &.{}, 0..) |a, i| {
+            try w.writeAll(if (i == 0) " with " else ", ");
+            try printValue(&c, u.depth, a.atom, w);
+            try w.print(" = {d}", .{a.value});
+        }
     }
     try std.testing.expectEqualStrings(expected, out.written());
 }
@@ -62,12 +78,20 @@ test "a refinement obligation is rejected with the related facts and values that
     // as #k, k binders out: n is #4 under the five parameters.
     try expectUnfilled(
         "@as((n: Int) -> le(n, 10) -> (m: Int) -> le(m, 3) -> le(-5, n) -> {x: Int | le(0, x)}, |n| |h| |m| |g| |k| refine(Int, |x| le(0, x), n, ?))",
-        "le(0, #4) from le(#4, 10), le(-5, #4) with #4 = -1",
+        "?0 le(0, #4) from le(#4, 10), le(-5, #4) with #4 = -1",
     );
 }
 
 test "a hole whose type is not arithmetic is rejected with no facts" {
-    try expectUnfilled("@as(Type, ?)", "Type");
+    try expectUnfilled("@as(Type, ?)", "?0 Type");
+}
+
+test "a context that collects unfilled holes records each one and takes it as proven after" {
+    // ?1 fails as ?0 does, and ?2 follows from ?0 taken as proven.
+    try expectUnfilled(
+        "@as((n: Int) -> Int, |n| let 0 a = @as(le(n, 10), ?); let 0 b = @as(le(0, n), ?); let 0 c = @as(le(n, 11), ?); n)",
+        "?0 le(#0, 10) with #0 = 11\n?1 le(0, #1) from le(#1, 10) with #1 = -1",
+    );
 }
 
 test "a hole that needs more cases than the limit makes the checker give up" {
@@ -81,4 +105,5 @@ test "a hole that needs more cases than the limit makes the checker give up" {
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
     try std.testing.expectError(error.GaveUp, zct.check.infer(&c, .empty, try zct.syntax.parse(&c, seven)));
+    try expectUnfilled(seven, "?0 le(0, #7) gave up");
 }
