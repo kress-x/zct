@@ -12,6 +12,17 @@
 //! Built-ins take their types from a table written in the syntax
 //! `syntax.parse` reads. Borrow tags make no difference here: `Ptr(T)` and
 //! `PtrConst(T)` are the same type to the checker.
+//!
+//! Record literals and injections are checked against a record or sum type,
+//! as Zig's `.{}` and `.a` need a result type. Record and sum types are equal
+//! when their fields have the same names and types in the same order; Zig's
+//! own compiler already tells apart two structs that only look alike.
+//!
+//! A `switch` prong whose payload has type `struct {}` sees that payload as
+//! `.{}`, its one value. Without this, a proof by cases on `Bool` could not
+//! show anything about `.false`: the prong would see `.false(p)` for some
+//! unknown `p`, and equality by normalization has no eta rule to tell that
+//! `p` is `.{}`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -42,6 +53,8 @@ pub const Error = Allocator.Error || error{
     UnfilledHole,
     /// Recursive definitions are checked once their measures can be.
     Unsupported,
+    /// A field access on a value whose type has no field of that name.
+    NoSuchField,
 };
 
 /// The binders in scope: their values and their types, innermost first.
@@ -104,10 +117,41 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             try check(c, ctx, n.term, ty);
             return ty;
         },
-        .lambda, .hole => return error.CannotInfer,
+        .lambda, .hole, .record, .inject => return error.CannotInfer,
         .rec => return error.Unsupported,
         .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
         .builtin => |b| return eval(c, null, try builtinType(c, b)),
+        // A record or sum type lives in the largest sort of its members.
+        .record_type, .sum_type => |fields| {
+            var larger: core.Sort = .type0;
+            for (fields) |f| {
+                if (try sortOf(c, ctx, f.term) == .type1) larger = .type1;
+            }
+            return make(c, .{ .sort = larger });
+        },
+        .field => |n| {
+            const ty = try infer(c, ctx, n.record);
+            if (ty.* != .record_type) return error.NoSuchField;
+            return normalize.find(ty.record_type, n.name) orelse error.NoSuchField;
+        },
+        .match => |n| {
+            const ty = try infer(c, ctx, n.scrutinee);
+            if (ty.* != .sum_type) return error.TypeMismatch;
+            const variants = ty.sum_type;
+            _ = try sortOf(c, try ctx.assume(c, ty), n.motive);
+            if (n.branches.len != variants.len) return error.TypeMismatch;
+            for (n.branches, variants) |b, v| {
+                if (!std.mem.eql(u8, b.name, v.name)) return error.TypeMismatch;
+                // The branch proves the motive for this variant applied to its
+                // payload. A payload of type `struct {}` is `.{}`, its one value.
+                const unit = v.value.* == .record_type and v.value.record_type.len == 0;
+                const payload = if (unit) try make(c, .{ .record = &.{} }) else try variable(c, ctx.depth);
+                const injected = try make(c, .{ .inject = .{ .name = v.name, .payload = payload } });
+                const goal = try eval(c, try push(c, ctx.env, injected), n.motive);
+                try check(c, try ctx.bind(c, payload, v.value), b.body, goal);
+            }
+            return eval(c, try push(c, ctx.env, try eval(c, ctx.env, n.scrutinee)), n.motive);
+        },
     }
 }
 
@@ -141,6 +185,10 @@ fn typeSource(b: core.Builtin) []const u8 {
         .len => "(T: Type) -> Slice(T) -> Int",
         .at => "(T: Type) -> (s: Slice(T)) -> (i: Int) -> le(0, i) -> lt(i, len(T, s)) -> T",
         .Array => "Int -> Type -> Type",
+        .Bool, .Empty => "Type",
+        .Option => "Type -> Type",
+        .Result => "Type -> Type -> Type",
+        .absurd => "(A: Type) -> Empty -> A",
     };
 }
 
@@ -159,6 +207,18 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             return check(c, try ctx.bind(c, value, value_ty), n.body, ty);
         },
         .hole => return error.UnfilledHole,
+        .record => |fields| {
+            if (ty.* != .record_type or ty.record_type.len != fields.len) return error.TypeMismatch;
+            for (fields, ty.record_type) |f, e| {
+                if (!std.mem.eql(u8, f.name, e.name)) return error.TypeMismatch;
+                try check(c, ctx, f.term, e.value);
+            }
+        },
+        .inject => |n| {
+            if (ty.* != .sum_type) return error.TypeMismatch;
+            const payload_ty = normalize.find(ty.sum_type, n.name) orelse return error.TypeMismatch;
+            try check(c, ctx, n.payload, payload_ty);
+        },
         else => {
             const inferred = try infer(c, ctx, t);
             if (!try convertible(c, ctx.depth, inferred, ty)) return error.TypeMismatch;
@@ -194,6 +254,11 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
         // The checker rejects recursive definitions for now, so these only
         // match the very same closure.
         .rec => |r| return b.* == .rec and sameClosure(r, b.rec),
+        .record_type => |entries| return b.* == .record_type and try sameEntries(c, depth, entries, b.record_type),
+        .record => |entries| return b.* == .record and try sameEntries(c, depth, entries, b.record),
+        .sum_type => |entries| return b.* == .sum_type and try sameEntries(c, depth, entries, b.sum_type),
+        .inject => |n| return b.* == .inject and std.mem.eql(u8, n.name, b.inject.name) and
+            try convertible(c, depth, n.payload, b.inject.payload),
         .neutral => |n| {
             if (b.* != .neutral) return false;
             const same_head = switch (n.head) {
@@ -201,6 +266,9 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
                 .hole => |h| b.neutral.head == .hole and b.neutral.head.hole == h,
                 .rec => |r| b.neutral.head == .rec and sameClosure(r, b.neutral.head.rec),
                 .builtin => |x| b.neutral.head == .builtin and untagged(b.neutral.head.builtin) == untagged(x),
+                .field => |f| b.neutral.head == .field and std.mem.eql(u8, f.name, b.neutral.head.field.name) and
+                    try convertible(c, depth, f.record, b.neutral.head.field.record),
+                .match => |m| b.neutral.head == .match and try sameMatch(c, depth, m, b.neutral.head.match),
             };
             if (!same_head) return false;
             var x = n.spine;
@@ -214,6 +282,38 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return x == null and y == null;
         },
     }
+}
+
+/// Whether two lists of entries have the same names, in order, with
+/// convertible values.
+fn sameEntries(c: *Core, depth: u32, a: []const normalize.Entry, b: []const normalize.Entry) Allocator.Error!bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name)) return false;
+        if (!try convertible(c, depth, x.value, y.value)) return false;
+    }
+    return true;
+}
+
+/// Whether two stuck `switch`es have convertible scrutinees and branches.
+/// Scrutinees of the same sum type have their branches in the same order.
+/// The motives only type the branches: two `switch`es that differ only there
+/// give the same result for every injection, so they are not compared.
+fn sameMatch(c: *Core, depth: u32, a: anytype, b: @TypeOf(a)) Allocator.Error!bool {
+    if (!try convertible(c, depth, a.scrutinee, b.scrutinee)) return false;
+    const x = c.get(a.closure.term).match;
+    const y = c.get(b.closure.term).match;
+    if (x.branches.len != y.branches.len) return false;
+    const v = try variable(c, depth);
+    for (x.branches, y.branches) |p, q| {
+        if (!try convertible(
+            c,
+            depth + 1,
+            try instantiate(c, .{ .env = a.closure.env, .term = p.body }, v),
+            try instantiate(c, .{ .env = b.closure.env, .term = q.body }, v),
+        )) return false;
+    }
+    return true;
 }
 
 /// `b` without its borrow tag.

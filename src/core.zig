@@ -18,7 +18,9 @@ pub const Sort = enum { type0, type1 };
 /// application of one stays as it is unless a rule in `normalize.zig`
 /// reduces it, such as `add` on two literals or `fst` on a `pair`. The
 /// `...Const` variants carry the shared borrow tag; the checker ignores
-/// tags, and only the ownership passes read them. Provisional names.
+/// tags, and only the ownership passes read them. `Bool`, `Option`,
+/// `Result`, `Empty` and `absurd` have definitions in `normalize.zig` and
+/// stand for them. Provisional names.
 pub const Builtin = enum {
     Int,
     add,
@@ -44,7 +46,19 @@ pub const Builtin = enum {
     Array,
     Ptr,
     PtrConst,
+    Bool,
+    Option,
+    Result,
+    Empty,
+    absurd,
 };
+
+/// A field of a record, or a variant of a sum with its payload type.
+pub const Field = struct { name: []const u8, term: Term };
+
+/// A `switch` prong: the payload of variant `name` is bound to `binder` in
+/// `body`.
+pub const Branch = struct { name: []const u8, binder: []const u8, body: Term };
 
 pub const Node = union(enum) {
     sort: Sort,
@@ -68,6 +82,22 @@ pub const Node = union(enum) {
     /// An integer literal, of type `Int`.
     int: i128,
     builtin: Builtin,
+    /// `struct { a: A, b: B }`. Field types do not refer to other fields.
+    record_type: []const Field,
+    /// `.{ .a = x, .b = y }`, checked against a record type with the same
+    /// fields in the same order.
+    record: []const Field,
+    /// `r.a`
+    field: struct { record: Term, name: []const u8 },
+    /// `union(enum) { a: A, b: B }`. Payload types do not refer to each other.
+    sum_type: []const Field,
+    /// `.a(x)`, checked against a sum type with a variant `a`.
+    inject: struct { name: []const u8, payload: Term },
+    /// `switch (s, |x| M) { .a => |p| b }`. The motive `M`, under one binder,
+    /// gives the result type for each value of `s`, so a branch can prove
+    /// something about the variant it handles. The branches follow the order
+    /// of the variants in the sum type of `s`.
+    match: struct { scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch },
 };
 
 pub const Core = struct {
@@ -77,6 +107,8 @@ pub const Core = struct {
     holes: u32 = 0,
     /// The type of each built-in, read from its table entry on first use.
     builtin_types: std.EnumArray(Builtin, ?Term) = .initFill(null),
+    /// The definition of each built-in that has one, read on first use.
+    builtin_definitions: std.EnumArray(Builtin, ?Term) = .initFill(null),
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };
@@ -137,11 +169,39 @@ pub const Core = struct {
         return c.add(.{ .builtin = b });
     }
 
+    pub fn recordType(c: *Core, fields: []const Field) Allocator.Error!Term {
+        return c.add(.{ .record_type = fields });
+    }
+
+    pub fn record(c: *Core, fields: []const Field) Allocator.Error!Term {
+        return c.add(.{ .record = fields });
+    }
+
+    pub fn field(c: *Core, target: Term, name: []const u8) Allocator.Error!Term {
+        return c.add(.{ .field = .{ .record = target, .name = name } });
+    }
+
+    pub fn sumType(c: *Core, variants: []const Field) Allocator.Error!Term {
+        return c.add(.{ .sum_type = variants });
+    }
+
+    pub fn inject(c: *Core, name: []const u8, payload: Term) Allocator.Error!Term {
+        return c.add(.{ .inject = .{ .name = name, .payload = payload } });
+    }
+
+    pub fn match(c: *Core, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch) Allocator.Error!Term {
+        return c.add(.{ .match = .{ .scrutinee = scrutinee, .motive_name = motive_name, .motive = motive, .branches = branches } });
+    }
+
     /// Prints `t` in a Zig-like syntax: `(x: A) -> B`, `A -> B` when `B` does
     /// not use `x`, `|x| body`, `f(a, b)`, `let x = v; body`, `@as(T, t)`,
-    /// `?0` for holes, `rec f: T decreases m = body`, and `{x: A | P}` for
-    /// `Subset(A, |x| P)`. A binder whose name is already in scope, or names
-    /// a sort or a built-in, gets primes, so each name refers to one thing.
+    /// `?0` for holes, `rec f: T decreases m = body`, `{x: A | P}` for
+    /// `Subset(A, |x| P)`, and records, sums and `switch` as Zig writes them,
+    /// with the motive after the scrutinee. A variant or injection whose
+    /// payload is `struct {}` or `.{}` leaves it out, and so does a prong
+    /// that does not use its payload. A binder whose name is already in
+    /// scope, or names a sort, a keyword or a built-in, gets primes, so each
+    /// name refers to one thing.
     /// A variable bound outside `t` prints as `#i`, its index past `t`'s binders.
     pub fn print(c: *const Core, gpa: Allocator, w: *Io.Writer, t: Term) (Io.Writer.Error || Allocator.Error)!void {
         var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -162,6 +222,24 @@ pub const Core = struct {
             .ann => |n| c.mentions(n.term, index) or c.mentions(n.ty, index),
             .rec => |n| c.mentions(n.ty, index) or c.mentions(n.measure, index) or
                 c.mentions(n.body, index + 1),
+            .record_type, .record, .sum_type => |fields| for (fields) |f| {
+                if (c.mentions(f.term, index)) break true;
+            } else false,
+            .field => |n| c.mentions(n.record, index),
+            .inject => |n| c.mentions(n.payload, index),
+            .match => |n| c.mentions(n.scrutinee, index) or c.mentions(n.motive, index + 1) or
+                for (n.branches) |b| {
+                    if (c.mentions(b.body, index + 1)) break true;
+                } else false,
+        };
+    }
+
+    /// Whether `t` is `struct {}` or `.{}`, which payloads leave out.
+    fn isEmpty(c: *const Core, t: Term, kind: std.meta.Tag(Node)) bool {
+        const node = c.get(t);
+        return switch (node) {
+            .record_type, .record => |fields| node == kind and fields.len == 0,
+            else => false,
         };
     }
 };
@@ -270,6 +348,67 @@ const Printer = struct {
             },
             .int => |n| try p.w.print("{d}", .{n}),
             .builtin => |b| try p.w.writeAll(@tagName(b)),
+            .record_type => |fields| {
+                try p.w.writeAll("struct {");
+                for (fields, 0..) |f, i| {
+                    try p.w.print("{s} {s}: ", .{ if (i == 0) "" else ",", f.name });
+                    try p.term(f.term, true);
+                }
+                try p.w.writeAll(if (fields.len == 0) "}" else " }");
+            },
+            .record => |fields| {
+                try p.w.writeAll(".{");
+                for (fields, 0..) |f, i| {
+                    try p.w.print("{s} .{s} = ", .{ if (i == 0) "" else ",", f.name });
+                    try p.term(f.term, true);
+                }
+                try p.w.writeAll(if (fields.len == 0) "}" else " }");
+            },
+            .field => |n| {
+                try p.term(n.record, false);
+                try p.w.print(".{s}", .{n.name});
+            },
+            .sum_type => |variants| {
+                try p.w.writeAll("union(enum) {");
+                for (variants, 0..) |v, i| {
+                    try p.w.print("{s} {s}", .{ if (i == 0) "" else ",", v.name });
+                    if (!p.core.isEmpty(v.term, .record_type)) {
+                        try p.w.writeAll(": ");
+                        try p.term(v.term, true);
+                    }
+                }
+                try p.w.writeAll(if (variants.len == 0) "}" else " }");
+            },
+            .inject => |n| {
+                try p.w.print(".{s}", .{n.name});
+                if (!p.core.isEmpty(n.payload, .record)) {
+                    try p.w.writeByte('(');
+                    try p.term(n.payload, true);
+                    try p.w.writeByte(')');
+                }
+            },
+            .match => |n| {
+                try p.w.writeAll("switch (");
+                try p.term(n.scrutinee, true);
+                const motive_name = try p.fresh(n.motive_name);
+                try p.w.print(", |{s}| ", .{motive_name});
+                try p.under(motive_name, n.motive);
+                try p.w.writeAll(") {");
+                for (n.branches, 0..) |b, i| {
+                    try p.w.print("{s} .{s} => ", .{ if (i == 0) "" else ",", b.name });
+                    // A prong that ignores its payload leaves the capture
+                    // out, unless its body is a lambda, which would read as
+                    // one. A prong read without a capture has no name for it.
+                    if (p.core.mentions(b.body, 0) or p.core.get(b.body) == .lambda) {
+                        const name = try p.fresh(if (b.binder.len == 0) "_" else b.binder);
+                        try p.w.print("|{s}| ", .{name});
+                        try p.under(name, b.body);
+                    } else {
+                        try p.under("", b.body);
+                    }
+                }
+                try p.w.writeAll(if (n.branches.len == 0) "}" else " }");
+            },
         }
     }
 
@@ -289,9 +428,13 @@ const Printer = struct {
         return candidate;
     }
 
+    /// Words the syntax reads as something other than a variable.
     fn reserved(name: []const u8) bool {
-        return std.mem.eql(u8, name, "Type") or std.mem.eql(u8, name, "Type1") or
-            std.meta.stringToEnum(Builtin, name) != null;
+        const keywords = [_][]const u8{ "Type", "Type1", "let", "rec", "struct", "union", "switch" };
+        for (keywords) |k| {
+            if (std.mem.eql(u8, name, k)) return true;
+        }
+        return std.meta.stringToEnum(Builtin, name) != null;
     }
 
     fn inScope(p: *const Printer, name: []const u8) bool {

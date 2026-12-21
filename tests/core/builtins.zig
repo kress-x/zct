@@ -151,3 +151,179 @@ test "normalizing keeps borrow tags for the ownership passes" {
     try expectNormal("PtrConst(Int)", "PtrConst(Int)");
     try expectNormal("SliceConst(Int)", "SliceConst(Int)");
 }
+
+test "every built-in definition checks against its type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    var defined: usize = 0;
+    for (std.enums.values(zct.core.Builtin)) |b| {
+        const definition = try zct.normalize.builtinDefinition(&c, b) orelse continue;
+        const ty = try zct.normalize.eval(&c, null, try zct.check.builtinType(&c, b));
+        try zct.check.check(&c, .empty, definition, ty);
+        defined += 1;
+    }
+    try std.testing.expectEqual(5, defined);
+}
+
+test "a record literal needs the fields of its type, in order" {
+    try expectAccepted("@as(struct { a: Int, b: Bool }, .{ .a = 1, .b = .true })", "struct { a: Int, b: union(enum) { false, true } }");
+    try expectRejected("@as(struct { a: Int, b: Bool }, .{ .b = .true, .a = 1 })", error.TypeMismatch);
+    try expectRejected("@as(struct { a: Int, b: Int }, .{ .b = 1, .a = 2 })", error.TypeMismatch);
+    try expectRejected("@as(struct { a: Int, b: Bool }, .{ .a = 1 })", error.TypeMismatch);
+    try expectRejected("@as(struct { a: Int }, .{ .a = .true })", error.TypeMismatch);
+    try expectRejected("@as(Int, .{})", error.TypeMismatch);
+    try expectRejected(".{}", error.CannotInfer);
+}
+
+test "a record type lives in the largest sort of its fields" {
+    try expectAccepted("@as(Type, struct {})", "Type");
+    try expectAccepted("@as(Type1, struct { a: Int, T: Type })", "Type1");
+    try expectRejected("@as(Type, struct { a: Int, T: Type })", error.TypeMismatch);
+    try expectRejected("@as(Type, union(enum) { a: Int, T: Type })", error.TypeMismatch);
+    try expectAccepted("@as(Type1, union(enum) { a: Int, T: Type })", "Type1");
+    try expectRejected("struct { a: 3 }", error.NotAType);
+}
+
+test "a field has the type its record type gives it" {
+    try expectAccepted(
+        "@as(struct { a: Int, b: Bool } -> Bool, |r| r.b)",
+        "struct { a: Int, b: union(enum) { false, true } } -> union(enum) { false, true }",
+    );
+    try expectRejected("@as(struct { a: Int } -> Int, |r| r.b)", error.NoSuchField);
+    try expectRejected("@as(Int -> Int, |r| r.a)", error.NoSuchField);
+}
+
+test "a field of a record literal reduces, and of a variable stays" {
+    try expectNormal("@as(struct { a: Int, b: Int }, .{ .a = 1, .b = 2 }).b", "2");
+    try expectNormal("|r| r.a", "|r| r.a");
+    try expectNormal("|r| r.f(1)", "|r| r.f(1)");
+}
+
+test "an injection needs a variant of its sum type and that variant's payload" {
+    try expectAccepted("@as(Option(Int), .some(3))", "union(enum) { none, some: Int }");
+    try expectAccepted("@as(Option(Int), .none)", "union(enum) { none, some: Int }");
+    try expectRejected("@as(Option(Int), .some(.true))", error.TypeMismatch);
+    try expectRejected("@as(Option(Int), .other(3))", error.TypeMismatch);
+    try expectRejected("@as(Int, .some(3))", error.TypeMismatch);
+    try expectRejected(".none", error.CannotInfer);
+}
+
+test "Bool has two values" {
+    try expectAccepted("@as(Bool, .true)", "union(enum) { false, true }");
+    try expectRejected("@as(Bool, .maybe)", error.TypeMismatch);
+}
+
+test "a Result holds an error or a value" {
+    try expectAccepted("@as(Result(Bool, Int), .err(.false))", "union(enum) { err: union(enum) { false, true }, ok: Int }");
+    try expectRejected("@as(Result(Bool, Int), .ok(.false))", error.TypeMismatch);
+}
+
+test "Empty has no values, and absurd turns one into anything" {
+    try expectAccepted("@as(Empty -> Int, |e| absurd(Int, e))", "union(enum) {} -> Int");
+    try expectRejected("@as(Empty, .none)", error.TypeMismatch);
+    try expectRejected("@as(Bool -> Int, |b| switch (b, |_| Int) {})", error.TypeMismatch);
+}
+
+test "a switch needs one prong per variant, in order, each given its payload" {
+    try expectAccepted(
+        "@as(Option(Int) -> Int, |o| switch (o, |_| Int) { .none => 0, .some => |n| n })",
+        "union(enum) { none, some: Int } -> Int",
+    );
+    try expectRejected("@as(Option(Int) -> Int, |o| switch (o, |_| Int) { .some => |n| n, .none => 0 })", error.TypeMismatch);
+    try expectRejected("@as(Option(Int) -> Int, |o| switch (o, |_| Int) { .none => 0 })", error.TypeMismatch);
+    try expectRejected("@as(Bool -> Int, |b| switch (b, |_| Int) { .true => 0, .false => 1 })", error.TypeMismatch);
+    try expectRejected("@as(Bool -> Int, |b| switch (b, |_| Int) { .no => 0, .yes => 1 })", error.TypeMismatch);
+    try expectRejected("@as(Option(Bool) -> Int, |o| switch (o, |_| Int) { .none => 0, .some => |b| b })", error.TypeMismatch);
+    try expectRejected("@as(Int -> Int, |n| switch (n, |_| Int) {})", error.TypeMismatch);
+    try expectRejected("@as(Bool -> Int, |b| switch (b, |_| 3) { .false => 0, .true => 1 })", error.NotAType);
+}
+
+test "a prong sees a payload of type struct {} as .{}" {
+    try expectAccepted(
+        "@as(Bool -> Eq(struct {}, .{}, .{}), |b| switch (b, |_| Eq(struct {}, .{}, .{})) { .false => |p| refl(struct {}, p), .true => |p| refl(struct {}, p) })",
+        "union(enum) { false, true } -> Eq(struct {}, .{}, .{})",
+    );
+}
+
+test "a prong sees any other payload as unknown" {
+    try expectAccepted(
+        \\let U = union(enum) { a: struct { x: Int } };
+        \\let get = @as(U -> Int, |u| switch (u, |_| Int) { .a => |p| p.x });
+        \\@as((u: U) -> Eq(Int, get(u), get(u)), |u| switch (u, |y| Eq(Int, get(y), get(y))) { .a => |p| refl(Int, p.x) })
+    ,
+        "(u: union(enum) { a: struct { x: Int } }) -> Eq(Int, switch (u, |_| Int) { .a => |p| p.x }, switch (u, |_| Int) { .a => |p| p.x })",
+    );
+}
+
+test "a switch reduces on an injection and stays stuck on a variable" {
+    try expectNormal("switch (@as(Option(Int), .some(5)), |_| Int) { .none => 0, .some => |n| add(n, 1) }", "6");
+    try expectNormal("switch (@as(Bool, .false), |_| Int) { .false => 0, .true => 1 }", "0");
+    try expectNormal(
+        "|o| switch (o, |_| Int) { .none => 0, .some => |n| add(n, 1) }",
+        "|o| switch (o, |_| Int) { .none => 0, .some => |n| add(n, 1) }",
+    );
+    try expectNormal(
+        "|b| switch (b, |_| Int -> Int) { .false => |_| |n| n, .true => |_| |n| add(n, 1) }(3)",
+        "|b| switch (b, |_| Int -> Int) { .false => |_| |n| n, .true => |_| |n| add(n, 1) }(3)",
+    );
+}
+
+const not_not =
+    \\let not = @as(Bool -> Bool, |b| switch (b, |_| Bool) { .false => .true, .true => .false });
+    \\@as((b: Bool) -> Eq(Bool, not(not(b)), b), |b| PROOF)
+;
+
+test "a switch with a dependent motive proves a fact about each variant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const by_cases = try std.mem.replaceOwned(u8, a, not_not, "PROOF", "switch (b, |x| Eq(Bool, not(not(x)), x)) { .false => refl(Bool, .false), .true => refl(Bool, .true) }");
+    try expectAccepted(by_cases, "(b: union(enum) { false, true }) -> Eq(union(enum) { false, true }, " ++
+        "switch (switch (b, |_| union(enum) { false, true }) { .false => .true, .true => .false }, |_| union(enum) { false, true }) { .false => .true, .true => .false }, b)");
+    // Without the cases, not(not(b)) is stuck and differs from b.
+    try expectRejected(try std.mem.replaceOwned(u8, a, not_not, "PROOF", "refl(Bool, b)"), error.TypeMismatch);
+}
+
+/// Checks whether the values of `a` and `b` are convertible. The terms are
+/// not type checked, so they can differ where well-typed terms cannot.
+fn expectConvertible(a: []const u8, b: []const u8, expected: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const x = try zct.normalize.eval(&c, null, try zct.syntax.parse(&c, a));
+    const y = try zct.normalize.eval(&c, null, try zct.syntax.parse(&c, b));
+    try std.testing.expectEqual(expected, try zct.check.convertible(&c, 0, x, y));
+}
+
+test "records, sums and their values are convertible when their parts are" {
+    try expectConvertible("struct { a: Int }", "struct { a: Int }", true);
+    try expectConvertible("struct { a: Int }", "struct { b: Int }", false);
+    try expectConvertible("struct { a: Int }", "struct { a: Bool }", false);
+    try expectConvertible("struct { a: Int }", "struct { a: Int, b: Int }", false);
+    try expectConvertible("struct { a: Int }", "union(enum) { a: Int }", false);
+    try expectConvertible("union(enum) { a: Int }", "struct { a: Int }", false);
+    try expectConvertible("union(enum) { a: Int }", "union(enum) { a: Int }", true);
+    try expectConvertible("union(enum) { a: Int }", "union(enum) { a: Bool }", false);
+    try expectConvertible(".{ .a = 1 }", ".{ .a = 1 }", true);
+    try expectConvertible(".{ .a = 1 }", ".{ .a = 2 }", false);
+    try expectConvertible(".{ .a = 1 }", "struct { a: 1 }", false);
+    try expectConvertible(".a(1)", ".a(1)", true);
+    try expectConvertible(".a(1)", ".b(1)", false);
+    try expectConvertible(".a(1)", ".a(2)", false);
+    try expectConvertible(".a(1)", "1", false);
+}
+
+test "stuck fields and switches are convertible when their parts are" {
+    try expectConvertible("|r| r.a", "|r| r.a", true);
+    try expectConvertible("|r| r.a", "|r| r.b", false);
+    try expectConvertible("|r| |s| r.a", "|r| |s| s.a", false);
+    try expectConvertible("|r| r.a", "|r| r", false);
+    const m = "|b| |c| switch (b, |_| Int) { .false => 0, .true => 1 }";
+    try expectConvertible(m, m, true);
+    try expectConvertible(m, "|b| |c| switch (b, |_| Bool) { .false => 0, .true => 1 }", true);
+    try expectConvertible(m, "|b| |c| switch (c, |_| Int) { .false => 0, .true => 1 }", false);
+    try expectConvertible(m, "|b| |c| switch (b, |_| Int) { .false => 0, .true => 2 }", false);
+    try expectConvertible(m, "|b| |c| switch (b, |_| Int) { .false => 0 }", false);
+    try expectConvertible(m, "|b| |c| b", false);
+}

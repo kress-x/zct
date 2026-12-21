@@ -10,10 +10,15 @@
 //! A built-in applied to all its arguments reduces when its rule applies:
 //! `add`, `sub` and `mul` on two literals, and each eliminator on its
 //! constructor. Otherwise it stays a neutral value, as a variable would.
+//! A built-in with a definition, such as `Bool`, evaluates to it at once.
+//!
+//! A field of a record literal and a `switch` on an injection reduce; on
+//! anything else they stay neutral, with the stuck value as their head.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
+const syntax = @import("syntax.zig");
 const Core = core.Core;
 const Term = core.Term;
 
@@ -26,7 +31,14 @@ pub const Value = union(enum) {
     rec: Closure,
     /// A head that cannot reduce, applied to the arguments in `spine`.
     neutral: struct { head: Head, spine: Spine },
+    record_type: []const Entry,
+    record: []const Entry,
+    sum_type: []const Entry,
+    inject: struct { name: []const u8, payload: *const Value },
 };
+
+/// A field of a record or record type, or a variant of a sum type.
+pub const Entry = struct { name: []const u8, value: *const Value };
 
 /// A term whose free variables take their values from `env`.
 pub const Closure = struct { env: Env, term: Term };
@@ -47,6 +59,10 @@ pub const Head = union(enum) {
     /// `rec` node.
     rec: Closure,
     builtin: core.Builtin,
+    /// A field of a neutral record.
+    field: struct { record: *const Value, name: []const u8 },
+    /// A `switch` on a neutral value; `term` is the `match` node.
+    match: struct { scrutinee: *const Value, closure: Closure },
 };
 
 /// `t` in normal form. `t` must be closed and well typed.
@@ -70,7 +86,68 @@ pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
         .hole => make(c, .{ .neutral = .{ .head = .{ .hole = t }, .spine = null } }),
         .rec => make(c, .{ .rec = .{ .env = env, .term = t } }),
         .int => |n| make(c, .{ .int = n }),
-        .builtin => |b| make(c, .{ .neutral = .{ .head = .{ .builtin = b }, .spine = null } }),
+        .builtin => |b| if (try builtinDefinition(c, b)) |d|
+            eval(c, null, d)
+        else
+            make(c, .{ .neutral = .{ .head = .{ .builtin = b }, .spine = null } }),
+        .record_type => |fields| make(c, .{ .record_type = try evalEntries(c, env, fields) }),
+        .record => |fields| make(c, .{ .record = try evalEntries(c, env, fields) }),
+        .sum_type => |variants| make(c, .{ .sum_type = try evalEntries(c, env, variants) }),
+        .inject => |n| make(c, .{ .inject = .{ .name = n.name, .payload = try eval(c, env, n.payload) } }),
+        .field => |n| {
+            const r = try eval(c, env, n.record);
+            if (r.* == .record) return find(r.record, n.name).?; // the checker found the field
+            return make(c, .{ .neutral = .{ .head = .{ .field = .{ .record = r, .name = n.name } }, .spine = null } });
+        },
+        .match => |n| {
+            const s = try eval(c, env, n.scrutinee);
+            if (s.* == .inject) {
+                for (n.branches) |b| {
+                    if (std.mem.eql(u8, b.name, s.inject.name)) {
+                        return instantiate(c, .{ .env = env, .term = b.body }, s.inject.payload);
+                    }
+                }
+                unreachable; // the checker found a branch for every variant
+            }
+            return make(c, .{ .neutral = .{ .head = .{ .match = .{ .scrutinee = s, .closure = .{ .env = env, .term = t } } }, .spine = null } });
+        },
+    };
+}
+
+fn evalEntries(c: *Core, env: Env, fields: []const core.Field) Allocator.Error![]const Entry {
+    const entries = try c.arena.alloc(Entry, fields.len);
+    for (fields, entries) |f, *e| e.* = .{ .name = f.name, .value = try eval(c, env, f.term) };
+    return entries;
+}
+
+/// The value of the first entry named `name`.
+pub fn find(entries: []const Entry, name: []const u8) ?*const Value {
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.name, name)) return e.value;
+    }
+    return null;
+}
+
+/// The term built-in `b` stands for, if it has a definition.
+pub fn builtinDefinition(c: *Core, b: core.Builtin) Allocator.Error!?Term {
+    const source = definitionSource(b) orelse return null;
+    if (c.builtin_definitions.get(b)) |t| return t;
+    const t = syntax.parse(c, source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError, error.UnknownName => unreachable, // tests read every entry
+    };
+    c.builtin_definitions.set(b, t);
+    return t;
+}
+
+fn definitionSource(b: core.Builtin) ?[]const u8 {
+    return switch (b) {
+        .Bool => "union(enum) { false, true }",
+        .Option => "|T| union(enum) { none, some: T }",
+        .Result => "|E| |T| union(enum) { err: E, ok: T }",
+        .Empty => "union(enum) {}",
+        .absurd => "|A| |e| switch (e, |_| A) {}",
+        else => null,
     };
 }
 
@@ -85,7 +162,8 @@ pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*c
             return make(c, .{ .neutral = .{ .head = n.head, .spine = spine } });
         },
         .rec => |r| apply(c, try unfold(c, r), arg),
-        .sort, .int, .pi => unreachable, // the checker rejects applying these
+        // The checker rejects applying these.
+        .sort, .int, .pi, .record_type, .record, .sum_type, .inject => unreachable,
     };
 }
 
@@ -163,7 +241,33 @@ pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
         .lambda => |l| c.lambda(l.name, try quoteUnder(c, depth, l.body)),
         .rec => |r| quoteRec(c, depth, r),
         .neutral => |n| quoteSpine(c, depth, n.head, n.spine),
+        .record_type => |entries| c.recordType(try quoteEntries(c, depth, entries)),
+        .record => |entries| c.record(try quoteEntries(c, depth, entries)),
+        .sum_type => |entries| c.sumType(try quoteEntries(c, depth, entries)),
+        .inject => |n| c.inject(n.name, try quote(c, depth, n.payload)),
     };
+}
+
+fn quoteEntries(c: *Core, depth: u32, entries: []const Entry) Allocator.Error![]const core.Field {
+    const fields = try c.arena.alloc(core.Field, entries.len);
+    for (entries, fields) |e, *f| f.* = .{ .name = e.name, .term = try quote(c, depth, e.value) };
+    return fields;
+}
+
+fn quoteMatch(c: *Core, depth: u32, scrutinee: *const Value, closure: Closure) Allocator.Error!Term {
+    const node = c.get(closure.term).match;
+    const branches = try c.arena.alloc(core.Branch, node.branches.len);
+    for (node.branches, branches) |b, *q| q.* = .{
+        .name = b.name,
+        .binder = b.binder,
+        .body = try quoteUnder(c, depth, .{ .env = closure.env, .term = b.body }),
+    };
+    return c.match(
+        try quote(c, depth, scrutinee),
+        node.motive_name,
+        try quoteUnder(c, depth, .{ .env = closure.env, .term = node.motive }),
+        branches,
+    );
 }
 
 /// Reads back a closure over one more binder, bound to a fresh variable.
@@ -187,6 +291,8 @@ fn quoteSpine(c: *Core, depth: u32, head: Head, spine: Spine) Allocator.Error!Te
         .hole => |t| t,
         .rec => |r| quoteRec(c, depth, r),
         .builtin => |b| c.builtin(b),
+        .field => |f| c.field(try quote(c, depth, f.record), f.name),
+        .match => |m| quoteMatch(c, depth, m.scrutinee, m.closure),
     };
     return c.app(try quoteSpine(c, depth, head, cell.next), try quote(c, depth, cell.value));
 }
