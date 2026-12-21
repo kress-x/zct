@@ -1,0 +1,246 @@
+# Design
+
+"Claude's call" marks a choice Claude made without Chris; ⚠️ marks a claim not yet checked. Most names here are provisional: see Provisional names at the end.
+
+## Context
+
+See proposal.md for why. The specs in this change state what zct does; this file says how.
+
+The design follows Bend 2's `LAWS.bend` and `PROOF.bend` workflow: a human writes the laws, an agent changes code, and `zig build check` refuses a change that breaks a law. Victor Taelin's projects shape it as inspiration:
+
+- Kind and Formality-Core: a small dependent core, equality checked by normalizing, proofs that are ordinary programs. Here the core stays inside the checker and proofs are Zig code.
+- Bend 2: laws plus proofs as the agent workflow, and an explicit escape hatch (`@unsafe` there, `//@ trusted` here). Its README says its values are affine, which the ownership checks follow.
+- abstract-algorithm, optlam, the Interaction Calculus, ICC and HVM4: not used by the checker in v1. M5 ports one to Zig and compares it with the normalizer.
+
+Constraints checked on 2026-12-21 with Zig 0.17.1:
+
+- `std.zig.Ast.parse(gpa, source, .{})` takes `ParseOptions`; `std.meta.fields` is gone; function type info lists `param_types` but no names and no body. mise pins 0.17.1 so the parser code does not break on upgrades.
+- Plain `//` comments are not tokens. zct finds `//@` lines by scanning the source text and attaches each block to the first token after it, by byte offset.
+- `///` doc comments are rejected inside function bodies ("expected statement, found 'a document comment'"); `//@` is allowed anywhere, and `zig fmt` leaves it in place.
+- An unused capture is a compile error, so a capture cannot exist only for a spec. That is why `invariant |n|` captures on the annotation.
+- `std.ArrayList(T)` is unmanaged in 0.17.1: `.empty`, `append(gpa, x)`, `deinit(gpa)`. A pointer to `items[0]` survived 1000 appends in a passing test when the allocator grew the buffer in place; the testing allocator reported the write after free only once another allocation forced a move. The probe is in `probes/dangling.zig`.
+
+The syntax is approved by Chris ("it's neat, the syntax looks perfect"):
+
+```zig
+//@ check
+const std = @import("std");
+const assert = std.debug.assert;
+
+fn get(xs: []const u8, i: usize) u8 {
+    assert(i < xs.len);
+    return xs[i];
+}
+
+// zct reports: cannot prove a + b <= 4294967295 (u32 overflow).
+fn average(a: u32, b: u32) u32 {
+    return (a + b) / 2;
+}
+
+//@ ensures |r| r <= xs.len * 255
+fn sum(xs: []const u8) u32 {
+    assert(xs.len <= std.math.maxInt(u32) / 255);
+    var total: u32 = 0;
+    //@ invariant |n| total <= n * 255
+    for (xs) |x| {
+        total += x;
+    }
+    return total;
+}
+
+//@ law
+fn getFirst(xs: []const u8) void {
+    assert(xs.len > 0);
+    assert(get(xs, 0) == xs[0]);
+}
+```
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- The core and its checker stay near 1000 lines, sized like Formality-Core, excluding the Zig translation and the ownership passes.
+- Every assumption made on trust is visible in the output; nothing unsupported passes silently.
+- Checking the benchmark stays under one second on klap1-mac.
+
+**Non-Goals:**
+
+- Many-item pointers `[*]T`, `anyopaque`, async, threads, inline assembly, `packed` and `extern` types, and comptime metaprogramming such as `inline for` and `@typeInfo`. Pointers `*T` and `*const T`, allocators, `defer` and `errdefer` are in v1, as Chris chose on 2026-12-21 ("Ownership checks in v1").
+- An SMT solver or a tactic language. Automation is one procedure for linear integer arithmetic; everything else is a proof step written in Zig.
+- Interaction nets or optimal evaluation inside the checker, apart from the M5 comparison, and compiling the core to anything.
+- An editor plugin or language server.
+- Rust's whole borrow checker. The ownership rules are a Rust-like discipline for the Zig zct checks, with `trusted` as the escape hatch.
+
+## Decisions
+
+### D1. `//@` comments read by a native Zig program
+
+Chris left the approach to Claude ("you decide"). zct parses Zig with `std.zig.Ast`, reads `//@` blocks, translates checked functions into a core and checks them. `zig build check` runs it.
+
+Alternatives:
+
+- Specs at comptime, checked inside the Zig compiler. Rejected: `@typeInfo` of a function has no body and no parameter names, so the checker would read its own file back with `@embedFile` and run entirely in the comptime interpreter, with its branch quota and no debugger. Zig cannot quote code, so a claim would be a string anyway.
+- Specs as comptime builder calls such as `spec.lt(.i, spec.len(.xs))`. Rejected: verbose, and it still needs source reading to see bodies.
+
+Trade-off: a typo in an annotation is caught only by zct, not by the Zig compiler.
+
+### D2. Syntax choices inside Chris's rule
+
+- Leading asserts are the precondition. Claude's call: TigerStyle and the standard library already use asserts this way, so most functions need no annotation, and the runtime assert still guards calls zct cannot see.
+- `ensures |r|` and `invariant |n|` capture on the annotation, as Zig captures values (Claude's call, forced by the unused-capture error).
+- Laws read arithmetic as exact (Claude's call). Running a law as a test uses Zig arithmetic, which differs only when a value leaves its type's range, and then the test panics rather than passes.
+- A user type is a resource when it declares a `deinit` method. Claude's call, replacing the `//@ resource` word the earlier draft proposed: Zig code already follows this convention, std containers included, so ownership needs no ninth word and no annotation on existing types.
+
+### D3. Pipeline
+
+1. Parse each file with `std.zig.Ast` and scan the source for `//@` blocks.
+2. Parse each block: its leading word, then the Zig text after it with `std.zig.Ast`, wrapped in a synthetic declaration. Attach it to its token.
+3. Resolve names across the files given, following relative `@import`s and `--module name=path`.
+4. Translate checked functions, laws, lemmas and spec functions into core terms.
+5. Type-check them, filling holes with the arithmetic procedure.
+6. Run the ownership passes on checked functions: use counting, then borrow dataflow.
+7. Print diagnostics, the trust notes and the summary.
+
+zct never runs the code it checks. Every variable stays a symbol, so one proof covers every input. Data lives in index-based arrays and arenas, one arena per file and one per function check, freed when the check ends.
+
+### D4. The core
+
+- Sorts `Type : Type1`, and `Type1` has no type. A function type lives in the larger sort of its domain and codomain. Claude's call: Kind's `Type : Type` makes every law provable through Girard's paradox, and two predicative sorts cost almost nothing.
+- Terms: sorts, variables, dependent functions `(x: A) -> B`, lambdas, application, `let`, annotation, holes, and recursive definitions with a decreasing argument.
+- Built-in types: `Int`, `Bool`, equality with `refl` and a rewrite eliminator, `Empty` with `absurd`, dependent pairs and subsets `{x: A | P}`, records and sums, `Option(T)`, `Result(E, T)`, `Slice(T)` with `len` and checked access, `Array(n, T)`, and `Ptr(T)` with uniqueness and borrow tags used only by the ownership passes.
+- Comparisons on `Int` are types; their proofs come from the arithmetic procedure, facts in scope, or proof steps.
+- Every binding carries a multiplicity, 0, 1 or many, as in Quantitative Type Theory (the core of Idris 2). Specs and ghost code bind at 0, so naming a resource in a spec does not use it up. Resources bind at 1.
+- Equality of types is checked by normalizing both sides. Checking is bidirectional. No implicit arguments: a generic law takes `comptime T: type` explicitly, as Zig does.
+- Proof steps map onto terms: a ghost call to a law is application, `if` and `switch` are `match`, recursion with `decreases` is induction, each `assert` is a hole.
+- A function `fn f(a: A, b: B) R` with precondition `P` and postcondition `Q` has type `(a: A) -> (b: B) -> P -> {r: R | Q}`.
+
+| Zig | Core |
+|-----|------|
+| `u8` to `u64`, `i8` to `i64` | `{x: Int \| lo <= x <= hi}` |
+| `usize`, `isize` | same, as 64-bit |
+| `comptime_int` | `Int` |
+| `bool` | `Bool` |
+| `[]const T`, `[]T` | `Slice(T)`, with a shared or mutable borrow tag |
+| `[N]T` | `Array(N, T)` |
+| `*const T`, `*T` | `Ptr(T)`, with a shared or mutable borrow tag |
+| `?T` | `Option(T)` |
+| `E!T` | `Result(E, T)` |
+| `struct`, `enum`, `union(enum)` | record, sum, sum with payloads |
+| `std.mem.Allocator` | opaque, tagged general or arena by where it came from |
+| `comptime T: type`, `anytype` | checked once per concrete type |
+| `f32`, `f64` | opaque; operations uninterpreted |
+| `[*]T`, `anyopaque`, `packed`, `extern` | unsupported |
+
+### D5. Translating Zig
+
+- `const` and `var` become `let`; assignments become new `let` versions (single static assignment).
+- `if` and `switch` become `match`; each branch gets its condition as a fact.
+- A loop becomes a local recursive function over the variables it modifies, found syntactically. The invariant is that function's precondition. Without one, modified variables keep only their type ranges at the loop head.
+- `defer` and `errdefer` are copied onto each exit path of their scope, `errdefer` only onto error paths, in reverse order, before translation.
+- A function is total when its loops have measures or are `for` loops over a range or slice, and its recursion has a measure. Partial functions are checked but never unfold.
+- Writes through a slice or pointer: the bounds obligation, then zct forgets the contents of every non-unique slice or pointee with that element type, keeping lengths. Writes through a unique allocation keep every other fact.
+- A call to an unchecked function returns any value of its Zig type. When the return type needs comptime evaluation, the call is unsupported.
+- Standard library table (Claude's call): `std.math.maxInt`, `std.math.minInt`, `std.debug.assert`, `std.mem.eql`, `std.mem.indexOfScalar`, `@min`, `@max`, `@memcpy`, allocator `alloc`, `free`, `create`, `destroy`, `dupe`, `ArenaAllocator.init`, `.allocator()` and `.deinit`, and `ArrayList` `.empty`, `append`, `items` and `deinit`. It grows as the examples need it; any other std call is unsupported, and a `trusted` wrapper is the way around.
+- Generics are checked once per concrete type a checked caller passes (Claude's call). Checking once for every `T` would reject `a + b` on `T`, which rules out the numeric generics agents write.
+- Calls from unchecked code (Claude's call): zct scans every function in the given files for `f(...)`, `mod.f(...)` and `Type.f(...)` and warns on calls to checked functions with a precondition. Method calls `x.f()` in unchecked code need type inference and are not seen.
+
+### D6. Normalizer, not interaction nets
+
+zct normalizes core terms with its own evaluator in Zig. Calls on variables unfold one level, and only total definitions unfold, so checking always ends.
+
+Claude's call, accepted by Chris on the condition that M5 compares the two ("if we never forget to compare i'm fine with it"). abstract-algorithm and optlam leave out Lamping's oracle, so they cannot evaluate every λ-term: abstract-algorithm fails on terms that copy a copy of themselves, and optlam handles only terms typeable in elementary affine logic. A checker that hangs or returns a wrong normal form proves nothing. Bend 2 itself dropped HVM for its checker; its `--verdict` kernel is formalized in Lean.
+
+⚠️ Not measured: checking time should go to the arithmetic procedure, because laws unfold one level at a time, which leaves optimal sharing little to save. M5 measures it.
+
+### D7. Arithmetic procedure
+
+Fourier-Motzkin elimination over the rationals, with `a < b` read as `a + 1 <= b`: if the facts plus the negated goal have no rational solution, they have no integer solution, so a proof is sound. Atoms are variables, `len(xs)` and any non-linear subterm. Conjunctions split; disjunctions split into cases up to a fixed limit.
+
+Fourier-Motzkin can grow exponentially, so the procedure gets only facts connected to the goal through shared variables, and stops at a fixed constraint limit. Stopping is an error, never a pass.
+
+Counterexamples (Claude's call): when a hole stays unfilled, the procedure picks integer values by back-substitution through its elimination steps and keeps them only if the facts and the negated goal evaluate to true on them, products included.
+
+Alternative: simplex. Allowed if it stays sound; Fourier-Motzkin is first because it is short and its elimination steps give counterexamples directly.
+
+### D8. Ownership passes
+
+Two passes per checked function, after type checking, over the translated control flow. ⚠️ Not measured: neither calls the arithmetic procedure, so both should cost little next to it.
+
+- Use counting. Each resource binding has multiplicity 1 and must be used up exactly once on every path. Sources: allocations from `alloc`, `create` and `dupe` on a general allocator, `.empty` or `init` of a type with `deinit`, and return values a callee hands over. A copy moves the value; a later use of the source is a use after move.
+- Parameter ownership is inferred: a checked function takes ownership of a parameter when every path uses it up, borrows it when no path does, and is in error when only some paths do. Mutually recursive functions are solved together; the answer per parameter is one bit and only flips from borrow to take, so iteration ends.
+- Borrow dataflow. Each `&x`, slice, `.items` and borrowed argument creates a loan on its owner, shared or mutable. A loan is live while any value derived from it is live, computed by liveness analysis, which gives non-lexical lifetimes. Mutating, growing, moving, freeing or deinitializing an owner with a conflicting live loan is an error.
+- Returned borrows come from the one parameter they can come from; `//@ ensures |r| borrows(r, p)` picks one when several qualify. `borrows` is a built-in spec function, part of the contract, so it is in the digest for `pub` functions.
+- Allocators. Claude's call: an allocator from `arena.allocator()` on a local `std.heap.ArenaAllocator` is an arena; any other `std.mem.Allocator`, parameters included, is general. Arena allocations need no free, carry a loan on the arena, and end at `arena.deinit()`.
+- Fields. Claude's call for the open point of the earlier draft, structs that hold a borrow: in a type with `deinit`, a field that `deinit` uses up directly, by `free`, `destroy` or the field's own `deinit`, is owned. Every other pointer or slice field holds a borrow, and a struct value carries the loans of those fields while it is alive. A struct whose fields borrow from more than one owner needs `trusted` in v1. For std containers the table says which parts are owned.
+- Uniqueness. An allocation is unique until it is borrowed past the statement that borrows it, or stored. Unique writes keep facts about other memory, which narrows the slice-write gap for owned buffers.
+
+### D9. Laws digest
+
+The digest hashes a canonical form: for each covered item, its file path relative to the common root of the given paths, then its tokens joined by single spaces with plain comments and ghost proof lines left out, items sorted by file then by source order. Claude's call: the hash is BLAKE3 from `std.crypto`, stored in full in `laws.digest` and shown as its first 8 hex digits in the summary, so a shortened display cannot be matched by an agent searching for a collision.
+
+### D10. Build integration and tests
+
+zct is a Zig package exposing the `zct` artifact. A consumer adds:
+
+```zig
+const zct = b.dependency("zct", .{});
+const check = b.addRunArtifact(zct.artifact("zct"));
+check.addArgs(&.{ "check", "--expect-digest" });
+check.addFileArg(b.path("laws.digest"));
+check.addDirectoryArg(b.path("src"));
+b.step("check", "Prove //@ annotations").dependOn(&check.step);
+```
+
+Tests:
+
+- `tests/core/`: core terms built in Zig tests, from M1.
+- `tests/cases/`: annotated Zig files, each with the diagnostics it must produce in `// expect:` comments, compared by a runner in `zig build test`.
+- `examples/bugs/`: pairs of a buggy file and its fixed twin: off-by-one loops, overflow in averages and sums, unchecked `.?`, slicing past the end, division by a value that can be zero, a broken law, a leak, a double free, a use after free, a pointer to a local returned, and the moved `ArrayList` buffer.
+- Every Zig file in `tests/` and `examples/` also compiles and runs with plain `zig test`, which shows annotations never change what Zig builds.
+
+### D11. Benchmark
+
+A generator in `bench/` writes a deterministic annotated file of at least 1000 lines from a fixed seed, built from templates of every construct family zct supports at that milestone, so the benchmark grows with the language. `zig build bench` builds zct with ReleaseFast, runs it on the generated file plus `examples/`, times each phase with `std.time.Timer`, and fails at one second or more.
+
+### D12. Evaluator comparison
+
+M5 ports an interaction-combinator evaluator, starting from whichever of abstract-algorithm, the Interaction Calculus or HVM4 needs the least code to read back terms, to Zig under `src/inet/`, with a header naming the source and commit. Core terms translate to nets (lambdas, applications and duplications as combinator nodes; built-in types encoded as λ-terms), reduce, and read back. A runner collects every core term the normalizer sees in `tests/` and `bench/`, runs both with a per-term time limit, and writes `docs/comparison.md`.
+
+## Risks / Trade-offs
+
+- [Translating Zig into the core is most of the work, more than the core itself] → Milestones add Zig constructs in order of how often agent bugs use them, and every unsupported construct is an error from the first day.
+- [Fourier-Motzkin blows up on a real function] → Relevance filtering, the constraint limit, an error when it stops, and the bench per-phase timing to see it.
+- [⚠️ The one-second budget is a target, not measured] → `zig build bench` gates every milestone from M2 on; if a phase misses it, it is fixed before the milestone closes.
+- [The `deinit` convention marks a type whose values may be dropped] → Arena allocations need no `deinit`; for anything else the leak error is usually right in Zig, and a `trusted` wrapper remains.
+- [A general `Allocator` parameter that callers always pass an arena to gives leak errors] → Conservative by design, since the callee cannot know; pass the arena itself, or free.
+- [Owned fields freed through a helper inside `deinit` are not seen as owned] → The field is then a borrow and the store errors, never passes; inline the free or use `trusted`.
+- [The struct-borrow rule rejects valid code, such as a parser holding borrows from two buffers] → `trusted` in v1; revisit with real examples.
+- [Unchecked and `trusted` callees are assumed to borrow, so a callee that frees hides a double free] → Counted as ownership gaps in the summary and listed in notes.
+- [`std.zig.Ast` changes on Zig upgrades] → mise pins 0.17.1; an upgrade is its own change.
+- [The checker and translation are not verified] → Stated in the README, as in Bend 2 where only the `--verdict` kernel is proven; `tests/cases/` and `examples/bugs/` are the evidence.
+
+## Migration Plan
+
+None. The repository is new; nothing depends on zct yet.
+
+## Open Questions
+
+These are left to the builder and change no spec or task:
+
+- The exact core term encoding, within D4.
+- The elimination order in D7, which decides which values a counterexample note shows.
+- How ghost text is wrapped for `std.zig.Ast`.
+- Diagnostic wording beyond the forms the diagnostics spec fixes, and the source file layout.
+
+## Provisional names
+
+Claude picked these names, and none is settled until Chris chooses it, the `//@` words included: approving how the syntax looks did not settle its words. Rename freely before archive; after archive a capability name becomes a directory under `openspec/specs/`.
+
+- Project, repository and package: `zig-comment-types`; binary `zct`.
+- The annotation marker `//@` and its eight words: `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma`, `spec`.
+- The built-in spec function `borrows`.
+- Commands and flags: `zct check`, `zct laws`, `--expect-digest`, `--module`; build steps `zig build check` and `zig build bench`.
+- The laws digest and its file `laws.digest`.
+- Concepts: ghost code, spec function, lemma, resource, trust gap, ownership gap, the `deinit` convention.
+- Change `add-zct-v1` and the capabilities `annotations`, `contracts`, `zig-subset`, `arithmetic`, `proofs`, `laws-digest`, `ownership`, `diagnostics`, `cli`, `check-speed`, `evaluator-comparison`.
+- Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, and the `// expect:` comment format.

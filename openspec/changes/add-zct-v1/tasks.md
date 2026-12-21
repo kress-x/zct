@@ -1,0 +1,95 @@
+# Tasks
+
+Each task ends with a commit pushed with the kxress identity. Each group ends with `mise run ci` passing, and from group 3 on with `zig build bench` under its one-second budget on klap1-mac.
+
+## 1. M0: Repository
+
+- [ ] 1.1 Add `build.zig` and `build.zig.zon` for the package `zct` with a `zct` executable artifact; verify `zig build` writes `zig-out/bin/zct`
+- [ ] 1.2 Add `zig build test` that runs the unit tests and `zig test` on every Zig file under `tests/` and `examples/`, leaving out `probes/`; verify it passes with one placeholder test and `mise run ci` runs it
+- [ ] 1.3 Add the `zct check <paths...>` skeleton: recursive `.zig` file collection and exit codes 0, 1 and 2; verify with tests for a directory, a missing path (status 2) and a bad argument (status 2), and that `zig build run -- check probes/zig_like.zig` exits 0
+
+## 2. M1: Core
+
+- [ ] 2.1 Add core terms in arenas: sorts `Type` and `Type1`, variables, dependent functions, lambdas, application, `let`, annotation, holes and recursive definitions; verify construction and printing tests in `tests/core/`
+- [ ] 2.2 Add the normalizer, unfolding total definitions one level on variables; verify normal-form tests and a test that a recursive definition applied to a variable stops after one level
+- [ ] 2.3 Add bidirectional checking with predicative sorts; verify identity and composition are accepted and a Girard-style term that needs `Type : Type` is rejected
+- [ ] 2.4 Add the built-in types `Int`, `Bool`, equality with `refl` and rewrite, `Empty` with `absurd`, pairs and subsets, records, sums, `Option`, `Result`, `Slice`, `Array` and `Ptr` with borrow tags; verify one accept and one reject test per type
+- [ ] 2.5 Add multiplicities 0, 1 and many on bindings; verify a 1-binding used twice or never is rejected, and a 0-binding used only in a type is accepted
+- [ ] 2.6 Add the arithmetic procedure: Fourier-Motzkin with `<` read as `+ 1 <=`, non-linear atoms, relevance filtering, the constraint limit and the disjunction limit; verify the arithmetic spec scenarios as unit tests, including "gave up" as an error
+- [ ] 2.7 Add counterexample values by back-substitution, kept only when the facts and negated goal evaluate to true; verify `a + b` overflow on `u32` yields values that overflow, and that values failing evaluation are dropped
+- [ ] 2.8 Fill holes with the procedure during checking; verify a refinement obligation is accepted when the facts imply it and rejected with facts and counterexample otherwise
+
+## 3. M2: Straight-line Zig
+
+- [ ] 3.1 Parse files with `std.zig.Ast` and report parse errors at `file:line:col` with status 1; add the `tests/cases/` runner that compares output with `// expect:` comments; verify a parse-error case passes and a deliberately wrong expectation makes the runner fail
+- [ ] 3.2 Scan `//@` blocks, parse the leading word and the Zig text, and attach each block to its next token; verify the annotations spec scenarios as cases, including malformed and misplaced words and `@"check"(x)`
+- [ ] 3.3 Decide which functions are checked and apply the default contract; verify file-wide `//@ check`, one annotated function, and the unannotated `average` overflow case
+- [ ] 3.4 Map Zig types to the core: integers, 64-bit `usize` and `isize`, `bool`, `comptime_int`, slices, arrays and opaque floats; verify the zig-subset type scenarios as cases
+- [ ] 3.5 Translate `const`, `var`, assignment, `if`, `switch` on integers, enums and bools, calls and `return`; verify branch-condition facts with the `if (i < xs.len)` case
+- [ ] 3.6 Create the obligations for arithmetic operators, wrapping operators, division and its builtins, shifts, `@intCast`, indexing, slicing, `unreachable`, asserts and `@memcpy`; verify one passing and one failing case per obligation in the contracts spec
+- [ ] 3.7 Add contracts: leading asserts and ghost asserts as preconditions, caller obligations, `ensures |r|`, `comptime assert` as a fact, and `trusted`; verify the contracts spec scenarios as cases
+- [ ] 3.8 Add ghost code: ghost asserts, `const`, `if` and `switch`, with errors for assigning real variables and for real code using ghost names; verify the ghost code scenarios as cases
+- [ ] 3.9 Add diagnostics: the Zig format, the known-facts note, the counterexample note, fix hints, unsupported-construct errors that name the way around, trust notes and the summary line; verify the diagnostics spec scenarios as cases with exact expected output
+- [ ] 3.10 Add `examples/bugs/` pairs for overflow in an average, division by a value that can be zero, and slicing past the end; verify each buggy file fails at its seeded line, each twin passes, and both compile with `zig test`
+- [ ] 3.11 Add the benchmark generator and `zig build bench` with ReleaseFast, per-phase timing and the one-second budget, with a `-Dbudget-ms` option for testing; verify it passes on klap1-mac and fails with `-Dbudget-ms=1`
+- [ ] 3.12 Add the sample consumer project in `examples/consumer/` depending on zct by path, with `zig build check` and an install step that depends on it; verify `zig build check` and `zig build` fail with a seeded bug and pass without it
+- [ ] 3.13 Write the README: the syntax, `zct check`, the consumer setup and the soundness gaps known so far; verify its example is a `tests/cases/` file that passes
+
+## 4. M3: Loops, data, pointers and allocators
+
+- [ ] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case
+- [ ] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says
+- [ ] 4.3 Translate optionals (`.?`, `if (opt) |v|`, `orelse`) and error unions (`try`, `catch`, `ensures` on the success value); verify the unchecked-unwrap case and an `E!T` postcondition case
+- [ ] 4.4 Translate structs, enums and tagged unions, with `switch` on unions; verify field access and payload capture cases
+- [ ] 4.5 Translate `*T` and `*const T` reads and writes, and slice writes that forget non-unique contents and keep lengths; verify the aliased-write and length-survives scenarios
+- [ ] 4.6 Check generics once per concrete type, with the instantiation note, and list uncalled generics as unchecked; verify the `max(u8, ...)` and `max(i32, ...)` cases
+- [ ] 4.7 Add the standard library contract table from design D5, allocator and container entries included, and the unsupported-call error for anything else; verify the `indexOfScalar` and `std.sort.pdq` cases
+- [ ] 4.8 Treat calls to unchecked functions as any value of their type, count them, and reject calls whose return type needs comptime evaluation; verify the unchecked-callee case and its summary note
+- [ ] 4.9 Resolve names across files through relative `@import` and `--module`, with unresolved modules giving unchecked calls; verify the cli spec module scenarios
+- [ ] 4.10 Scan unchecked code for calls to checked functions with preconditions and warn, exempting `test` blocks; verify the unchecked-caller and test-caller cases and exit status 0 on warnings only
+- [ ] 4.11 Copy `defer` onto every exit path and `errdefer` onto error paths, in reverse order; verify translation tests for order and for error-only paths
+- [ ] 4.12 Add `examples/bugs/` pairs for an off-by-one loop, an unchecked `.?` and a sum that overflows without its invariant; verify each fails at its seeded line and each twin passes
+- [ ] 4.13 Extend the benchmark templates to loops, data, pointers and allocators, and the README with the new gaps; verify `zig build bench` is still under budget
+
+## 5. M4: Laws, proofs and ownership
+
+- [ ] 5.1 Add laws: allowed statements, hypotheses and claims; verify the law scenarios, including the error for a real statement in a law
+- [ ] 5.2 Unfold total callees one level in laws, lemmas and specs, and keep partial ones opaque; verify `getFirst` needs no proof and the partial-callee case fails
+- [ ] 5.3 Add proof steps: ghost asserts, ghost calls to laws, and ghost `if` and `switch` case splits; verify the using-another-law and case-split scenarios
+- [ ] 5.4 Add induction through recursive ghost calls under `decreases`; verify `countTwo` is proven and a non-decreasing recursive ghost call fails
+- [ ] 5.5 Add lemmas and spec functions, with totality and side-effect checks; verify the spec-function scenarios and that lemmas are checked
+- [ ] 5.6 Make every law in `tests/` and `examples/` called from a `test` block; verify `zig build test` runs them
+- [ ] 5.7 Add the laws digest per design D9, `zct laws` and `--expect-digest`; verify every laws-digest spec scenario, including `zig fmt` and path-order stability
+- [ ] 5.8 Add the use-counting pass: resources from the table and the `deinit` convention, moves, and `defer` and `errdefer` paths; verify the leak, error-path leak, container, user type, double free, use after free and copy-then-deinit scenarios
+- [ ] 5.9 Infer parameter ownership and returned ownership, solving recursive functions together, and count unchecked and `trusted` callees as ownership gaps; verify the callee-frees and returned-allocation scenarios and the summary count
+- [ ] 5.10 Keep facts about other memory across writes through unique allocations; verify the fresh-buffer scenario
+- [ ] 5.11 Add the borrow dataflow pass: loans, shared and mutable borrows, liveness for non-lexical lifetimes, and conflicts with mutating, growing, moving and freeing the owner; verify the two-mutable, shared, list-grows and by-value scenarios, the list-grows case built from `probes/dangling.zig`
+- [ ] 5.12 Reject borrows that outlive a local, and check returned borrows with `borrows(r, p)`; verify the pointer-to-local, ambiguous-source and caller-keeps-source scenarios
+- [ ] 5.13 Treat arena allocations as regions; verify the arena-without-free and use-after-arena-deinit scenarios
+- [ ] 5.14 Decide owned and borrowed fields per design D8, with the multi-owner error; verify the tokenizer and owned-buffer scenarios
+- [ ] 5.15 Reject parent pointers, cyclic structures, `@ptrCast` and `[*]T` outside `trusted`; verify the parent-pointer case and that the same code passes inside a `trusted` function
+- [ ] 5.16 Add `examples/bugs/` pairs for a broken law, a leak, a double free, a use after free, a pointer to a local returned, and the moved `ArrayList` buffer; verify each fails at its seeded line and each twin passes
+- [ ] 5.17 Extend the benchmark templates to laws and ownership with timing for both ownership passes, and the README with the laws workflow and ownership limits; verify `zig build bench` is still under budget and names the ownership phases
+
+## 6. M5: Interaction-net comparison
+
+- [ ] 6.1 Port an interaction-combinator evaluator into `src/inet/` from abstract-algorithm, the Interaction Calculus or HVM4, with a header naming the source and commit; verify reduction tests on Church-numeral arithmetic
+- [ ] 6.2 Translate core terms to nets and read results back, encoding built-in types as λ-terms; verify round trips match the normalizer on the M1 core tests
+- [ ] 6.3 Record every core term the normalizer sees while running `tests/` and `bench/`; verify the recorded count equals the normalizer's call count
+- [ ] 6.4 Add the comparison runner with a per-term time limit, recording matches, differences, failures, timeouts and times; verify on a term that copies a copy of itself that the run records the failure or timeout and continues
+- [ ] 6.5 Generate `docs/comparison.md` with the differences, total times, ten slowest terms per evaluator and the conclusion; verify regenerating it from the same run gives the same file
+- [ ] 6.6 Apply the switching rule from the evaluator-comparison spec, keeping the normalizer unless the report shows a clean gain; verify `zig build test` and `zig build bench` pass with whichever evaluator the checker uses
+
+## 7. v1 integration checks
+
+- [ ] 7.1 Run zct on every file in `examples/bugs/`; verify each buggy file fails at its seeded line and each fixed twin passes
+- [ ] 7.2 Verify the consumer project fails `zig build check` and plain `zig build` on a seeded bug and passes both without it
+- [ ] 7.3 Verify `zig build bench` takes under one second on klap1-mac with every phase timed
+- [ ] 7.4 Verify `zig build test` passes on klap1-mac and klap0-devuan
+- [ ] 7.5 Verify the README lists every soundness gap the zig-subset spec names, and `docs/comparison.md` comes from a run on the final tests and bench
+- [ ] 7.6 Verify `mise run ci` passes, `openspec validate --all --strict` included
+
+## Workflow follow-up
+
+- Settle the provisional names in design.md with Chris before archive, since archive turns capability names into directories.
+- Archive the change once Chris has reviewed v1, and verify the main specs under `openspec/specs/`.

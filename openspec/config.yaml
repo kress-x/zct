@@ -9,9 +9,11 @@ context: |
 rules:
   proposal:
     - List every capability whose behavior changes. Behavior is written only in specs.
+    - Say that the names Claude picked are provisional and point to the design's Provisional names section.
   design:
     - Record the design of internals here, not in a documentation file.
     - Mark each choice that Chris did not make as "Claude's call", and each claim that no test or measurement backs with ⚠️.
+    - End with a "Provisional names" section listing every name Claude picked that Chris has not chosen, such as commands, flags, annotation words, files, concepts, the change and its capabilities. Approving a design or syntax does not settle the names in it.
   tasks:
     - End each milestone with its tests passing. From M2 on, it also ends with `zig build bench` within its budget.
 

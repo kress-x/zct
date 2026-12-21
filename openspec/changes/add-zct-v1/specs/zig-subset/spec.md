@@ -1,0 +1,94 @@
+# Zig subset
+
+## Purpose
+
+Defines which Zig code zct can check, what it does with code it cannot translate, and how checked code meets generics, the standard library and unchecked code.
+
+## ADDED Requirements
+
+### Requirement: Supported constructs
+zct SHALL translate these constructs in checked functions: `const` and `var`, assignment, `if`, `switch`, `while` and `for` with `break` and `continue`, calls, `return`, integer and bool operators, slices and arrays, optionals, error unions with `try`, `catch` and `orelse`, structs, enums, tagged unions, single-item pointers `*T` and `*const T`, allocator calls, `defer` and `errdefer`.
+
+#### Scenario: Function using every supported construct family
+- **WHEN** a checked function allocates a buffer, fills it in a `for` loop, switches on a tagged union and returns an error union, with `defer` freeing the buffer
+- **THEN** zct checks it without an unsupported-construct error
+
+### Requirement: Unsupported code is an error
+A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include many-item pointers `[*]T`, `anyopaque`, async, threads, inline assembly, `packed` and `extern` types, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`.
+
+#### Scenario: Inline assembly in a checked function
+- **WHEN** a checked function contains `asm volatile`
+- **THEN** zct reports an unsupported-construct error at it and exits with status 1
+
+#### Scenario: Unsupported construct in a trusted function
+- **WHEN** a `trusted` function uses `@ptrCast`
+- **THEN** zct reports no error for it, because it does not check trusted bodies
+
+### Requirement: Zig types map to exact ranges
+Each integer type from `u8` to `u64` and `i8` to `i64` SHALL be the integers in its range. `usize` and `isize` SHALL be treated as 64-bit. `comptime_int` SHALL be unbounded. `f32` and `f64` SHALL be opaque, with uninterpreted operations.
+
+#### Scenario: usize bound
+- **WHEN** a checked function adds two `usize` values with no precondition
+- **THEN** zct reports that it cannot prove the sum is at most 18446744073709551615
+
+#### Scenario: Float comparison
+- **WHEN** a checked function's `ensures` depends on the value of an `f64` computation
+- **THEN** zct reports that it cannot prove it, because floats are opaque
+
+### Requirement: Generic functions checked per instantiation
+A function with `comptime T: type` or `anytype` parameters SHALL be checked once for each concrete type a checked caller passes. An error in its body SHALL carry a note naming the instantiation and the call that caused it. A generic function that no checked code calls SHALL be listed as unchecked in the summary.
+
+#### Scenario: Numeric generic
+- **WHEN** checked code calls `max(u8, a, b)` and `max(i32, c, d)` on `fn max(comptime T: type, a: T, b: T) T`
+- **THEN** zct checks the body once with `T = u8` and once with `T = i32`
+
+#### Scenario: Error inside one instantiation
+- **WHEN** a generic body overflows only for `T = u8`
+- **THEN** the error carries a note naming `T = u8` and the call site that passed it
+
+### Requirement: Standard library contracts
+zct SHALL hold built-in contracts for a fixed table of standard library functions and builtins, including `std.math.maxInt`, `std.math.minInt`, `std.debug.assert`, `std.mem.eql`, `std.mem.indexOfScalar`, `@min`, `@max`, `@memcpy`, and the allocator and container functions the ownership capability names. Any other standard library call in a checked function SHALL be an unsupported-construct error.
+
+#### Scenario: indexOfScalar result in bounds
+- **WHEN** checked code reads `xs[i]` inside `if (std.mem.indexOfScalar(u8, xs, v)) |i|`
+- **THEN** zct proves the index in bounds from the table's contract
+
+#### Scenario: Standard library call outside the table
+- **WHEN** a checked function calls `std.sort.pdq`
+- **THEN** zct reports an unsupported-construct error that suggests a `trusted` wrapper with a contract
+
+### Requirement: Calls to unchecked functions
+A call from checked code to an unchecked function SHALL return any value of its Zig return type and create no obligation. The summary SHALL count these calls and name the functions. When zct cannot tell the return type without evaluating comptime code, the call SHALL be an unsupported-construct error.
+
+#### Scenario: Unchecked callee
+- **WHEN** a checked function calls an unchecked `fn parse(s: []const u8) u32`
+- **THEN** zct assumes only that the result is a `u32`, and the summary names `parse` as an unchecked call
+
+### Requirement: Calls from unchecked code
+zct SHALL scan every function in the files it is given for calls it can resolve without type inference, `f(...)`, `mod.f(...)` and `Type.f(...)`. A call from unchecked code or a `trusted` body to a checked function with a precondition SHALL be a warning, and the summary SHALL count these calls. Calls from `test` blocks SHALL be exempt.
+
+#### Scenario: Unchecked caller
+- **WHEN** an unchecked function calls a checked `get(xs, i)` that has a precondition
+- **THEN** zct prints a warning at the call and still exits with status 0 if there are no errors
+
+#### Scenario: Test caller
+- **WHEN** a `test` block calls `get(xs, 5)`
+- **THEN** zct prints no warning for it
+
+### Requirement: Slice writes keep lengths
+After `xs[i] = v` through a slice that is not unique, zct SHALL forget the contents of every slice with that element type and keep every slice's length.
+
+#### Scenario: Claim about contents after an aliased write
+- **WHEN** a checked function writes `ys[0] = 1` and then asserts `xs[0] == 7`, which held before the write, and `ys` is a parameter that may alias `xs`
+- **THEN** zct reports that it cannot prove the assert
+
+#### Scenario: Length survives a write
+- **WHEN** a checked function writes through a slice and then indexes another slice with an index proven in bounds before the write
+- **THEN** zct proves the index still in bounds
+
+### Requirement: Soundness gaps are documented
+The README SHALL list every known soundness gap: trusted functions, unchecked calls and the standard library table are assumed correct; calls from unchecked code are warnings, and calls zct cannot see are not checked; `usize` and `isize` are 64-bit; aliased slice writes forget contents; semantics are single-threaded; floats are opaque; and the translation and checker are not verified.
+
+#### Scenario: README review
+- **WHEN** v1 is reviewed for completion
+- **THEN** the README names each gap in this requirement, and the summary line counts the gaps that depend on the checked code
