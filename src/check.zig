@@ -260,6 +260,8 @@ fn typeSource(b: core.Builtin) []const u8 {
         .Int => "Type",
         .add, .sub, .mul => "(1 x: Int) -> (1 y: Int) -> Int",
         .div => "(1 x: Int) -> (1 d: Int) -> (0 p: le(0, x)) -> (0 q: lt(0, d)) -> {r: Int | struct { low: le(0, r), high: le(r, x), floor: le(mul(r, d), x), ceil: lt(x, add(mul(r, d), d)) }}",
+        .Float => "(0 bits: Int) -> Type",
+        .fadd, .fdiv => "(0 bits: Int) -> (1 x: Float(bits)) -> (1 y: Float(bits)) -> Float(bits)",
         .le, .lt => "(0 x: Int) -> (0 y: Int) -> Type",
         .Eq => "(0 A: Type) -> (0 x: A) -> (0 y: A) -> Type",
         .refl => "(0 A: Type) -> (0 x: A) -> Eq(A, x, x)",

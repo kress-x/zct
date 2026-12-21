@@ -136,6 +136,13 @@ test "an array type takes a length and an element type" {
     try expectRejected("@as(Type, Array(Int, Int))", error.TypeMismatch);
 }
 
+test "float operations stay unreduced, and each width is its own type" {
+    try expectAccepted("@as(Float(64) -> Float(64), |x| fdiv(64, fadd(64, x, x), x))", "Float(64) -> Float(64)");
+    try expectNormal("|x| fadd(64, fdiv(64, x, x), x)", "|x| fadd(64, fdiv(64, x, x), x)");
+    try expectRejected("@as(Float(32) -> Float(64), |x| x)", error.TypeMismatch);
+    try expectRejected("@as(Float(32) -> Float(32), |x| fadd(64, x, x))", error.TypeMismatch);
+}
+
 test "a pointer type takes a type" {
     try expectAccepted("@as(Type, Ptr(Int))", "Type");
     try expectRejected("@as(Type, Ptr(3))", error.TypeMismatch);

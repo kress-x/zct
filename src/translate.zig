@@ -3,14 +3,16 @@
 //!
 //! A function becomes a term annotated with its type: a lambda for each
 //! parameter, followed for an integer parameter by two erased ones whose
-//! types are its Zig type's bounds, then a `let` for each value the body
-//! computes. Each operation that can fail adds an erased `let` of a hole
-//! whose type claims it does not fail. The checker records each hole the
-//! facts do not prove, and each one is an error at its operation.
+//! types are its Zig type's bounds, and for a slice by two for its
+//! length's, then a `let` for each value the body computes. Each operation
+//! that can fail adds an erased `let` of a hole whose type claims it does
+//! not fail. The checker records each hole the facts do not prove, and each
+//! one is an error at its operation.
 //!
-//! So far a checked function may only return an expression of integer
-//! parameters and literals with `+` and `/`. Any other construct is an
-//! error at it, and the first one ends that function's translation.
+//! So far a checked function may only return an expression of its
+//! parameters, integer literals, `true` and `false`, with `+`, `/` and
+//! `.len`. Any other construct is an error at it, and the first one ends
+//! that function's translation.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -136,11 +138,9 @@ const Int = struct {
     min: i128,
     max: i128,
 
-    /// The type that the type expression `node` names, if it is an integer
-    /// type of at most 64 bits. `usize` and `isize` have 64.
-    fn of(tree: Ast, node: Node.Index) ?Int {
-        if (tree.nodeTag(node) != .identifier) return null;
-        const name = tree.tokenSlice(tree.nodeMainToken(node));
+    /// The integer type called `name`, if it has at most 64 bits. `usize`
+    /// and `isize` have 64.
+    fn named(name: []const u8) ?Int {
         if (std.mem.eql(u8, name, "usize")) return .bits(name, false, 64);
         if (std.mem.eql(u8, name, "isize")) return .bits(name, true, 64);
         if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return null;
@@ -163,35 +163,70 @@ const Int = struct {
     }
 };
 
+const usize_type: Int = .bits("usize", false, 64);
+
 /// The Zig type of a value the body computes.
 const Type = union(enum) {
     int: Int,
     comptime_int,
+    bool,
+    /// `f32` or `f64`, opaque.
+    float: Float,
+    /// `[]T` or `[]const T`.
+    slice: Slice,
+    /// `[n]T`, with `n` a literal.
+    array: Array,
 
-    /// Whether Zig coerces a value of type `from` to type `to`.
+    const Float = struct { name: []const u8, bits: u8 };
+    const Slice = struct { name: []const u8, elem: *const Type, mutable: bool };
+    const Array = struct { name: []const u8, len: u64, elem: *const Type };
+
+    /// Whether Zig coerces a value of type `from` to type `to`, as far as
+    /// the translation goes: a literal only to an integer type, and a float
+    /// to no other width.
     fn coerces(from: Type, to: Type) bool {
         return switch (from) {
-            .comptime_int => true,
-            .int => |a| switch (to) {
-                .comptime_int => false,
-                .int => |b| a.within(b),
-            },
+            .comptime_int => to == .comptime_int or to == .int,
+            .int => |a| to == .int and a.within(to.int),
+            .bool => to == .bool,
+            .float => |a| to == .float and a.bits == to.float.bits,
+            .slice => |a| to == .slice and (a.mutable or !to.slice.mutable) and a.elem.same(to.slice.elem.*),
+            .array => |a| to == .array and a.len == to.array.len and a.elem.same(to.array.elem.*),
         };
+    }
+
+    /// Whether `a` and `b` have the same values, as the element types of
+    /// slices or arrays that coerce must.
+    fn same(a: Type, b: Type) bool {
+        return a.coerces(b) and b.coerces(a);
     }
 
     fn name(ty: Type) []const u8 {
         return switch (ty) {
             .int => |int| int.name,
             .comptime_int => "comptime_int",
+            .bool => "bool",
+            inline .float, .slice, .array => |x| x.name,
         };
     }
 };
 
 /// A value the body computes: a literal, or the binder that holds it, by
 /// de Bruijn level, so that it can be named at any depth.
-const Operand = union(enum) { int: i128, level: u32 };
+const Operand = union(enum) { int: i128, boolean: bool, level: u32 };
 
-const Value = struct { operand: Operand, ty: Type };
+const Value = struct {
+    operand: Operand,
+    ty: Type,
+
+    /// Whether Zig coerces `v` to type `to`: by its type, or, for an
+    /// integer Zig knows at compile time, such as an array's length, by
+    /// its value.
+    fn coerces(v: Value, to: Type) bool {
+        if (v.operand == .int and to == .int) return to.int.min <= v.operand.int and v.operand.int <= to.int.max;
+        return v.ty.coerces(to);
+    }
+};
 
 /// A binder of the term, outermost first.
 const Binder = struct {
@@ -221,7 +256,7 @@ const Translation = struct {
     start: usize,
     end: usize,
     binders: std.ArrayList(Binder) = .empty,
-    params: std.ArrayList(struct { name: []const u8, level: u32, ty: Int }) = .empty,
+    params: std.ArrayList(struct { name: []const u8, level: u32, ty: Type }) = .empty,
     /// What each hole claims, by hole number.
     obligations: std.ArrayList(Obligation) = .empty,
 
@@ -243,36 +278,101 @@ const Translation = struct {
             if (tree.nodeTag(statement) != .@"return") return t.unsupported(statement);
             const operand = tree.nodeData(statement).opt_node.unwrap() orelse return t.unsupported(statement);
             const value = try t.expression(operand);
-            if (!value.ty.coerces(.{ .int = return_type })) return t.unsupportedAt(tree.nodeMainToken(statement), "'return' of '{s}' from a function returning '{s}'", .{ value.ty.name(), return_type.name });
+            if (!value.coerces(return_type)) return t.unsupportedAt(tree.nodeMainToken(statement), "'return' of '{s}' from a function returning '{s}'", .{ value.ty.name(), return_type.name() });
             result = value;
             break; // Zig rejects code after a `return`.
         }
         try t.noBlockAt(tree.lastToken(body));
-        try t.finish(result orelse return t.unsupportedAt(proto.ast.fn_token, "function without 'return'", .{}));
+        try t.finish(result orelse return t.unsupportedAt(proto.ast.fn_token, "function without 'return'", .{}), return_type);
     }
 
-    /// Binds an integer parameter, and two erased ones whose types are its
-    /// type's bounds.
+    /// Binds a parameter, followed by two erased ones whose types are the
+    /// bounds of an integer's value or of a slice's length.
     fn parameter(t: *Translation, param: Ast.full.FnProto.Param) Error!void {
         const tree = t.file.tree;
         if (param.comptime_noalias) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
         if (param.anytype_ellipsis3) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
         const type_expr = param.type_expr.?;
-        const int = Int.of(tree, type_expr) orelse return t.unsupportedType(type_expr);
+        const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
         const name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
-        const level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int));
-        try t.params.append(t.c.arena, .{ .name = name, .level = level, .ty = int });
+        const level = try t.bind(.lambda, .many, name, try t.coreType(ty));
+        try t.params.append(t.c.arena, .{ .name = name, .level = level, .ty = ty });
         const x: Operand = .{ .level = level };
-        _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.c.int(int.min), try t.ref(x) }));
-        _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.ref(x), try t.c.int(int.max) }));
+        const range: Int = switch (ty) {
+            .int => |int| int,
+            .slice => usize_type,
+            else => return,
+        };
+        _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.c.int(range.min), try t.bounded(x, ty) }));
+        _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.bounded(x, ty), try t.c.int(range.max) }));
     }
 
-    fn returnType(t: *Translation, proto: Ast.full.FnProto) Error!Int {
+    /// The integer a parameter's range bounds, at the current depth: the
+    /// parameter `x` itself, or the length of the slice `x`.
+    fn bounded(t: *Translation, x: Operand, ty: Type) Allocator.Error!Term {
+        return switch (ty) {
+            .slice => |slice| t.call(.len, &.{ try t.coreType(slice.elem.*), try t.ref(x) }),
+            else => t.ref(x),
+        };
+    }
+
+    fn returnType(t: *Translation, proto: Ast.full.FnProto) Error!Type {
         const tree = t.file.tree;
         const node = proto.ast.return_type.unwrap().?;
         const before = tree.firstToken(node) - 1;
         if (tree.tokenTag(before) == .bang) return t.unsupportedAt(before, "type '!{s}'", .{t.text(node)});
-        return Int.of(tree, node) orelse t.unsupportedType(node);
+        return try t.typeOf(node) orelse t.unsupportedType(node);
+    }
+
+    /// The type the type expression `node` names, if the translation
+    /// supports it.
+    fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!?Type {
+        const tree = t.file.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                if (Int.named(name)) |int| return .{ .int = int };
+                if (std.mem.eql(u8, name, "bool")) return .bool;
+                if (std.mem.eql(u8, name, "f32")) return .{ .float = .{ .name = name, .bits = 32 } };
+                if (std.mem.eql(u8, name, "f64")) return .{ .float = .{ .name = name, .bits = 64 } };
+                return null;
+            },
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                const ptr = tree.fullPtrType(node).?;
+                if (ptr.size != .slice or ptr.ast.sentinel != .none or ptr.ast.align_node != .none or
+                    ptr.ast.addrspace_node != .none or ptr.allowzero_token != null or ptr.volatile_token != null) return null;
+                const elem = try t.typeOf(ptr.ast.child_type) orelse return null;
+                return .{ .slice = .{ .name = t.text(node), .elem = try t.typePointer(elem), .mutable = ptr.const_token == null } };
+            },
+            .array_type, .array_type_sentinel => {
+                const array = tree.fullArrayType(node).?;
+                if (array.ast.sentinel != .none or tree.nodeTag(array.ast.elem_count) != .number_literal) return null;
+                const len = switch (std.zig.parseNumberLiteral(tree.tokenSlice(tree.nodeMainToken(array.ast.elem_count)))) {
+                    .int => |n| n,
+                    else => return null,
+                };
+                const elem = try t.typeOf(array.ast.elem_type) orelse return null;
+                return .{ .array = .{ .name = t.text(node), .len = len, .elem = try t.typePointer(elem) } };
+            },
+            else => return null,
+        }
+    }
+
+    fn typePointer(t: *Translation, ty: Type) Allocator.Error!*const Type {
+        const p = try t.c.arena.create(Type);
+        p.* = ty;
+        return p;
+    }
+
+    /// The core type of the values of `ty`, a closed term.
+    fn coreType(t: *Translation, ty: Type) Allocator.Error!Term {
+        return switch (ty) {
+            .int, .comptime_int => t.c.builtin(.Int),
+            .bool => t.c.builtin(.Bool),
+            .float => |float| t.call(.Float, &.{try t.c.int(float.bits)}),
+            .slice => |slice| t.call(if (slice.mutable) .Slice else .SliceConst, &.{try t.coreType(slice.elem.*)}),
+            .array => |array| t.call(.Array, &.{ try t.c.int(array.len), try t.coreType(array.elem.*) }),
+        };
     }
 
     fn expression(t: *Translation, node: Node.Index) Error!Value {
@@ -285,9 +385,25 @@ const Translation = struct {
             .identifier => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
                 for (t.params.items) |param| {
-                    if (std.mem.eql(u8, param.name, name)) return .{ .operand = .{ .level = param.level }, .ty = .{ .int = param.ty } };
+                    if (std.mem.eql(u8, param.name, name)) return .{ .operand = .{ .level = param.level }, .ty = param.ty };
                 }
+                if (std.mem.eql(u8, name, "true")) return .{ .operand = .{ .boolean = true }, .ty = .bool };
+                if (std.mem.eql(u8, name, "false")) return .{ .operand = .{ .boolean = false }, .ty = .bool };
                 return t.unsupported(node);
+            },
+            .field_access => {
+                const lhs, const field = tree.nodeData(node).node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return t.unsupported(node);
+                const value = try t.expression(lhs);
+                switch (value.ty) {
+                    .slice => |slice| {
+                        const len = try t.bind(.let, .many, "_", try t.call(.len, &.{ try t.coreType(slice.elem.*), try t.ref(value.operand) }));
+                        return .{ .operand = .{ .level = len }, .ty = .{ .int = usize_type } };
+                    },
+                    // Zig knows an array's length at compile time.
+                    .array => |array| return .{ .operand = .{ .int = array.len }, .ty = .{ .int = usize_type } },
+                    else => return t.unsupported(node),
+                }
             },
             .grouped_expression => return t.expression(tree.nodeData(node).node_and_token[0]),
             .add => {
@@ -302,12 +418,14 @@ const Translation = struct {
         }
     }
 
-    /// `a + b`: the sum must fit its type.
+    /// `a + b`: the sum must fit its type, unless it is a float.
     fn add(t: *Translation, node: Node.Index, a: Value, b: Value) Error!Value {
         const ty = try t.peer(node, a.ty, b.ty);
+        if (ty == .float) return t.floatOp(.fadd, ty, a, b);
         const sum: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.add, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
         switch (ty) {
             .comptime_int => {},
+            .bool, .float, .slice, .array => unreachable,
             .int => |int| {
                 const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
                 try t.obligation(node, try t.call(.le, &.{ try t.ref(sum), try t.c.int(int.max) }), "{s} <= {d}", .{ t.text(node), int.max }, kind);
@@ -323,6 +441,8 @@ const Translation = struct {
     fn divide(t: *Translation, node: Node.Index, x: Value, d: Value) Error!Value {
         const tree = t.file.tree;
         const ty = try t.peer(node, x.ty, d.ty);
+        // Zig's default float mode defines division by zero.
+        if (ty == .float) return t.floatOp(.fdiv, ty, x, d);
         if (ty == .int and ty.int.min < 0) return t.unsupportedAt(tree.nodeMainToken(node), "'/' on signed integers", .{});
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const p = try t.hole(node, "{s} >= 0", .{t.text(lhs)}, "negative dividend");
@@ -349,11 +469,26 @@ const Translation = struct {
         return t.c.lambda("r", try t.c.recordType(fields));
     }
 
-    /// The type of `a op b` by Zig's peer type resolution.
+    /// The type of the arithmetic `a op b` by Zig's peer type resolution:
+    /// an integer, `comptime_int` or float type.
     fn peer(t: *Translation, node: Node.Index, a: Type, b: Type) Error!Type {
-        if (a.coerces(b)) return b;
-        if (b.coerces(a)) return a;
-        return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'{s}' on '{s}' and '{s}'", .{ t.file.tree.tokenSlice(t.file.tree.nodeMainToken(node)), a.name(), b.name() });
+        const ty = if (a.coerces(b)) b else if (b.coerces(a)) a else return t.mismatch(node, a, b);
+        return switch (ty) {
+            .int, .comptime_int, .float => ty,
+            .bool, .slice, .array => t.mismatch(node, a, b),
+        };
+    }
+
+    fn mismatch(t: *Translation, node: Node.Index, a: Type, b: Type) Error {
+        const main = t.file.tree.nodeMainToken(node);
+        return t.unsupportedAt(main, "'{s}' on '{s}' and '{s}'", .{ t.file.tree.tokenSlice(main), a.name(), b.name() });
+    }
+
+    /// The float operation `op` on `a` and `b` of type `ty`: opaque, with no
+    /// obligation.
+    fn floatOp(t: *Translation, op: core.Builtin, ty: Type, a: Value, b: Value) Allocator.Error!Value {
+        const level = try t.bind(.let, .many, "_", try t.call(op, &.{ try t.c.int(ty.float.bits), try t.ref(a.operand), try t.ref(b.operand) }));
+        return .{ .operand = .{ .level = level }, .ty = ty };
     }
 
     /// A hole that claims `goal`, bound by an erased `let`.
@@ -375,9 +510,9 @@ const Translation = struct {
 
     /// Wraps the binders around `result`, checks the term, and reports
     /// each hole the facts do not prove.
-    fn finish(t: *Translation, result: Value) Allocator.Error!void {
+    fn finish(t: *Translation, result: Value, return_type: Type) Allocator.Error!void {
         var term = try t.ref(result.operand);
-        var ty = try t.c.builtin(.Int);
+        var ty = try t.coreType(return_type);
         var i = t.binders.items.len;
         while (i > 0) {
             i -= 1;
@@ -472,6 +607,7 @@ const Translation = struct {
     fn refAt(t: *Translation, operand: Operand, binders: u32) Allocator.Error!Term {
         return switch (operand) {
             .int => |n| t.c.int(n),
+            .boolean => |b| t.c.ann(try t.c.inject(if (b) "true" else "false", try t.c.record(&.{})), try t.c.builtin(.Bool)),
             .level => |level| t.c.variable(binders - 1 - level),
         };
     }

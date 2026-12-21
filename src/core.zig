@@ -31,6 +31,13 @@ pub const Builtin = enum {
     /// bounds as a refinement, and no rule reduces it. Provisional name, as
     /// are the names of the refinement's fields.
     div,
+    /// `Float(bits)` is the type of Zig's `f32` or `f64`, by its number of
+    /// bits. Floats are opaque: `fadd` and `fdiv` take the number of bits
+    /// and two floats, and no rule reduces them, so the checker knows only
+    /// that equal arguments give equal results. Provisional names.
+    Float,
+    fadd,
+    fdiv,
     le,
     lt,
     Eq,
