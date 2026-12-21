@@ -22,6 +22,14 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
+    // Test files reach the library as `@import("zct")`; a file outside src/
+    // cannot import it by path.
+    const lib = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Each file is its own test root, as `zig test <file>` would compile it.
     // probes/ stays out: some probes fail on purpose. Zig caches what build()
     // configures, so each directory read is declared, or a new file goes unseen.
@@ -46,6 +54,7 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path(b.pathJoin(&.{ dir_name, entry.path })),
                     .target = target,
                     .optimize = optimize,
+                    .imports = &.{.{ .name = "zct", .module = lib }},
                 }),
             });
             test_step.dependOn(&b.addRunArtifact(file_test).step);

@@ -10,7 +10,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 
 ## 2. M1: Core
 
-- [ ] 2.1 Add core terms in arenas: sorts `Type` and `Type1`, variables, dependent functions, lambdas, application, `let`, annotation, holes and recursive definitions; verify construction and printing tests in `tests/core/`
+- [x] 2.1 Add core terms in arenas: sorts `Type` and `Type1`, variables, dependent functions, lambdas, application, `let`, annotation, holes and recursive definitions; verify construction and printing tests in `tests/core/`
 - [ ] 2.2 Add the normalizer, unfolding total definitions one level on variables; verify normal-form tests and a test that a recursive definition applied to a variable stops after one level
 - [ ] 2.3 Add bidirectional checking with predicative sorts; verify identity and composition are accepted and a Girard-style term that needs `Type : Type` is rejected
 - [ ] 2.4 Add the built-in types `Int`, `Bool`, equality with `refl` and rewrite, `Empty` with `absurd`, pairs and subsets, records, sums, `Option`, `Result`, `Slice`, `Array` and `Ptr` with borrow tags; verify one accept and one reject test per type
