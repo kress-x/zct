@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const files = @import("files.zig");
+const source = @import("source.zig");
 
 /// The process exit status.
 pub const Status = enum(u8) {
@@ -35,14 +36,29 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         path.* = arg;
     }
     var failed_path: []const u8 = "";
-    _ = files.collect(arena.allocator(), io, cwd, paths, &failed_path) catch |err| switch (err) {
+    const found = files.collect(arena.allocator(), io, cwd, paths, &failed_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ failed_path, err });
             return .cannot_run;
         },
     };
-    return .ok;
+    var status: Status = .ok;
+    for (found) |path| {
+        const text = cwd.readFileAllocOptions(io, path, arena.allocator(), .unlimited, .of(u8), 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ path, err });
+                return .cannot_run;
+            },
+        };
+        const tree = try std.zig.Ast.parse(arena.allocator(), text, .{});
+        if (tree.errors.len > 0) {
+            try source.writeParseError(tree, path, stderr);
+            status = .errors;
+        }
+    }
+    return status;
 }
 
 const testing = std.testing;
@@ -52,6 +68,7 @@ fn expectRun(expected: Status, args: []const [:0]const u8, stderr_part: []const 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "src/sub");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/sub/a.zig", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zig", .data = "const a = ;\n" });
     var stderr: Io.Writer.Allocating = .init(testing.allocator);
     defer stderr.deinit();
 
@@ -68,6 +85,10 @@ fn expectRun(expected: Status, args: []const [:0]const u8, stderr_part: []const 
 
 test "check on a directory exits 0" {
     try expectRun(.ok, &.{ "check", "src" }, "");
+}
+
+test "check on a file that does not parse exits 1 with the parse error" {
+    try expectRun(.errors, &.{ "check", "src", "bad.zig" }, "bad.zig:1:11: error: expected expression, found ';'\n");
 }
 
 test "check on a missing path exits 2 and names the path" {

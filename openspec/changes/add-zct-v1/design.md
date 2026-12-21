@@ -197,6 +197,7 @@ Tests:
 - `tests/cases/`: annotated Zig files, each with the diagnostics it must produce in `// expect:` comments, compared by a runner in `zig build test`.
 - `examples/bugs/`: pairs of a buggy file and its fixed twin: off-by-one loops, overflow in averages and sums, unchecked `.?`, slicing past the end, division by a value that can be zero, a broken law, a leak, a double free, a use after free, a pointer to a local returned, and the moved `ArrayList` buffer.
 - Every Zig file in `tests/` and `examples/` also compiles and runs with plain `zig test`, which shows annotations never change what Zig builds.
+- A case that must not parse, such as one for a parse error, ends in `.zig.invalid` instead of `.zig`, so neither `zig build test` nor `zig test` tries to compile it (Claude's call).
 
 ### D11. Benchmark
 
@@ -243,5 +244,5 @@ Claude picked these names, and none is settled until Chris chooses it, the `//@`
 - The laws digest and its file `laws.digest`.
 - Concepts: ghost code, spec function, lemma, resource, trust gap, ownership gap, the `deinit` convention.
 - Change `add-zct-v1` and the capabilities `annotations`, `contracts`, `zig-subset`, `arithmetic`, `proofs`, `laws-digest`, `ownership`, `diagnostics`, `cli`, `check-speed`, `evaluator-comparison`.
-- Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, and the `// expect:` comment format.
+- Paths: `tests/core/`, `tests/cases/`, `examples/bugs/`, `bench/`, `probes/`, `src/inet/`, `docs/comparison.md`, the files `src/source.zig` and `tests/run_cases.zig`, the `.zig.invalid` suffix, and the `// expect:` comment format.
 - Inside the core, which users meet only in messages: the file `src/syntax.zig` and the printed syntax it reads, such as `switch (s, |x| M) { ... }` with its motive; every built-in name in `core.Builtin`, such as `refine`, `PtrConst` and `absurd`; the variant names `none`, `some`, `err` and `ok`; the multiplicity prefixes `0` and `1`, as in `(1 x: A) -> B`, `let 0 x = v; body` and `switch (1 s, |x| M)`; the type `Multiplicity`; the file `src/arith.zig` and its `Limits`, `Verdict`, `Unproven` and `Assignment`; the type `check.Unfilled`; and the errors `NoSuchField`, `MultiplicityMismatch` and `GaveUp`.

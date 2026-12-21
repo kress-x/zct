@@ -1,0 +1,8 @@
+// A file the Zig parser rejects gets the parser's error where the Zig
+// compiler reports it, after the token before the missing one.
+// expect: 6:16: error: expected ';' after statement
+
+fn f() u8 {
+    const x = 1
+    return x;
+}

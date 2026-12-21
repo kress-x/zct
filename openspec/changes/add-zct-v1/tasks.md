@@ -21,7 +21,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 
 ## 3. M2: Straight-line Zig
 
-- [ ] 3.1 Parse files with `std.zig.Ast` and report parse errors at `file:line:col` with status 1; add the `tests/cases/` runner that compares output with `// expect:` comments; verify a parse-error case passes and a deliberately wrong expectation makes the runner fail
+- [x] 3.1 Parse files with `std.zig.Ast` and report parse errors at `file:line:col` with status 1; add the `tests/cases/` runner that compares output with `// expect:` comments; verify a parse-error case passes and a deliberately wrong expectation makes the runner fail
 - [ ] 3.2 Scan `//@` blocks, parse the leading word and the Zig text, and attach each block to its next token; verify the annotations spec scenarios as cases, including malformed and misplaced words and `@"check"(x)`
 - [ ] 3.3 Decide which functions are checked and apply the default contract; verify file-wide `//@ check`, one annotated function, and the unannotated `average` overflow case
 - [ ] 3.4 Map Zig types to the core: integers, 64-bit `usize` and `isize`, `bool`, `comptime_int`, slices, arrays and opaque floats; verify the zig-subset type scenarios as cases

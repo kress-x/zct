@@ -22,6 +22,18 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
+    // Each case in tests/cases/ must make zct print what its comments expect.
+    const run_cases = b.addRunArtifact(b.addExecutable(.{
+        .name = "run_cases",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/run_cases.zig"),
+            .target = b.graph.host,
+        }),
+    }));
+    run_cases.addArtifactArg(exe);
+    run_cases.addDirectoryArg(b.path("tests/cases"));
+    test_step.dependOn(&run_cases.step);
+
     // Test files reach the library as `@import("zct")`; a file outside src/
     // cannot import it by path.
     const lib = b.createModule(.{

@@ -15,4 +15,5 @@ pub fn main(init: std.process.Init) !u8 {
 test {
     _ = cli;
     _ = @import("files.zig");
+    _ = @import("source.zig");
 }
