@@ -68,7 +68,7 @@ pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
 
 pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*const Value {
     return switch (func.*) {
-        .lambda => |l| eval(c, try push(c, l.body.env, arg), l.body.term),
+        .lambda => |l| instantiate(c, l.body, arg),
         .neutral => |n| make(c, .{ .neutral = .{ .head = n.head, .spine = try push(c, n.spine, arg) } }),
         .rec => |r| apply(c, try unfold(c, r), arg),
         .sort, .pi => unreachable, // the checker rejects applying a type
@@ -95,8 +95,7 @@ pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
 
 /// Reads back a closure over one more binder, bound to a fresh variable.
 fn quoteUnder(c: *Core, depth: u32, closure: Closure) Allocator.Error!Term {
-    const fresh = try make(c, .{ .neutral = .{ .head = .{ .level = depth }, .spine = null } });
-    return quote(c, depth + 1, try eval(c, try push(c, closure.env, fresh), closure.term));
+    return quote(c, depth + 1, try instantiate(c, closure, try variable(c, depth)));
 }
 
 fn quoteRec(c: *Core, depth: u32, r: Closure) Allocator.Error!Term {
@@ -118,19 +117,29 @@ fn quoteSpine(c: *Core, depth: u32, head: Head, spine: Spine) Allocator.Error!Te
     return c.app(try quoteSpine(c, depth, head, cell.next), try quote(c, depth, cell.value));
 }
 
+/// The body of `closure` with its binder bound to `arg`.
+pub fn instantiate(c: *Core, closure: Closure, arg: *const Value) Allocator.Error!*const Value {
+    return eval(c, try push(c, closure.env, arg), closure.term);
+}
+
+/// The variable bound at de Bruijn `level`.
+pub fn variable(c: *Core, level: u32) Allocator.Error!*const Value {
+    return make(c, .{ .neutral = .{ .head = .{ .level = level }, .spine = null } });
+}
+
 fn lookup(env: Env, index: u32) *const Value {
     var cell = env.?; // the checker only evaluates terms whose variables are bound
     for (0..index) |_| cell = cell.next.?;
     return cell.value;
 }
 
-fn push(c: *Core, list: ?*const Cell, value: *const Value) Allocator.Error!*const Cell {
+pub fn push(c: *Core, list: ?*const Cell, value: *const Value) Allocator.Error!*const Cell {
     const cell = try c.arena.create(Cell);
     cell.* = .{ .value = value, .next = list };
     return cell;
 }
 
-fn make(c: *Core, value: Value) Allocator.Error!*const Value {
+pub fn make(c: *Core, value: Value) Allocator.Error!*const Value {
     const v = try c.arena.create(Value);
     v.* = value;
     return v;

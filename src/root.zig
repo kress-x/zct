@@ -2,3 +2,4 @@
 
 pub const core = @import("core.zig");
 pub const normalize = @import("normalize.zig");
+pub const check = @import("check.zig");

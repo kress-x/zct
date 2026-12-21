@@ -1,0 +1,235 @@
+//! Type checking core terms.
+
+const std = @import("std");
+const zct = @import("zct");
+const core = zct.core;
+const Core = core.Core;
+const Term = core.Term;
+
+/// Checks that `t` is accepted with the type printed as `expected`.
+fn expectType(c: *Core, t: Term, expected: []const u8) !void {
+    const ty = try zct.normalize.quote(c, 0, try zct.check.infer(c, .empty, t));
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try c.print(std.testing.allocator, &out.writer, ty);
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+fn expectRejected(c: *Core, t: Term, expected: zct.check.Error) !void {
+    try std.testing.expectError(expected, zct.check.infer(c, .empty, t));
+}
+
+fn idType(c: *Core) !Term {
+    // (A: Type) -> (x: A) -> A
+    return c.pi("A", try c.sort(.type0), try c.pi("x", try c.variable(0), try c.variable(1)));
+}
+
+test "the polymorphic identity is accepted, and its type is in Type1" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const id = try c.lambda("A", try c.lambda("x", try c.variable(0)));
+    try expectType(&c, try c.ann(id, try idType(&c)), "(A: Type) -> A -> A");
+    try expectType(&c, try idType(&c), "Type1");
+}
+
+/// (A: Type) -> (B: Type) -> (C: Type) -> (B -> C) -> (A -> B) -> A -> C
+fn composeType(c: *Core) !Term {
+    const b_to_c = try c.pi("b", try c.variable(1), try c.variable(1)); // under A, B, C
+    const a_to_b = try c.pi("a", try c.variable(3), try c.variable(3)); // under A, B, C, g
+    const a_to_c = try c.pi("x", try c.variable(4), try c.variable(3)); // under A, B, C, g, f
+    const sig = try c.pi("g", b_to_c, try c.pi("f", a_to_b, a_to_c));
+    return c.pi("A", try c.sort(.type0), try c.pi("B", try c.sort(.type0), try c.pi("C", try c.sort(.type0), sig)));
+}
+
+/// |A| |B| |C| |g| |f| |x| body, where body sees g as 2, f as 1 and x as 0.
+fn composeLike(c: *Core, body: Term) !Term {
+    var t = body;
+    for ([_][]const u8{ "x", "f", "g", "C", "B", "A" }) |name| t = try c.lambda(name, t);
+    return t;
+}
+
+test "composition is accepted, and composing in the wrong order is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const g_of_f = try c.app(try c.variable(2), try c.app(try c.variable(1), try c.variable(0)));
+    try expectType(
+        &c,
+        try c.ann(try composeLike(&c, g_of_f), try composeType(&c)),
+        "(A: Type) -> (B: Type) -> (C: Type) -> (B -> C) -> (A -> B) -> A -> C",
+    );
+    const f_of_g = try c.app(try c.variable(1), try c.app(try c.variable(2), try c.variable(0)));
+    try expectRejected(&c, try c.ann(try composeLike(&c, f_of_g), try composeType(&c)), error.TypeMismatch);
+}
+
+test "Type is in Type1, not in Type, and Type1 has no type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    try expectType(&c, try c.ann(try c.sort(.type0), try c.sort(.type1)), "Type1");
+    try expectRejected(&c, try c.ann(try c.sort(.type0), try c.sort(.type0)), error.TypeMismatch);
+    try expectRejected(&c, try c.ann(try c.sort(.type1), try c.sort(.type1)), error.Type1HasNoType);
+}
+
+/// (X -> Type) -> Type, with X the variable at `x`.
+fn powerPower(c: *Core, x: u32) !Term {
+    return c.pi("p", try c.pi("y", try c.variable(x), try c.sort(.type0)), try c.sort(.type0));
+}
+
+/// Hurkens' universe from his simplification of Girard's paradox:
+/// (X: Type) -> (((X -> Type) -> Type) -> X) -> (X -> Type) -> Type.
+/// The paradox needs it in Type, so that it can be applied to itself.
+fn universe(c: *Core) !Term {
+    const tau = try c.pi("h", try powerPower(c, 0), try c.variable(1));
+    return c.pi("X", try c.sort(.type0), try c.pi("tau", tau, try powerPower(c, 1)));
+}
+
+test "Hurkens' universe is in Type1 only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    try expectType(&c, try c.ann(try universe(&c), try c.sort(.type1)), "Type1");
+    try expectRejected(&c, try c.ann(try universe(&c), try c.sort(.type0)), error.TypeMismatch);
+}
+
+test "the paradox's step that applies the universe to itself is rejected, while applying it to a type in Type is accepted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const u = try universe(&c);
+
+    // @as((Y: Type) -> U -> ((((Y -> Type) -> Type) -> Y) -> (Y -> Type) -> Type), |Y| |t| t(Y))
+    const at_y = try c.pi("tau", try c.pi("h", try powerPower(&c, 1), try c.variable(2)), try powerPower(&c, 2));
+    const small = try c.lambda("Y", try c.lambda("t", try c.app(try c.variable(0), try c.variable(1))));
+    try expectType(
+        &c,
+        try c.ann(small, try c.pi("Y", try c.sort(.type0), try c.pi("t", u, at_y))),
+        "(Y: Type) -> ((X: Type) -> (((X -> Type) -> Type) -> X) -> (X -> Type) -> Type) -> (((Y -> Type) -> Type) -> Y) -> (Y -> Type) -> Type",
+    );
+
+    // @as(U -> (((U -> Type) -> Type) -> U) -> (U -> Type) -> Type, |t| t(U))
+    const pp_u = try c.pi("p", try c.pi("y", u, try c.sort(.type0)), try c.sort(.type0));
+    const at_u = try c.pi("tau", try c.pi("h", pp_u, u), pp_u);
+    const self = try c.lambda("t", try c.app(try c.variable(0), u));
+    try expectRejected(&c, try c.ann(self, try c.pi("t", u, at_u)), error.TypeMismatch);
+}
+
+/// (A: Type) -> (B: Type) -> (A -> A) -> expected, with `expected` under A, B and f.
+fn takesEndo(c: *Core, expected: Term) !Term {
+    const a_to_a = try c.pi("a", try c.variable(1), try c.variable(2));
+    const t = try c.sort(.type0);
+    return c.pi("A", t, try c.pi("B", t, try c.pi("f", a_to_a, expected)));
+}
+
+/// (F: Type -> Type) -> (A: Type) -> (B: Type) -> F(A) -> expected, with
+/// `expected` under F, A, B and x.
+fn takesApplied(c: *Core, expected: Term) !Term {
+    const t = try c.sort(.type0);
+    const f_of_a = try c.app(try c.variable(2), try c.variable(1));
+    const sig = try c.pi("A", t, try c.pi("B", t, try c.pi("x", f_of_a, expected)));
+    return c.pi("F", try c.pi("t", t, t), sig);
+}
+
+/// |names...| x, returning the innermost binder; `names` run outermost first.
+fn returnLast(c: *Core, comptime names: []const []const u8) !Term {
+    var t = try c.variable(0);
+    comptime var i = names.len;
+    inline while (i > 0) : (i -= 1) t = try c.lambda(names[i - 1], t);
+    return t;
+}
+
+test "types are equal only when their domains and arguments are" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+
+    const f = try returnLast(&c, &.{ "A", "B", "f" });
+    const b_to_a = try c.pi("b", try c.variable(1), try c.variable(3));
+    try expectRejected(&c, try c.ann(f, try takesEndo(&c, b_to_a)), error.TypeMismatch);
+    const a_to_a = try c.pi("b", try c.variable(2), try c.variable(3));
+    try expectType(&c, try c.ann(f, try takesEndo(&c, a_to_a)), "(A: Type) -> Type -> (A -> A) -> A -> A");
+
+    const x = try returnLast(&c, &.{ "F", "A", "B", "x" });
+    const f_of_b = try c.app(try c.variable(3), try c.variable(1));
+    try expectRejected(&c, try c.ann(x, try takesApplied(&c, f_of_b)), error.TypeMismatch);
+    const f_of_a = try c.app(try c.variable(3), try c.variable(2));
+    try expectType(&c, try c.ann(x, try takesApplied(&c, f_of_a)), "(F: Type -> Type) -> (A: Type) -> Type -> F(A) -> F(A)");
+}
+
+test "a let's value is known in the types after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // let A = Type; @as(A -> A, |x| x)
+    const a_to_a = try c.pi("y", try c.variable(0), try c.variable(1));
+    const body = try c.ann(try c.lambda("x", try c.variable(0)), a_to_a);
+    try expectType(&c, try c.let("A", try c.sort(.type0), body), "Type -> Type");
+}
+
+test "applying a term that is not a function is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    try expectRejected(&c, try c.app(try c.sort(.type0), try c.sort(.type0)), error.NotAFunction);
+}
+
+test "a function type whose domain or codomain is not a type is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // @as((A: Type) -> A -> Type, |A| |a| body): a is a value of A, not a type.
+    const ty = try c.pi("A", try c.sort(.type0), try c.pi("a", try c.variable(0), try c.sort(.type0)));
+    const from_a = try c.pi("x", try c.variable(0), try c.variable(2)); // a -> A
+    try expectRejected(&c, try c.ann(try c.lambda("A", try c.lambda("a", from_a)), ty), error.NotAType);
+    const to_a = try c.pi("x", try c.variable(1), try c.variable(1)); // A -> a
+    try expectRejected(&c, try c.ann(try c.lambda("A", try c.lambda("a", to_a)), ty), error.NotAType);
+    const a_to_a = try c.pi("x", try c.variable(1), try c.variable(2)); // A -> A
+    try expectType(&c, try c.ann(try c.lambda("A", try c.lambda("a", a_to_a)), ty), "(A: Type) -> A -> Type");
+}
+
+test "an annotation whose type is not a type is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // @as((A: Type) -> A -> A, |A| |x| @as(x, x)): x is a value of A, not a type.
+    const by_value = try c.ann(try c.variable(0), try c.variable(0));
+    try expectRejected(&c, try c.ann(try c.lambda("A", try c.lambda("x", by_value)), try idType(&c)), error.NotAType);
+    const by_type = try c.ann(try c.variable(0), try c.variable(1));
+    try expectType(&c, try c.ann(try c.lambda("A", try c.lambda("x", by_type)), try idType(&c)), "(A: Type) -> A -> A");
+}
+
+test "a lambda needs an expected type, and it must be a function type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    const id = try c.lambda("x", try c.variable(0));
+    try expectRejected(&c, id, error.CannotInfer);
+    try expectRejected(&c, try c.ann(id, try c.sort(.type0)), error.TypeMismatch);
+}
+
+test "holes and recursive definitions are rejected until the checker can prove them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    try expectRejected(&c, try c.ann(try c.hole(), try c.sort(.type0)), error.UnfilledHole);
+    // rec f: Type1 decreases Type = Type
+    const def = try c.rec("f", try c.sort(.type1), try c.sort(.type0), try c.sort(.type0));
+    try expectRejected(&c, def, error.Unsupported);
+}
+
+test "a function and its application are not convertible" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // Under F and A: F against F(A). Well-typed types never compare these
+    // until data types allow large elimination, so this calls convertible
+    // directly.
+    const n = zct.normalize;
+    const env = try n.push(&c, try n.push(&c, null, try n.variable(&c, 0)), try n.variable(&c, 1));
+    const f = try n.eval(&c, env, try c.variable(1));
+    const f_of_a = try n.eval(&c, env, try c.app(try c.variable(1), try c.variable(0)));
+    try std.testing.expect(!try zct.check.convertible(&c, 2, f, f_of_a));
+    try std.testing.expect(!try zct.check.convertible(&c, 2, f_of_a, f));
+    try std.testing.expect(try zct.check.convertible(&c, 2, f_of_a, f_of_a));
+}
