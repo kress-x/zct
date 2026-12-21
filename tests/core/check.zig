@@ -208,11 +208,10 @@ test "a lambda needs an expected type, and it must be a function type" {
     try expectRejected(&c, try c.ann(id, try c.sort(.type0)), error.TypeMismatch);
 }
 
-test "holes and recursive definitions are rejected until the checker can prove them" {
+test "recursive definitions are rejected until the checker can check their measures" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    try expectRejected(&c, try c.ann(try c.hole(), try c.sort(.type0)), error.UnfilledHole);
     // rec f: Type1 decreases Type = Type
     const def = try c.rec("f", try c.sort(.type1), try c.sort(.type0), try c.sort(.type0));
     try expectRejected(&c, def, error.Unsupported);

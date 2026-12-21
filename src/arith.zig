@@ -50,9 +50,17 @@ pub const Limits = struct {
 /// Provisional name.
 pub const Verdict = union(enum) {
     proven,
+    unproven: Unproven,
+};
+
+/// What the procedure knew about a goal it could not prove. Provisional name.
+pub const Unproven = struct {
+    /// The facts that share an atom with the goal, directly or through other
+    /// facts, in the order they were given.
+    facts: []const *const Value,
     /// The values, when the procedure finds them, that satisfy the facts
     /// and break the goal.
-    unproven: ?[]const Assignment,
+    values: ?[]const Assignment,
 };
 
 /// A value for an atom that the facts or the goal read. Products are left
@@ -67,7 +75,7 @@ pub const Error = Allocator.Error || error{
 
 /// Whether `facts` prove `goal`, all of them well-typed types under `depth`
 /// binders.
-/// `gpa` holds the procedure's own data until it returns; a counterexample
+/// `gpa` holds the procedure's own data until it returns; what it returns
 /// is allocated from the core's arena.
 pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -111,18 +119,25 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
         if (case.len > limits.constraints) return error.GaveUp;
         var steps: std.ArrayList(Step) = .empty;
         if (try p.refute(case, column, columns, limits.constraints, &steps)) continue;
-        const values = try backSubstitute(p.arena, steps.items, columns) orelse return .{ .unproven = null };
+        const values = try backSubstitute(p.arena, steps.items, columns) orelse return unproven(c, facts, taken, null);
         var e: Evaluation = .{ .p = &p, .related = related, .column = column, .values = values };
         const holds = e.holds(whole) catch |err| switch (err) {
             error.GaveUp => false,
             else => |other| return other,
         };
-        if (!holds) return .{ .unproven = null };
+        if (!holds) return unproven(c, facts, taken, null);
         const out = try c.arena.alloc(Assignment, e.read.items.len);
         for (e.read.items, out) |i, *a| a.* = .{ .atom = p.atoms.items[i], .value = e.free(i) };
-        return .{ .unproven = out };
+        return unproven(c, facts, taken, out);
     }
     return .proven;
+}
+
+/// The verdict for a goal left unproven, with the `facts` that were `taken`.
+fn unproven(c: *Core, facts: []const *const Value, taken: []const bool, values: ?[]const Assignment) Allocator.Error!Verdict {
+    var kept: std.ArrayList(*const Value) = .empty;
+    for (facts, taken) |f, t| if (t) try kept.append(c.arena, f);
+    return .{ .unproven = .{ .facts = kept.items, .values = values } };
 }
 
 /// `coefs` times their atoms, summed, `<= bound`.

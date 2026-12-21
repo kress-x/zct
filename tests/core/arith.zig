@@ -50,7 +50,7 @@ fn counterexample(comptime n: usize, source: []const u8) !?[n]?i128 {
     var c: Core = .init(arena.allocator());
     const assignments = switch (try proveIn(&c, std.testing.allocator, source, .{})) {
         .proven => return error.TestUnexpectedResult,
-        .unproven => |values| values orelse return null,
+        .unproven => |why| why.values orelse return null,
     };
     var out: [n]?i128 = @splat(null);
     for (assignments) |a| {

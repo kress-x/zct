@@ -45,12 +45,16 @@
 //!   since nothing at run time could tell which prong to take.
 //!
 //! Function types that differ in a multiplicity are different types.
+//!
+//! A hole is a proof that the arithmetic procedure must find: its type must
+//! follow from the types of the binders in scope, the facts.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const normalize = @import("normalize.zig");
 const syntax = @import("syntax.zig");
+const arith = @import("arith.zig");
 const Core = core.Core;
 const Term = core.Term;
 const Multiplicity = core.Multiplicity;
@@ -75,8 +79,11 @@ pub const Error = Allocator.Error || error{
     Type1HasNoType,
     /// The term needs an expected type, as a lambda does.
     CannotInfer,
-    /// Holes are filled by the arithmetic procedure, which comes later.
+    /// The facts in scope do not prove a hole's type.
     UnfilledHole,
+    /// The arithmetic procedure stopped at a limit before it could decide
+    /// whether the facts prove a hole's type.
+    GaveUp,
     /// Recursive definitions are checked once their measures can be.
     Unsupported,
     /// A field access on a value whose type has no field of that name.
@@ -94,6 +101,9 @@ pub const Context = struct {
     /// Each use here of a binder below this level counts as many uses, as in
     /// an argument that a function may use many times.
     many_below: u32 = 0,
+    /// Where `check` puts what it knew about a hole before it fails with
+    /// `UnfilledHole`.
+    unfilled: ?*Unfilled = null,
 
     pub const empty: Context = .{};
 
@@ -124,6 +134,18 @@ pub const Context = struct {
     fn assume(ctx: Context, c: *Core, ty: *const Value) Allocator.Error!Context {
         return ctx.bind(c, try variable(c, ctx.depth), ty);
     }
+};
+
+/// A hole whose type the facts in scope do not prove. Provisional name.
+pub const Unfilled = struct {
+    /// The hole's type, under `depth` binders.
+    goal: *const Value,
+    depth: u32,
+    /// The facts that share an atom with the goal, outermost binder first.
+    facts: []const *const Value,
+    /// Values that satisfy the facts and break the goal, when the procedure
+    /// finds them.
+    values: ?[]const arith.Assignment,
 };
 
 pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
@@ -272,7 +294,21 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             try check(c, try ctx.bind(c, value, value_ty), n.body, ty);
             return release(c, ctx, n.multiplicity);
         },
-        .hole => return error.UnfilledHole,
+        .hole => {
+            const facts = try c.arena.alloc(*const Value, ctx.depth);
+            var cell = ctx.types;
+            for (0..ctx.depth) |i| {
+                facts[ctx.depth - 1 - i] = cell.?.value;
+                cell = cell.?.next;
+            }
+            switch (try arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) {
+                .proven => {},
+                .unproven => |why| {
+                    if (ctx.unfilled) |out| out.* = .{ .goal = ty, .depth = ctx.depth, .facts = why.facts, .values = why.values };
+                    return error.UnfilledHole;
+                },
+            }
+        },
         .record => |fields| {
             if (ty.* != .record_type or ty.record_type.len != fields.len) return error.TypeMismatch;
             for (fields, ty.record_type) |f, e| {

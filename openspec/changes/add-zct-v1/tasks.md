@@ -17,7 +17,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [x] 2.5 Add multiplicities 0, 1 and many on bindings; verify a 1-binding used twice or never is rejected, and a 0-binding used only in a type is accepted
 - [x] 2.6 Add the arithmetic procedure: Fourier-Motzkin with `<` read as `+ 1 <=`, non-linear atoms, relevance filtering, the constraint limit and the disjunction limit; verify the arithmetic spec scenarios as unit tests, including "gave up" as an error
 - [x] 2.7 Add counterexample values by back-substitution, kept only when the facts and negated goal evaluate to true; verify `a + b` overflow on `u32` yields values that overflow, and that values failing evaluation are dropped
-- [ ] 2.8 Fill holes with the procedure during checking; verify a refinement obligation is accepted when the facts imply it and rejected with facts and counterexample otherwise
+- [x] 2.8 Fill holes with the procedure during checking; verify a refinement obligation is accepted when the facts imply it and rejected with facts and counterexample otherwise
 
 ## 3. M2: Straight-line Zig
 
