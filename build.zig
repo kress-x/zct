@@ -14,6 +14,10 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    const run_exe = b.addRunArtifact(exe);
+    run_exe.addPassthruArgs();
+    b.step("run", "Run zct with the arguments after --").dependOn(&run_exe.step);
+
     const test_step = b.step("test", "Run the unit tests and every Zig file under tests/ and examples/");
     const unit_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);

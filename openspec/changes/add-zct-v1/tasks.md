@@ -6,7 +6,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 
 - [x] 1.1 Add `build.zig` and `build.zig.zon` for the package `zct` with a `zct` executable artifact; verify `zig build` writes `zig-out/bin/zct`
 - [x] 1.2 Add `zig build test` that runs the unit tests and `zig test` on every Zig file under `tests/` and `examples/`, leaving out `probes/`; verify it passes with one placeholder test and `mise run ci` runs it
-- [ ] 1.3 Add the `zct check <paths...>` skeleton: recursive `.zig` file collection and exit codes 0, 1 and 2; verify with tests for a directory, a missing path (status 2) and a bad argument (status 2), and that `zig build run -- check probes/zig_like.zig` exits 0
+- [x] 1.3 Add the `zct check <paths...>` skeleton: recursive `.zig` file collection and exit codes 0, 1 and 2; verify with tests for a directory, a missing path (status 2) and a bad argument (status 2), and that `zig build run -- check probes/zig_like.zig` exits 0
 
 ## 2. M1: Core
 
