@@ -1,8 +1,14 @@
-//! The standard library functions whose contracts zct knows (zig-subset
-//! spec, "Standard library contracts"; design D5), declared as they would
-//! be in a `trusted` wrapper: each takes its `//@ ensures` lines, and the
-//! containers give each its path under `std`. zct reads this file; Zig never
-//! compiles it, since a function here has no body. Provisional name.
+//! The standard library functions and types whose contracts zct knows
+//! (zig-subset spec, "Standard library contracts"; design D5), declared as
+//! they would be in a `trusted` wrapper: each function takes its
+//! `//@ ensures` lines, and the containers give each its path under `std`.
+//! zct reads this file; Zig never compiles it, since a function here has no
+//! body. Provisional name.
+//!
+//! A type here names another by its path from the top of this file, such as
+//! `mem.Allocator`, or by a type parameter. A struct declares only the
+//! fields that code may read; zct makes nothing of its constants but their
+//! types. Signatures follow Zig 0.17.1's.
 //!
 //! zct evaluates `maxInt` and `minInt` itself, since Zig knows their value
 //! at compile time. `std.debug.assert` is not here: zct checks it as the
@@ -18,4 +24,36 @@ pub const mem = struct {
     pub fn eql(comptime T: type, a: []const T, b: []const T) bool;
     //@ ensures |i| i < slice.len
     pub fn indexOfScalar(comptime T: type, slice: []const T, value: T) ?usize;
+
+    pub const Allocator = struct {
+        pub const Error = error{OutOfMemory};
+
+        //@ ensures |r| r.len == n
+        pub fn alloc(self: mem.Allocator, comptime T: type, n: usize) mem.Allocator.Error![]T;
+        pub fn free(self: mem.Allocator, memory: anytype) void;
+        pub fn create(self: mem.Allocator, comptime T: type) mem.Allocator.Error!*T;
+        pub fn destroy(self: mem.Allocator, ptr: anytype) void;
+        //@ ensures |r| r.len == m.len
+        pub fn dupe(self: mem.Allocator, comptime T: type, m: []const T) mem.Allocator.Error![]T;
+    };
 };
+
+pub const heap = struct {
+    pub const ArenaAllocator = struct {
+        pub fn init(child_allocator: mem.Allocator) heap.ArenaAllocator;
+        pub fn allocator(arena: *heap.ArenaAllocator) mem.Allocator;
+        pub fn deinit(arena: heap.ArenaAllocator) void;
+    };
+};
+
+pub fn ArrayList(comptime T: type) type {
+    return struct {
+        items: []T,
+        capacity: usize,
+
+        pub const empty: ArrayList(T) = .{ .items = &.{}, .capacity = 0 };
+
+        pub fn append(self: *ArrayList(T), gpa: mem.Allocator, item: T) mem.Allocator.Error!void;
+        pub fn deinit(self: *ArrayList(T), gpa: mem.Allocator) void;
+    };
+}
