@@ -328,6 +328,10 @@ How the constructs that stop zct's own source are translated (Claude's calls, ma
 - A prong that 4 or more variants share, such as `else`, is translated once as a local function, and knows only what holds for all of them. Without that, two nested `switch`es in `check.convertible` gave over 200,000 prongs.
 - `x catch null` and `x orelse error.E` split on the path taken, with the type expected of the whole.
 - Assigning a field reads the struct after the value is evaluated, since the value may write the other fields, as in `s.a = f(&s)`. Before this, zct kept the old values of those fields, which was unsound.
+- A string literal is any slice of its length, and an array literal any array whose first 16 items are known. `&.{ ... }` is any slice of so many items where a slice is expected, so what it points at is known only from the first read on. `undefined` is any value of its type: zct does not see a read of memory that nothing set, and the README lists that gap.
+- A pointer to an array is a slice of its length where a slice is expected, and indexes and iterates as the array. Slicing a local array takes the local's address.
+- Assigning an item of an array, `a[i] = x`, forgets the array but for that item, and keeps the integer fields beside it. `for (xs) |*x|` gives any pointer to an item's type.
+- What a loop assigns is read from the syntax tree, not from its tokens. The tokens missed `a[i] = x` and the first name of `a, b = f()`.
 
 How pointers and memory map to the core (Claude's calls, made in task 4.5):
 

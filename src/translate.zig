@@ -220,8 +220,10 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, me
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
-            .call_one, .call_one_comma, .call, .call_comma, .address_of => operators[tree.nodeMainToken(node)] = node.toOptional(),
-            else => {},
+            .call_one, .call_one_comma, .call, .call_comma, .address_of, .slice_open, .slice, .slice_sentinel, .assign_destructure => operators[tree.nodeMainToken(node)] = node.toOptional(),
+            else => |tag| if (isAssignmentNode(tag)) {
+                operators[tree.nodeMainToken(node)] = node.toOptional();
+            },
         }
     }
     const notes = summary.notes.items.len;
@@ -1794,6 +1796,32 @@ const Part = struct {
 /// How many parts back zct looks for one read before. Provisional name.
 const max_parts = 256;
 
+/// How many elements of an array literal zct keeps. Provisional name.
+const max_known = 16;
+
+const byte: Type = .{ .int = .{ .name = "u8", .min = 0, .max = 255 } };
+
+fn isUndefined(tree: Ast, node: Node.Index) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "undefined");
+}
+
+/// Whether `node` takes its type from where it stands: `.{ ... }`, its
+/// address, or a declaration such as `.empty` or `.init(gpa)`.
+fn typedByPlace(tree: Ast, node: Node.Index) bool {
+    if (tree.nodeTag(node) == .address_of) return dotLiteral(tree, tree.nodeData(node).node);
+    return dotLiteral(tree, node) or declLiteral(tree, node);
+}
+
+/// Whether `node` is a literal that takes its type from where it stands,
+/// `.{ ... }`.
+fn dotLiteral(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => true,
+        .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma => true,
+        else => false,
+    };
+}
+
 /// A binder of the term, outermost first.
 const Binder = struct {
     /// `branch` stands for the payload binder of a prong of a `switch` in
@@ -2102,7 +2130,7 @@ const Invariant = struct { capture: ?[]const u8, expr: Expr };
 const Input = struct {
     capture: ?[]const u8,
     node: Node.Index,
-    source: union(enum) { items: Value, range: Value },
+    source: union(enum) { items: Value, pointers: Value, range: Value },
 };
 
 /// What a path does once its condition is decided: run statements, decide
@@ -2213,13 +2241,13 @@ fn opOf(tag: Node.Tag) ?Op {
     };
 }
 
-/// Whether `tag` is `=` or a compound assignment operator.
-fn isAssignment(tag: std.zig.Token.Tag) bool {
+/// Whether a node of kind `tag` assigns its right operand to its left one,
+/// as `=` and `+=` do.
+fn isAssignmentNode(tag: Node.Tag) bool {
     return switch (tag) {
-        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .percent_equal, .ampersand_equal, .pipe_equal, .caret_equal => true,
-        .angle_bracket_angle_bracket_left_equal, .angle_bracket_angle_bracket_right_equal => true,
-        .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal => true,
-        .plus_pipe_equal, .minus_pipe_equal, .asterisk_pipe_equal, .angle_bracket_angle_bracket_left_pipe_equal => true,
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_mod => true,
+        .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_xor, .assign_bit_or => true,
+        .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat => true,
         else => false,
     };
 }
@@ -3732,8 +3760,6 @@ const Translation = struct {
                 if (ghost and tree.tokenTag(decl.ast.mut_token) == .keyword_var) return t.unsupportedAt(decl.ast.mut_token, "'var' in ghost code", .{});
                 if (decl.ast.align_node != .none or decl.ast.addrspace_node != .none or decl.ast.section_node != .none) return t.unsupported(node);
                 const init = decl.ast.init_node.unwrap() orelse return t.unsupported(node);
-                if (tree.nodeTag(init) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "undefined"))
-                    return t.unsupportedAt(tree.nodeMainToken(init), "'undefined'", .{});
                 const mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var;
                 const before = t.calls;
                 const value = if (decl.ast.type_node.unwrap()) |type_node| value: {
@@ -3762,7 +3788,7 @@ const Translation = struct {
                     try t.memoryWrite(node, lhs, rhs, null);
                     return null;
                 }
-                if (tree.nodeTag(lhs) == .field_access) {
+                if (tree.nodeTag(lhs) == .field_access or tree.nodeTag(lhs) == .array_access) {
                     try t.fieldAssign(node, lhs, rhs, null);
                     return null;
                 }
@@ -3780,7 +3806,7 @@ const Translation = struct {
                     try t.memoryWrite(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
                     return null;
                 }
-                if (tree.nodeTag(lhs) == .field_access) {
+                if (tree.nodeTag(lhs) == .field_access or tree.nodeTag(lhs) == .array_access) {
                     try t.fieldAssign(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
                     return null;
                 }
@@ -3877,7 +3903,8 @@ const Translation = struct {
         const tree = t.source.tree;
         var names: std.ArrayList([]const u8) = .empty;
         var fields: std.ArrayList(Ast.TokenIndex) = .empty;
-        var root = lhs;
+        const array = try t.arrayAssigned(lhs);
+        var root = array orelse lhs;
         while (tree.nodeTag(root) == .field_access) {
             const inner, const field = tree.nodeData(root).node_and_token;
             try names.append(t.c.arena, tree.tokenSlice(field));
@@ -3894,7 +3921,7 @@ const Translation = struct {
             st.* = ty.structure;
             ty = (memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
         }
-        const value = if (op) |o| value: {
+        const value = if (array != null) try t.elementAssigned(node, lhs, rhs, op, ty) else if (op) |o| value: {
             const operator = tree.tokenSlice(tree.nodeMainToken(node));
             const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
             const result = try t.operation(node, o, lhs, rhs, claim);
@@ -3904,10 +3931,16 @@ const Translation = struct {
         const leaf = try t.refineValue(if (op == null) rhs else lhs, value, ty);
         // Read now: evaluating the value may have written the other fields.
         const old = t.locals.items[index].value;
+        if (names.items.len == 0) {
+            t.locals.items[index].value = value;
+            t.locals.items[index].narrowed = &.{};
+            return t.localWritten(index);
+        }
         const record = try t.rebuilt(try t.ref(old.operand), structs, names.items, leaf);
         const level = try t.bind(.let, .many, "_", try t.c.ann(record, try t.coreType(old.ty)));
         const local = &t.locals.items[index];
         local.value = .{ .operand = .{ .level = level }, .ty = old.ty };
+        if (names.items.len == 1) _ = try t.notePart(local.value.operand, .{ .field = names.items[0] }, value);
         // What tests showed about the fields assigned no longer holds, but
         // a known payload or variant of the value assigned does.
         var path: []const u8 = "";
@@ -3920,6 +3953,47 @@ const Translation = struct {
         if (value.payload != null or value.variant != null) try kept.append(t.c.arena, .{ .path = path, .value = value });
         local.narrowed = kept.items;
         try t.localWritten(index);
+    }
+
+    /// The outermost array, or pointer to one, an element of which `lhs` is
+    /// or is a part of; null if there is none.
+    fn arrayAssigned(t: *Translation, lhs: Node.Index) Allocator.Error!?Node.Index {
+        const tree = t.source.tree;
+        var array: ?Node.Index = null;
+        var root = lhs;
+        while (true) switch (tree.nodeTag(root)) {
+            .field_access => root = tree.nodeData(root).node_and_token[0],
+            .array_access => {
+                const base = tree.nodeData(root).node_and_node[0];
+                const ty = try t.staticType(base) orelse return array;
+                if (ty != .array and (ty != .pointer or ty.pointer.child.* != .array)) return array;
+                array = base;
+                root = base;
+            },
+            else => return array,
+        };
+    }
+
+    /// Evaluates `lhs = rhs`, or `lhs op= rhs`, where `lhs` is an element of
+    /// an array of type `ty` or a part of one, and gives the array after
+    /// it: any array, of which only the element assigned is known.
+    fn elementAssigned(t: *Translation, node: Node.Index, lhs: Node.Index, rhs: Node.Index, op: ?Op, ty: Type) Error!Value {
+        const tree = t.source.tree;
+        // For its claims, such as that an index is in bounds.
+        const old = try t.expression(lhs);
+        const value = if (op) |o| value: {
+            const operator = tree.tokenSlice(tree.nodeMainToken(node));
+            const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
+            const result = try t.operationOn(node, o, old, lhs, rhs, claim);
+            if (!result.coerces(old.ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), old.ty.name() });
+            break :value Value{ .operand = result.operand, .ty = old.ty };
+        } else try t.expressionAs(rhs, old.ty, .plain);
+        const array = try t.anyValue(ty, "_");
+        if (tree.nodeTag(lhs) == .array_access and old.ty.same(ty.array.elem.*)) {
+            const i = try t.expressionAs(tree.nodeData(lhs).node_and_node[1], .{ .int = usize_type }, .plain);
+            _ = try t.notePart(array.operand, .{ .element = .{ .version = null, .index = i.operand } }, value);
+        }
+        return array;
     }
 
     /// The record `old`, a value of `structs[0]`, with the field at the
@@ -4072,17 +4146,10 @@ const Translation = struct {
             }
         }
 
-        // The locals the loop assigns, in its source and in the ghost code
-        // inside it: a name followed by an assignment operator.
+        // The locals the loop assigns. Ghost code assigns none.
         var vars: std.ArrayList(usize) = .empty;
         const last = tree.lastToken(then_expr);
-        try t.assignedIn(&vars, tree, first, last, false);
-        const end_byte = tree.tokenStart(last) + tree.tokenSlice(last).len;
-        for (t.file.blocks) |block| {
-            if (block.word != null or block.start < tree.tokenStart(first) or block.start >= end_byte) continue;
-            const ghost = block.text orelse continue;
-            try t.assignedIn(&vars, ghost.tree, 0, @intCast(ghost.tree.tokens.len - 1), true);
-        }
+        try t.assignedIn(&vars, first, last);
 
         // The inputs of a `for` loop, and the number of iterations: the
         // length of the first input that has one, which each other input
@@ -4092,7 +4159,8 @@ const Translation = struct {
         var count_text: []const u8 = "";
         var counter_name: ?[]const u8 = null;
         for (for_inputs) |input| {
-            if (tree.tokenTag(capture) == .asterisk) return t.unsupportedAt(capture, "pointer capture", .{});
+            const by_pointer = tree.tokenTag(capture) == .asterisk;
+            if (by_pointer) capture += 1;
             const capture_name = tree.tokenSlice(capture);
             const name: ?[]const u8 = if (std.mem.eql(u8, capture_name, "_")) null else capture_name;
             capture += 2;
@@ -4115,10 +4183,12 @@ const Translation = struct {
                     }
                 }
             } else {
-                const items = try t.expression(input);
+                var items = try t.expression(input);
+                if (try t.arraySlice(input, items)) |slice| items = slice;
                 len = try t.length(items) orelse return t.unsupportedAt(tree.firstToken(input), "'for' over '{s}'", .{items.ty.name()});
                 len_text = try std.fmt.allocPrint(t.file.arena, "{s}.len", .{t.text(input)});
-                try inputs.append(t.c.arena, .{ .capture = name, .node = input, .source = .{ .items = items } });
+                if (by_pointer and items.ty != .slice) return t.unsupportedAt(capture - 1, "pointer capture", .{});
+                try inputs.append(t.c.arena, .{ .capture = name, .node = input, .source = if (by_pointer) .{ .pointers = items } else .{ .items = items } });
             }
             const l = len orelse continue;
             const c = count orelse {
@@ -4227,23 +4297,31 @@ const Translation = struct {
     }
 
     /// Appends to `vars`, once each, the mutable locals that the tokens
-    /// `first` to `last` of `tree` assign: real code's, or ghost code's if
-    /// `ghost`.
-    fn assignedIn(t: *Translation, vars: *std.ArrayList(usize), tree: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, ghost: bool) Allocator.Error!void {
+    /// `first` to `last` assign, or a part of which they assign.
+    fn assignedIn(t: *Translation, vars: *std.ArrayList(usize), first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
         var token = first;
         while (token < last) : (token += 1) {
-            if (tree.tokenTag(token) != .identifier or !isAssignment(tree.tokenTag(token + 1))) continue;
-            // `s.a.b = x` assigns `s`, and `.{ .a = x }` assigns nothing.
-            var root = token;
-            while (root >= 2 and tree.tokenTag(root - 1) == .period and tree.tokenTag(root - 2) == .identifier) root -= 2;
-            if (root > 0) switch (tree.tokenTag(root - 1)) {
-                .period, .keyword_const, .keyword_var => continue,
-                else => {},
-            };
-            const index = t.localSeen(tree.tokenSlice(root), ghost) orelse continue;
-            if (!t.locals.items[index].mutable) continue;
-            if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
+            for (try t.assignedAt(token)) |lhs| {
+                const index = t.localUnder(lhs) orelse continue;
+                if (!t.locals.items[index].mutable) continue;
+                if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
+            }
         }
+    }
+
+    /// What the assignment whose operator is `token` assigns to, but for the
+    /// names it declares; nothing if `token` is no such operator.
+    fn assignedAt(t: *Translation, token: Ast.TokenIndex) Allocator.Error![]const Node.Index {
+        const tree = t.file.tree;
+        const node = t.file.operators[token].unwrap() orelse return &.{};
+        const tag = tree.nodeTag(node);
+        if (isAssignmentNode(tag)) return t.c.arena.dupe(Node.Index, &.{tree.nodeData(node).node_and_node[0]});
+        if (tag != .assign_destructure) return &.{};
+        var list: std.ArrayList(Node.Index) = .empty;
+        for (tree.assignDestructure(node).ast.variables) |variable| {
+            if (tree.fullVarDecl(variable) == null) try list.append(t.c.arena, variable);
+        }
+        return list.items;
     }
 
     /// Appends to `vars`, once each, what the loop whose tokens are `first`
@@ -4270,7 +4348,14 @@ const Translation = struct {
             const node = t.file.operators[token].unwrap() orelse continue;
             const operand = switch (tree.nodeTag(node)) {
                 .address_of => tree.nodeData(node).node,
-                else => try t.receiverAhead(node) orelse continue,
+                // A slice of an array points at the array.
+                .slice_open, .slice, .slice_sentinel => sliced: {
+                    const sliced = tree.fullSlice(node).?.ast.sliced;
+                    if (try t.staticType(sliced)) |ty| if (ty != .array) continue;
+                    break :sliced sliced;
+                },
+                .call_one, .call_one_comma, .call, .call_comma => try t.receiverAhead(node) orelse continue,
+                else => continue,
             };
             const index = t.localUnder(operand) orelse continue;
             const local = &t.locals.items[index];
@@ -4298,8 +4383,8 @@ const Translation = struct {
                         }
                     }
                 },
-                else => if (token > first and isAssignment(tree.tokenTag(token)) and t.assignsMemory(tree, token - 1)) {
-                    writes = true;
+                else => for (try t.assignedAt(token)) |lhs| {
+                    if (try t.assignsMemory(lhs)) writes = true;
                 },
             }
         }
@@ -4550,28 +4635,26 @@ const Translation = struct {
         }
     }
 
-    /// Whether the assignment whose target ends with the token `end` of
-    /// `tree` may write to memory: `xs[i] = v`, `p.* = v`, a field of
-    /// either, `s.a = v` where `s` is a pointer or names no local, or an
-    /// assignment to an escaped local or a field of one; not `.{ .a = v }`.
-    fn assignsMemory(t: *Translation, tree: Ast, end: Ast.TokenIndex) bool {
-        switch (tree.tokenTag(end)) {
-            .r_bracket, .period_asterisk => return true,
-            .identifier => {},
-            else => return false,
-        }
-        var root = end;
-        while (root >= 2 and tree.tokenTag(root - 1) == .period and tree.tokenTag(root - 2) == .identifier) root -= 2;
-        if (root >= 1 and tree.tokenTag(root - 1) == .period) {
-            if (root < 2) return false;
-            return switch (tree.tokenTag(root - 2)) {
-                .r_bracket, .period_asterisk, .r_paren => true,
-                else => false,
-            };
-        }
-        const index = t.localSeen(tree.tokenSlice(root), false) orelse return root != end;
-        const local = t.locals.items[index];
-        return local.address != null or (root != end and local.value.ty == .pointer);
+    /// Whether an assignment to `lhs` in a loop that is not translated yet
+    /// may write to memory: it does not if it assigns a local whose address
+    /// nothing took, or a part of one.
+    fn assignsMemory(t: *Translation, lhs: Node.Index) Allocator.Error!bool {
+        const tree = t.file.tree;
+        var root = lhs;
+        while (true) root = switch (tree.nodeTag(root)) {
+            .field_access, .grouped_expression, .unwrap_optional => tree.nodeData(root).node_and_token[0],
+            .array_access => tree.nodeData(root).node_and_node[0],
+            .identifier => break,
+            else => return true,
+        };
+        const name = tree.tokenSlice(tree.nodeMainToken(root));
+        if (std.mem.eql(u8, name, "_")) return false;
+        // A local that the loop declares may hold a pointer. One that it
+        // seems to declare may be an outer one, as in `|_| x = 1`.
+        const ahead = t.declaredAhead(name);
+        if (ahead and root != lhs) return true;
+        const index = try t.localHolding(lhs) orelse return !ahead;
+        return t.locals.items[index].address != null;
     }
 
     /// The name of a loop's counter when no capture or invariant names it:
@@ -4668,6 +4751,9 @@ const Translation = struct {
                     .array => |array| try t.unpack(try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), array.elem.*),
                     else => unreachable,
                 },
+                // Which element it points at does not matter to what zct
+                // knows of memory.
+                .pointers => |xs| try t.anyValue(try t.pointerTo(xs.ty.slice.elem.*, xs.ty.slice.mutable), try std.fmt.allocPrint(t.file.arena, "&{s}[..]", .{t.text(input.node)})),
                 .range => |start| range: {
                     if (start.operand == .int and start.operand.int == 0) break :range .{ .operand = n, .ty = usize_ty };
                     const x: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.add, &.{ try t.ref(start.operand), try t.ref(n) })) };
@@ -5241,8 +5327,11 @@ const Translation = struct {
             },
             else => {},
         }
+        // Any value: zct does not see a read of what nothing set yet.
+        if (isUndefined(tree, node)) return t.anyValue(ty, t.text(node));
         if (ty == .optional) return t.optionalAs(node, ty, mode);
         if (ty == .error_union) return t.errorUnionAs(node, ty, mode);
+        if (dotLiteral(tree, node)) return t.dotLiteralAs(node, ty);
         switch (tree.nodeTag(node)) {
             .enum_literal => {
                 if (ty == .unknown) return t.anyValue(ty, t.text(node));
@@ -5251,11 +5340,7 @@ const Translation = struct {
                 if (ty != .enumeration) return t.unsupported(node);
                 return t.enumValue(node, ty.enumeration, tree.tokenSlice(tree.nodeMainToken(node)));
             },
-            .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => switch (ty) {
-                .structure, .tagged_union => return t.initValue(node, ty),
-                .unknown => return t.unknownLiteral(node, ty),
-                else => {},
-            },
+            .address_of => if (dotLiteral(tree, tree.nodeData(node).node)) return t.literalAddress(node, tree.nodeData(node).node, ty),
             .identifier => if (ty == .unknown and isNull(tree, node)) return t.anyValue(ty, "null"),
             .builtin_call_two, .builtin_call_two_comma => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
@@ -5263,6 +5348,10 @@ const Translation = struct {
                 const params = tree.builtinCallParams(&buffer, node).?;
                 const truncate = std.mem.eql(u8, name, "@truncate");
                 if ((truncate or std.mem.eql(u8, name, "@intCast")) and params.len == 1) return t.cast(node, truncate, params[0], ty);
+                if (std.mem.eql(u8, name, "@splat") and params.len == 1 and ty == .array) {
+                    _ = try t.expressionAs(params[0], ty.array.elem.*, .plain);
+                    return t.anyValue(ty, t.text(node));
+                }
             },
             else => {},
         }
@@ -5271,22 +5360,134 @@ const Translation = struct {
         return t.coerced(node, try t.expression(node), ty, mode);
     }
 
-    /// The struct literal `node`, with no type of its own, as a value of
-    /// `ty`, a type zct cannot read: its fields are computed, and nothing
-    /// is known of the value.
-    fn unknownLiteral(t: *Translation, node: Node.Index, ty: Type) Error!Value {
+    /// The literal `.{ ... }`, of type `ty`.
+    fn dotLiteralAs(t: *Translation, node: Node.Index, ty: Type) Error!Value {
+        const tree = t.source.tree;
+        const elements = try t.literalElements(node);
+        switch (ty) {
+            .structure, .tagged_union => {
+                var buffer: [2]Node.Index = undefined;
+                if (tree.fullStructInit(&buffer, node) == null) return t.unsupported(node);
+                return t.initValue(node, ty);
+            },
+            .array => |array| {
+                if (elements.len != array.len) return t.unsupported(node);
+                return t.arrayValue(node, elements, ty);
+            },
+            .unknown => {
+                for (elements) |element_| _ = try t.expressionAs(element_, t.untyped(), .plain);
+                return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+            },
+            else => return t.unsupported(node),
+        }
+    }
+
+    /// The type of a literal with no type of its own: each is opaque.
+    fn untyped(t: *Translation) Type {
+        return .{ .unknown = .{ .name = "a literal", .unit = t.source.unit } };
+    }
+
+    /// The elements of a literal of an array or tuple, or the values of the
+    /// fields of one of a struct.
+    fn literalElements(t: *Translation, node: Node.Index) Allocator.Error![]const Node.Index {
         const tree = t.source.tree;
         var buffer: [2]Node.Index = undefined;
-        for (tree.fullStructInit(&buffer, node).?.ast.fields) |init| {
-            const field: Type = .{ .unknown = .{ .name = "?", .unit = t.source.unit } };
-            _ = try t.expressionAs(init, field, .plain);
+        if (tree.fullArrayInit(&buffer, node)) |full| return t.c.arena.dupe(Node.Index, full.ast.elements);
+        return t.c.arena.dupe(Node.Index, tree.fullStructInit(&buffer, node).?.ast.fields);
+    }
+
+    /// The array of `elements`, of type `ty`, that the literal `node` gives:
+    /// any array, whose first elements are known.
+    fn arrayValue(t: *Translation, node: Node.Index, elements: []const Node.Index, ty: Type) Error!Value {
+        const elem = ty.array.elem.*;
+        const values = try t.c.arena.alloc(Value, elements.len);
+        for (elements, values) |element_, *v| v.* = try t.expressionAs(element_, elem, .plain);
+        const array = try t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+        for (values[0..@min(values.len, max_known)], 0..) |v, i| {
+            _ = try t.notePart(array.operand, .{ .element = .{ .version = null, .index = .{ .int = i } } }, v);
         }
-        return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+        return array;
+    }
+
+    /// `[_]T{ ... }` or `[n]T{ ... }`, or a literal of a named type.
+    fn typedArray(t: *Translation, node: Node.Index) Error!Value {
+        const tree = t.source.tree;
+        var buffer: [2]Node.Index = undefined;
+        const type_expr = tree.fullArrayInit(&buffer, node).?.ast.type_expr.unwrap() orelse return t.unsupported(node);
+        const elements = try t.literalElements(node);
+        const ty: Type = if (tree.fullArrayType(type_expr)) |array| .{ .array = .{
+            .name = try std.fmt.allocPrint(t.file.arena, "[{d}]{s}", .{ elements.len, t.text(array.ast.elem_type) }),
+            .len = elements.len,
+            .elem = try t.typePointer(try t.typeOf(array.ast.elem_type)),
+        } } else try t.typeOf(type_expr);
+        if (ty != .array or ty.array.len != elements.len) return t.unsupported(node);
+        return t.arrayValue(node, elements, ty);
+    }
+
+    /// `&.{ ... }` (`node`), where a value of type `ty` is expected. What it
+    /// points at is known only at the first read.
+    fn literalAddress(t: *Translation, node: Node.Index, operand: Node.Index, ty: Type) Error!Value {
+        const source = try collapsed(t.file.arena, t.text(node));
+        switch (ty) {
+            .slice => |slice| {
+                const elements = try t.literalElements(operand);
+                for (elements) |element_| _ = try t.expressionAs(element_, slice.elem.*, .plain);
+                return t.anySlice(node, ty, elements.len, source);
+            },
+            .pointer => |pointer| {
+                _ = try t.expressionAs(operand, pointer.child.*, .plain);
+                return t.anyValue(ty, source);
+            },
+            .unknown => {
+                _ = try t.dotLiteralAs(operand, ty);
+                return t.anyValue(ty, source);
+            },
+            else => return t.unsupported(node),
+        }
+    }
+
+    /// Any slice of type `ty` with `len` items, printed as `source`.
+    fn anySlice(t: *Translation, node: Node.Index, ty: Type, len: Number, source: []const u8) Allocator.Error!Value {
+        const value = try t.anyValue(ty, source);
+        const l = (try t.length(value)).?;
+        try t.fact(t.offset(t.source.tree.firstToken(node)), try t.intEq(try t.ref(l.operand), try t.c.int(len)));
+        return value;
+    }
+
+    /// The string literal `node`: a slice of so many bytes. zct keeps
+    /// nothing about what they are.
+    fn string(t: *Translation, node: Node.Index) Error!Value {
+        const tree = t.source.tree;
+        var len: usize = 0;
+        if (tree.nodeTag(node) == .string_literal) {
+            const bytes = std.zig.string_literal.parseAlloc(t.c.arena, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return t.unsupported(node),
+            };
+            len = bytes.len;
+        } else {
+            const first, const last = tree.nodeData(node).token_and_token;
+            // Each line after `\\`, and a line feed between two.
+            for (first..last + 1) |token| len += std.mem.trimEnd(u8, tree.tokenSlice(@intCast(token)), "\r\n").len - 2;
+            len += last - first;
+        }
+        return t.anySlice(node, .{ .slice = .{ .name = "[]const u8", .elem = &byte, .mutable = false } }, len, try collapsed(t.file.arena, t.text(node)));
+    }
+
+    /// `value`, a pointer to an array, as the slice of all of it, or null if
+    /// it is another kind of value.
+    fn arraySlice(t: *Translation, node: Node.Index, value: Value) Allocator.Error!?Value {
+        if (value.ty != .pointer or value.ty.pointer.child.* != .array) return null;
+        const array = value.ty.pointer.child.array;
+        const mutable = value.ty.pointer.mutable;
+        const name = try std.fmt.allocPrint(t.file.arena, "[]{s}{s}", .{ if (mutable) "" else "const ", array.elem.name() });
+        return try t.anySlice(node, .{ .slice = .{ .name = name, .elem = array.elem, .mutable = mutable } }, array.len, try collapsed(t.file.arena, t.text(node)));
     }
 
     /// `value`, of the expression `node`, as a value of type `ty`, which
     /// Zig must coerce it to.
-    fn coerced(t: *Translation, node: Node.Index, value: Value, ty: Type, mode: Mode) Error!Value {
+    fn coerced(t: *Translation, node: Node.Index, from: Value, ty: Type, mode: Mode) Error!Value {
+        const value = if (ty == .slice) try t.arraySlice(node, from) orelse from else from;
         if (!value.coerces(ty)) {
             // Zig coerces it, or the file would not compile, but zct cannot
             // tell how.
@@ -5325,10 +5526,11 @@ const Translation = struct {
             return .{ .operand = .{ .level = try t.bind(.let, .many, "_", none) }, .ty = ty };
         }
         const payload = switch (tree.nodeTag(node)) {
-            .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(node, child, mode),
+            .enum_literal, .builtin_call_two, .builtin_call_two_comma => try t.expressionAs(node, child, mode),
             else => payload: {
-                if (declLiteral(tree, node)) break :payload try t.expressionAs(node, child, mode);
+                if (typedByPlace(tree, node)) break :payload try t.expressionAs(node, child, mode);
                 const value = try t.expression(node);
+                if (child == .slice) if (try t.arraySlice(node, value)) |slice| break :payload try t.coerced(node, slice, child, mode);
                 if (value.ty == .optional or !value.coerces(child)) return t.coerced(node, value, ty, mode);
                 break :payload Value{ .operand = value.operand, .ty = child };
             },
@@ -5698,8 +5900,8 @@ const Translation = struct {
         const tree = t.source.tree;
         const payload_ty = ty.error_union.payload.*;
         const value = switch (tree.nodeTag(node)) {
-            .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(node, payload_ty, mode),
-            else => if (isNull(tree, node) or declLiteral(tree, node)) try t.expressionAs(node, payload_ty, mode) else try t.expression(node),
+            .enum_literal, .builtin_call_two, .builtin_call_two_comma => try t.expressionAs(node, payload_ty, mode),
+            else => if (isNull(tree, node) or typedByPlace(tree, node)) try t.expressionAs(node, payload_ty, mode) else try t.expression(node),
         };
         return t.resultOf(node, value, ty, mode);
     }
@@ -5860,6 +6062,9 @@ const Translation = struct {
         }
         switch (tree.nodeTag(node)) {
             .number_literal, .char_literal => return t.literal(node),
+            .string_literal, .multiline_string_literal => return t.string(node),
+            .array_init_one, .array_init_one_comma, .array_init, .array_init_comma => return t.typedArray(node),
+            .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma => return t.dotLiteralAs(node, t.untyped()),
             .negation => switch (tree.nodeTag(tree.nodeData(node).node)) {
                 .number_literal, .char_literal => return t.literal(node),
                 else => return t.negate(node),
@@ -5886,7 +6091,7 @@ const Translation = struct {
                 if (try t.namedContainer(lhs)) |ty| return t.declaredValue(node, ty, name);
                 var target = try t.expression(lhs);
                 // Zig reads a field through a pointer as through `p.*`.
-                if (target.ty == .pointer) target = t.withHeld(try t.pointee(target));
+                if (target.ty == .pointer and target.ty.pointer.child.* != .array) target = t.withHeld(try t.pointee(target));
                 switch (target.ty) {
                     .structure => |st| {
                         const m = memberNamed(try t.membersOf(target.ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
@@ -5942,7 +6147,10 @@ const Translation = struct {
                 return t.initValue(node, ty);
             },
             .@"catch" => return t.catchValue(node),
-            .address_of => return t.addressValue(node),
+            .address_of => {
+                const operand = tree.nodeData(node).node;
+                return if (dotLiteral(tree, operand)) t.literalAddress(node, operand, t.untyped()) else t.addressValue(node);
+            },
             .error_value => {
                 const name = try std.fmt.allocPrint(t.file.arena, "error{{{s}}}", .{tree.tokenSlice(tree.nodeMainToken(node) + 2)});
                 return .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .{ .error_set = .{ .name = name } } };
@@ -6642,7 +6850,7 @@ const Translation = struct {
     fn argument(t: *Translation, arg: Node.Index, ty: Type, address: *?Address) Error!Value {
         address.* = null;
         const tree = t.source.tree;
-        if (ty == .pointer and tree.nodeTag(arg) == .address_of) return t.addressOf(tree.nodeData(arg).node, arg, ty, address);
+        if (ty == .pointer and tree.nodeTag(arg) == .address_of and !dotLiteral(tree, tree.nodeData(arg).node)) return t.addressOf(tree.nodeData(arg).node, arg, ty, address);
         return t.expressionAs(arg, ty, .plain);
     }
 
@@ -7439,6 +7647,12 @@ const Translation = struct {
                 return null;
             },
             .grouped_expression => return t.comptimeKnown(tree.nodeData(node).node_and_token[0]),
+            // An item found at run time is known only then.
+            .array_access => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                return if (try t.comptimeKnown(lhs) == false or try t.comptimeKnown(rhs) == false) false else null;
+            },
+            .deref => return if (try t.comptimeKnown(tree.nodeData(node).node) == false) false else null,
             .negation, .negation_wrap, .@"try" => return t.comptimeKnown(tree.nodeData(node).node),
             .unwrap_optional => return t.comptimeKnown(tree.nodeData(node).node_and_token[0]),
             .@"catch", .@"orelse" => return t.comptimeKnown(tree.nodeData(node).node_and_node[0]),
@@ -7577,6 +7791,7 @@ const Translation = struct {
             },
             // Zig knows an array's length at compile time.
             .array => |array| return .{ .operand = .{ .int = array.len }, .ty = .{ .int = usize_type } },
+            .pointer => |p| return if (p.child.* == .array) .{ .operand = .{ .int = p.child.array.len }, .ty = .{ .int = usize_type } } else null,
             else => return null,
         }
     }
@@ -7589,8 +7804,9 @@ const Translation = struct {
     }
 
     /// `read`, given the value of the slice or array, `base`.
-    fn readFrom(t: *Translation, node: Node.Index, base: Value) Error!Read {
+    fn readFrom(t: *Translation, node: Node.Index, from: Value) Error!Read {
         const tree = t.source.tree;
+        const base = if (from.ty == .pointer and from.ty.pointer.child.* == .array) try t.pointee(from) else from;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         switch (base.ty) {
             .slice, .array => {},
@@ -7721,11 +7937,13 @@ const Translation = struct {
     /// them or of what the pointer `p` points at, as `p.a` is.
     fn writesMemory(t: *Translation, lhs: Node.Index) Allocator.Error!bool {
         const tree = t.source.tree;
-        var root = lhs;
+        const array = try t.arrayAssigned(lhs);
+        if (array) |a| if ((try t.staticType(a)).? == .pointer) return true;
+        var root = array orelse lhs;
         while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
         return switch (tree.nodeTag(root)) {
             .array_access, .deref => true,
-            .identifier => root != lhs and if (try t.placeType(root)) |ty| ty == .pointer else false,
+            .identifier => root != lhs and if (try t.staticType(root)) |ty| ty == .pointer else false,
             else => false,
         };
     }
@@ -7741,8 +7959,10 @@ const Translation = struct {
         const tree = t.source.tree;
         var names: std.ArrayList([]const u8) = .empty;
         var fields: std.ArrayList(Ast.TokenIndex) = .empty;
-        var root = lhs;
-        while (tree.nodeTag(root) == .field_access) {
+        const array = try t.arrayAssigned(lhs);
+        var root = array orelse lhs;
+        const direct = array != null and (try t.staticType(root)).? == .pointer;
+        while (!direct and tree.nodeTag(root) == .field_access) {
             const inner, const field = tree.nodeData(root).node_and_token;
             try names.append(t.c.arena, tree.tokenSlice(field));
             try fields.append(t.c.arena, field);
@@ -7754,7 +7974,7 @@ const Translation = struct {
         // points at; and its read now, with its obligations.
         var place: MemoryPlace = undefined;
         var old: Term = undefined;
-        switch (tree.nodeTag(root)) {
+        switch (if (direct) .identifier else tree.nodeTag(root)) {
             .array_access => {
                 const base = try t.expression(tree.nodeData(root).node_and_node[0]);
                 if (base.ty != .slice or !base.ty.slice.mutable) return t.unsupportedAt(tree.nodeMainToken(root), "assignment to an element of '{s}'", .{base.ty.name()});
@@ -7763,7 +7983,7 @@ const Translation = struct {
                 old = r.term;
             },
             else => {
-                const p = try t.expression(if (tree.nodeTag(root) == .deref) tree.nodeData(root).node else root);
+                const p = try t.expression(if (!direct and tree.nodeTag(root) == .deref) tree.nodeData(root).node else root);
                 if (p.ty != .pointer) return t.unsupported(root);
                 if (!p.ty.pointer.mutable) return t.unsupportedAt(tree.firstToken(lhs), "assignment through '{s}'", .{p.ty.name()});
                 place = .{ .pointer = p };
@@ -7778,7 +7998,7 @@ const Translation = struct {
             st.* = ty.structure;
             ty = (memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
         }
-        const value = if (op) |o| value: {
+        const value = if (array != null) try t.elementAssigned(node, lhs, rhs, op, ty) else if (op) |o| value: {
             // Zig reads the old value before it evaluates `rhs`.
             const leaf = t.remembered(lhs, false) orelse leaf: {
                 var leaf = try t.unpack(old, root_ty);
@@ -7830,13 +8050,26 @@ const Translation = struct {
         _ = try t.bind(.let, .zero, "_", try t.c.ann(try t.assumedHole(at), prop));
     }
 
+    /// What `node`, sliced, is a slice of: itself, or all of the array that
+    /// it is or points at.
+    fn slicedValue(t: *Translation, node: Node.Index) Error!Value {
+        const ty = try t.staticType(node) orelse try t.placeType(node);
+        const value = if (ty != null and ty.? == .array) array: {
+            var address: ?Address = null;
+            const p = try t.addressOf(node, node, null, &address);
+            if (address) |a| try t.escaped(a);
+            break :array p;
+        } else try t.expression(node);
+        return try t.arraySlice(node, value) orelse value;
+    }
+
     /// The slice `xs[a..b]` or `xs[a..]` of a slice: `a <= b <= xs.len`.
     /// Its length is `b - a`.
     fn sliceOf(t: *Translation, node: Node.Index) Error!Value {
         const tree = t.source.tree;
         const full = tree.fullSlice(node).?;
         if (full.ast.sentinel != .none) return t.unsupported(node);
-        const base = try t.expression(full.ast.sliced);
+        const base = try t.slicedValue(full.ast.sliced);
         if (base.ty != .slice) return t.unsupported(node);
         const elem = try t.refined(base.ty.slice.elem.*);
         const usize_ty: Type = .{ .int = usize_type };

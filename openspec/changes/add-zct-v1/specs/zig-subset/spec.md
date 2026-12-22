@@ -61,6 +61,17 @@ What a test shows about a value SHALL hold for each later read of the same local
 - **WHEN** a checked function tests `n.count != null` through a pointer, sets `n.count = null`, and then reads `n.count.?`
 - **THEN** zct reports that it cannot prove `n.count != null`
 
+### Requirement: Array and string literals
+A string literal SHALL be a slice of its length, and an array literal an array of its items. A pointer to an array SHALL be usable as a slice, as in Zig, and slicing a local array SHALL let writes through the slice change the array. `undefined` SHALL be any value of its type.
+
+#### Scenario: Index past a string literal
+- **WHEN** a checked function reads `s[3]` after `const s = "abc";`
+- **THEN** zct reports that it cannot prove `3 < s.len`
+
+#### Scenario: Write through a slice of a local array
+- **WHEN** a checked function sets `buffer[0] = 1`, passes `&buffer` to a function that takes a `[]u8`, and asserts `buffer[0] == 1`
+- **THEN** zct reports that it cannot prove the assert
+
 ### Requirement: Containers are read by declaration
 A struct, enum or union SHALL be the same type wherever its declaration is named: in its file, through an `@import`, by a dotted name, by an alias, or by `@This()`. zct SHALL read the fields of a container that contains itself through a pointer or slice.
 
