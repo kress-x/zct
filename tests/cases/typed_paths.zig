@@ -58,12 +58,9 @@ fn eitherWrong(a: ?u8, b: ?u8) u8 {
     return x.?;
 }
 
-/// zct does not keep which of them gave `x` its value.
+/// The second test of `a` can only go as the first did.
 //@ check
 fn eitherHeld(a: ?u8, b: ?u8) u8 {
-    // expect: 68:16: error: cannot prove x == y (assert)
-    // expect: 68:16: note: known facts: x >= 0, x <= 255, y >= 0, y <= 255
-    // expect: 68:16: note: the facts allow y = 0, x = 1
     const x = a orelse b orelse return 0;
     if (a) |y| assert(x == y);
     return x;
@@ -86,7 +83,7 @@ fn kindOf(x: u8) u8 {
 /// A `switch` that a `continue` runs again is a loop zct does not check.
 //@ check
 fn machine(x: u8) u8 {
-    // expect: 90:12: error: unsupported construct: 'continue' of a labeled switch
+    // expect: 87:12: error: unsupported construct: 'continue' of a labeled switch
     return again: switch (x) {
         0 => 1,
         else => continue :again 0,
@@ -113,10 +110,10 @@ fn faultOf(x: u8) Fault {
 /// A type declared in the body.
 //@ check
 fn local(x: u8) u8 {
-    // expect: 126:23: error: cannot prove p.a + p.b <= 255 (u8 overflow)
-    // expect: 126:23: note: known facts: x >= 0, x <= 255, x >= 9
-    // expect: 126:23: note: the facts allow x = 255
-    // expect: 126:23: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 123:23: error: cannot prove p.a + p.b <= 255 (u8 overflow)
+    // expect: 123:23: note: known facts: x >= 0, x <= 255, x >= 9
+    // expect: 123:23: note: the facts allow x = 255
+    // expect: 123:23: note: to fix: assert a bound at the start of the function, or use '+%'
     const Pair = struct { a: u8, b: u8 };
     const Side = enum { left, right };
     const p: Pair = .{ .a = x, .b = 1 };
@@ -129,10 +126,10 @@ fn local(x: u8) u8 {
 
 //@ check
 fn localWrong(x: u8) u8 {
-    // expect: 138:16: error: cannot prove p.a + p.b <= 255 (u8 overflow)
-    // expect: 138:16: note: known facts: x >= 0, x <= 255
-    // expect: 138:16: note: the facts allow x = 255
-    // expect: 138:16: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 135:16: error: cannot prove p.a + p.b <= 255 (u8 overflow)
+    // expect: 135:16: note: known facts: x >= 0, x <= 255
+    // expect: 135:16: note: the facts allow x = 255
+    // expect: 135:16: note: to fix: assert a bound at the start of the function, or use '+%'
     const Pair = struct { a: u8, b: u8 };
     const p: Pair = .{ .a = x, .b = 1 };
     return p.a + p.b;
@@ -153,9 +150,9 @@ fn digit(x: u8, y: u8) u8 {
 /// The first of these claims goes unchecked, and the call counts.
 //@ check
 fn digits() u8 {
-    // expect: 160:12: error: cannot prove 10 < 10 (precondition)
-    // expect: 160:12: note: known facts: digit(99, 9) >= 0, digit(99, 9) <= 255
-    // expect: 149:5: note: precondition of 'digit' declared here
+    // expect: 157:12: error: cannot prove 10 < 10 (precondition)
+    // expect: 157:12: note: known facts: digit(99, 9) >= 0, digit(99, 9) <= 255
+    // expect: 146:5: note: precondition of 'digit' declared here
     _ = digit(99, 9);
     return digit(1, 10);
 }
@@ -176,6 +173,6 @@ test "each function runs on values that do not trap" {
     try expectEqual(2, localWrong(1));
     _ = &digits;
 }
-// expect: 141:1: note: 'isSmall' is unchecked: zct assumes only its signature where checked code calls it
-// expect: 159:9: note: 'digit' has a precondition that zct cannot state, so it does not check it where checked code calls it
+// expect: 138:1: note: 'isSmall' is unchecked: zct assumes only its signature where checked code calls it
+// expect: 156:9: note: 'digit' has a precondition that zct cannot state, so it does not check it where checked code calls it
 // expect: zct: 15 functions checked, 0 trusted, 3 unchecked calls, 0 calls from unchecked code

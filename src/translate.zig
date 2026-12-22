@@ -130,6 +130,19 @@ pub const Units = struct {
     /// The index of each library file that was looked for, by its path, or
     /// null if zct cannot read it.
     by_path: std.StringHashMapUnmanaged(?u32) = .empty,
+    /// What the call graph of the run's own files says of their functions,
+    /// by unit. The units of the standard library have none. Provisional
+    /// name.
+    classified: ?[]const totality.Classification = null,
+
+    /// Reads the call graph of the units so far, which are the run's own.
+    fn classify(units: *Units) Allocator.Error![]const totality.Classification {
+        if (units.classified) |known| return known;
+        const inputs = try units.arena.alloc(totality.Input, units.list.items.len);
+        for (units.list.items, inputs) |unit, *input| input.* = .{ .tree = unit.tree, .blocks = unit.blocks, .imports = unit.imports };
+        units.classified = try totality.classifyAll(units.arena, inputs);
+        return units.classified.?;
+    }
 
     /// The index of the library file at `path` from `lib/std`.
     fn open(units: *Units, path: []const u8) Allocator.Error!?u32 {
@@ -194,10 +207,7 @@ pub fn containersOf(arena: Allocator, tree: Ast) Allocator.Error![]const Contain
 /// What an `@import` of a file names, other than `std`: the argument's
 /// value, such as `util` or `../lib/util.zig`, and the index of the unit
 /// it resolves to, if zct has it. Provisional name.
-pub const Import = struct {
-    name: []const u8,
-    unit: ?u32,
-};
+pub const Import = totality.Import;
 
 /// Checks the functions of the unit `index` of `units` that its annotation
 /// blocks select, and appends to `messages` an error for each claim zct
@@ -210,7 +220,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, me
     const blocks = units.list.items[index].blocks;
     var file_arena = std.heap.ArenaAllocator.init(gpa);
     defer file_arena.deinit();
-    const classification = try totality.classify(file_arena.allocator(), tree, blocks);
+    const classification = &(try units.classify())[index];
     const table: Table = try .parse(file_arena.allocator());
     var instances: std.ArrayList(Instance) = .empty;
     var unchecked: std.AutoArrayHashMapUnmanaged(Node.Index, Unchecked) = .empty;
@@ -247,7 +257,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, me
         .operators = operators,
         .table = &table,
     };
-    try file.recursion(classification.recursive_calls);
+    for (classification.endless) |call| try file.unmeasured(call.offset, call.unmeasured);
     for (0..classification.functions.len) |i| try file.function(@intCast(i));
     try file.bodiless();
     // Checking an instance may queue more, after it.
@@ -677,22 +687,10 @@ const File = struct {
     operators: []const Node.OptionalIndex,
     table: *const Table,
 
-    /// Reports each call in `calls`, from a function to one of its own
-    /// group, where the caller has a `decreases` and the callee has none
-    /// that zct checks: the recursion's measure does not reach the callee,
-    /// so zct cannot prove it ends (contracts spec, "Termination measures").
-    fn recursion(f: File, calls: []const totality.Call) Allocator.Error!void {
-        for (calls) |call| {
-            const caller = f.functions[call.caller];
-            const callee = f.functions[call.callee];
-            if (caller.status != .checked or caller.measure == null) continue;
-            if (callee.status == .checked and callee.measure != null) continue;
-            try f.unmeasured(f.tree.tokenStart(f.tree.firstToken(call.node)), callee);
-        }
-    }
-
-    /// Reports the recursive call at `at` of `callee`, which has no
-    /// `decreases` that zct checks.
+    /// Reports the recursive call at `at`, for which `callee`, the function
+    /// it calls or is in, has no `decreases` that zct checks: zct cannot
+    /// prove that the recursion ends (contracts spec, "Termination
+    /// measures"; proofs spec, "Induction through recursive ghost calls").
     fn unmeasured(f: File, at: usize, callee: totality.Function) Allocator.Error!void {
         if (callee.status == .checked) return f.fail(at, "cannot prove the recursion ends: '{s}' has no 'decreases'", .{callee.name});
         return f.fail(at, "cannot prove the recursion ends: zct does not check '{s}'", .{callee.name});

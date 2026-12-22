@@ -93,8 +93,24 @@ fn through(xs: []const u8, k: usize) u8 {
     return 0;
 }
 
+fn restart(p: *usize, k: usize) void {
+    p.* = k;
+}
+
+/// The address may also be taken in the loop itself.
+fn taken(xs: []const u8, k: usize) u8 {
+    // expect: 106:15: error: cannot prove i < xs.len (index out of bounds)
+    var i = xs.len;
+    while (i > 0) {
+        i -= 1;
+        if (xs[i] == 0) return 1;
+        restart(&i, k);
+    }
+    return 0;
+}
+
 fn wrapping(xs: []const u8) u8 {
-    // expect: 101:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 117:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     while (i != 1) {
         i -%= 1;
@@ -104,7 +120,7 @@ fn wrapping(xs: []const u8) u8 {
 }
 
 fn swapped(xs: []const u8, k: usize) u8 {
-    // expect: 112:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 128:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     var j = k;
     while (i > 0) {

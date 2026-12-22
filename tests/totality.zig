@@ -7,16 +7,23 @@ const totality = zct.totality;
 
 const Kind = struct { total: bool, recursive: bool };
 
+fn classify(a: std.mem.Allocator, sources: []const [:0]const u8, imports: []const []const totality.Import) ![]const totality.Classification {
+    const inputs = try a.alloc(totality.Input, sources.len);
+    var messages: std.ArrayList(zct.source.Message) = .empty;
+    for (sources, inputs, 0..) |source, *input, i| {
+        const tree = try std.zig.Ast.parse(a, source, .{});
+        input.* = .{ .tree = tree, .blocks = try zct.annotations.scan(a, tree, &messages), .imports = if (imports.len > 0) imports[i] else &.{} };
+    }
+    try std.testing.expectEqual(0, messages.items.len);
+    return totality.classifyAll(a, inputs);
+}
+
 /// Classifies `source` and checks each named function's kind.
 fn expectKinds(source: [:0]const u8, expected: []const struct { []const u8, Kind }) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const tree = try std.zig.Ast.parse(a, source, .{});
-    var messages: std.ArrayList(zct.source.Message) = .empty;
-    const blocks = try zct.annotations.scan(a, tree, &messages);
-    try std.testing.expectEqual(0, messages.items.len);
-    const classification = try totality.classify(a, tree, blocks);
+    const classification = (try classify(a, &.{source}, &.{}))[0];
     for (expected) |entry| {
         const name, const kind = entry;
         const function = for (classification.functions) |f| {
@@ -137,11 +144,27 @@ test "a trusted function in a cycle makes the cycle partial" {
     });
 }
 
-test "calls only count as recursive within one cycle" {
+/// Checks which functions of `sources` are pure, by name, and the names of
+/// those that the calls of the first file which may not end lack a measure
+/// for.
+fn expectCalls(sources: []const [:0]const u8, imports: []const []const totality.Import, pure: []const struct { []const u8, bool }, endless: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const tree = try std.zig.Ast.parse(a,
+    const first = (try classify(arena.allocator(), sources, imports))[0];
+    for (pure) |entry| {
+        for (first.functions) |f| {
+            if (!std.mem.eql(u8, f.name, entry[0])) continue;
+            errdefer std.debug.print("function '{s}'\n", .{f.name});
+            try std.testing.expectEqual(entry[1], f.pure);
+            break;
+        } else return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(endless.len, first.endless.len);
+    for (endless, first.endless) |name, call| try std.testing.expectEqualStrings(name, call.unmeasured.name);
+}
+
+test "calls only count as recursive within one cycle, and only a measure or a proof says that they end" {
+    try expectCalls(&.{
         \\//@ check
         \\//@ decreases n
         \\fn down(n: u32) u32 {
@@ -151,12 +174,98 @@ test "calls only count as recursive within one cycle" {
         \\fn leaf() u32 {
         \\    return 1;
         \\}
-    , .{});
-    var messages: std.ArrayList(zct.source.Message) = .empty;
-    const blocks = try zct.annotations.scan(a, tree, &messages);
-    const classification = try totality.classify(a, tree, blocks);
-    try std.testing.expectEqual(1, classification.recursive_calls.len);
-    const call = classification.recursive_calls[0];
-    try std.testing.expectEqualStrings("down", classification.functions[call.caller].name);
-    try std.testing.expectEqualStrings("down", classification.functions[call.callee].name);
+        \\fn spin(n: u32) u32 {
+        \\    return spin(n);
+        \\}
+        \\//@ decreases n
+        \\fn ping(n: u32) u32 {
+        \\    return pong(n);
+        \\}
+        \\fn pong(n: u32) u32 {
+        \\    return ping(n);
+        \\}
+        \\//@ law
+        \\fn circular(n: u32) void {
+        \\    //@ circular(n);
+        \\    _ = n;
+        \\}
+    }, &.{}, &.{ .{ "down", true }, .{ "spin", true } }, &.{ "pong", "circular" });
+}
+
+test "a proof that code needs may not need that code, in any file" {
+    try expectCalls(&.{
+        \\const laws = @import("laws.zig");
+        \\//@ check
+        \\fn answer(x: u32) u32 {
+        \\    //@ laws.positive(x);
+        \\    return x;
+        \\}
+        ,
+        \\const code = @import("code.zig");
+        \\//@ law
+        \\fn positive(x: u32) void {
+        \\    assert(code.answer(x) > 0);
+        \\}
+    }, &.{ &.{.{ .name = "laws.zig", .unit = 1 }}, &.{.{ .name = "code.zig", .unit = 0 }} }, &.{.{ "answer", true }}, &.{"positive"});
+}
+
+test "a function is pure when its result depends on its arguments and the memory they reach" {
+    try expectCalls(&.{
+        \\const std = @import("std");
+        \\const mem = std.mem;
+        \\const util = @import("util.zig");
+        \\var counter: u32 = 0;
+        \\const limit: u32 = 9;
+        \\const Box = struct {
+        \\    x: u32,
+        \\    const Self = @This();
+        \\    fn get(b: Box) u32 {
+        \\        return b.x;
+        \\    }
+        \\    fn twice(self: *const Self) u32 {
+        \\        return self.get() + self.get();
+        \\    }
+        \\};
+        \\fn same(a: []const u8, b: []const u8) bool {
+        \\    return mem.eql(u8, a, b) and limit > 3;
+        \\}
+        \\fn count() u32 {
+        \\    counter += 1;
+        \\    return counter;
+        \\}
+        \\fn through() u32 {
+        \\    return count();
+        \\}
+        \\fn garbage() u32 {
+        \\    const x: u32 = undefined;
+        \\    return x;
+        \\}
+        \\fn now() i64 {
+        \\    return std.time.timestamp();
+        \\}
+        \\fn called(f: *const fn () u32) u32 {
+        \\    return f();
+        \\}
+        \\fn listed(list: anytype) u32 {
+        \\    return list.get();
+        \\}
+        \\fn frame() usize {
+        \\    return @returnAddress();
+        \\}
+        \\fn outside(x: u32) u32 {
+        \\    return util.half(x);
+        \\}
+        \\fn outsideVariable() u32 {
+        \\    return util.total;
+        \\}
+        ,
+        \\pub var total: u32 = 0;
+        \\pub fn half(x: u32) u32 {
+        \\    return x / 2;
+        \\}
+    }, &.{ &.{.{ .name = "util.zig", .unit = 1 }}, &.{} }, &.{
+        .{ "get", true },      .{ "twice", true },    .{ "same", true },    .{ "count", false },
+        .{ "through", false }, .{ "garbage", false }, .{ "now", false },    .{ "called", false },
+        .{ "listed", false },  .{ "frame", false },   .{ "outside", true }, .{ "outsideVariable", false },
+    }, &.{});
 }

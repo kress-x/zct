@@ -782,10 +782,10 @@ fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
         .builtin => |b| builtin: {
             var sum: u64 = @backingInt(check.untagged(b));
             var spine = v.neutral.spine;
-            // The last two arguments of a read are proofs, which may differ.
-            if (b == .at or b == .atArray) for (0..2) |_| {
+            // The last arguments of some are proofs, which may differ.
+            for (0..check.proofs(b).count) |_| {
                 spine = (spine orelse break).next;
-            };
+            }
             while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% try shape(c, cell.value);
             break :builtin sum;
         },

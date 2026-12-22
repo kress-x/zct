@@ -13,9 +13,14 @@
 //! `syntax.parse` reads. Borrow tags make no difference here: `Ptr(T)` and
 //! `PtrConst(T)` are the same type to the checker.
 //!
-//! Proofs are irrelevant when two element reads are compared: `at` and
-//! `atArray` with the same slice or array, memory version and index are the
-//! same value whatever proofs of the bounds they carry.
+//! Proofs are irrelevant when two values are compared: `at`, `atArray`,
+//! `slice`, `div` and `floorDiv` with the same other arguments are the same
+//! value whatever proofs they carry.
+//!
+//! Inside a prong, the scrutinee has the prong's variant and payload, so a
+//! `switch` there on a convertible scrutinee can only take that prong: the
+//! others are not checked. That is how a test of `isSorted(xs)` says
+//! something about the next one.
 //!
 //! Record literals and injections are checked against a record or sum type,
 //! as Zig's `.{}` and `.a` need a result type. Record and sum types are equal
@@ -112,6 +117,9 @@ pub const Context = struct {
     /// failing with `UnfilledHole` or `GaveUp`. Allocated from the core's
     /// arena.
     unfilled: ?*std.ArrayList(Unfilled) = null,
+    /// What the prongs around this place say of their scrutinees, innermost
+    /// first. Provisional name.
+    known: ?*const Known = null,
 
     pub const empty: Context = .{};
 
@@ -143,6 +151,32 @@ pub const Context = struct {
         return ctx.bind(c, try variable(c, ctx.depth), ty);
     }
 };
+
+/// That `scrutinee` is `variant` with `payload`. Provisional name.
+const Known = struct { scrutinee: *const Value, variant: []const u8, payload: *const Value, next: ?*const Known };
+
+/// What `ctx` knows of `scrutinee`, if a prong around this place takes one
+/// of its variants.
+fn knownOf(c: *Core, ctx: Context, scrutinee: *const Value) Allocator.Error!?*const Known {
+    var known = ctx.known;
+    while (known) |k| : (known = k.next) {
+        if (try convertible(c, ctx.depth, k.scrutinee, scrutinee)) return k;
+    }
+    return null;
+}
+
+/// Whether two `switch`es on values such as `s` may take the same prong: a
+/// comparison of integers is a fact instead, and tells more.
+fn repeats(s: *const Value) bool {
+    if (s.* != .neutral) return false;
+    return switch (s.neutral.head) {
+        .builtin => |b| switch (b) {
+            .decideLt, .decideLe, .decideEq => false,
+            else => true,
+        },
+        else => true,
+    };
+}
 
 /// A hole whose type the facts in scope do not prove. Provisional name.
 pub const Unfilled = struct {
@@ -245,6 +279,18 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             const variants = ty.sum_type;
             _ = try sortOf(c, try ctx.assume(c, ty), n.motive);
             if (n.branches.len != variants.len) return error.TypeMismatch;
+            const scrutinee = try eval(c, ctx.env, n.scrutinee);
+            const tracked = repeats(scrutinee);
+            if (tracked) if (try knownOf(c, ctx, scrutinee)) |k| for (n.branches, variants) |b, v| {
+                if (!std.mem.eql(u8, b.name, v.name)) return error.TypeMismatch;
+                if (!std.mem.eql(u8, b.name, k.variant)) continue;
+                const injected = try make(c, .{ .inject = .{ .name = v.name, .payload = k.payload } });
+                const goal = try eval(c, try push(c, ctx.env, injected), n.motive);
+                try check(c, try ctx.bind(c, k.payload, v.value), b.body, goal);
+                const unit = v.value.* == .record_type and v.value.record_type.len == 0;
+                try release(c, ctx, if (unit) .many else n.multiplicity);
+                return eval(c, try push(c, ctx.env, scrutinee), n.motive);
+            };
             // Each prong starts from the uses before it, and the uses after
             // the switch join those of the prongs.
             const before = try c.arena.dupe(Multiplicity, c.uses.items[0..ctx.depth]);
@@ -258,14 +304,20 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
                 const injected = try make(c, .{ .inject = .{ .name = v.name, .payload = payload } });
                 const goal = try eval(c, try push(c, ctx.env, injected), n.motive);
                 @memcpy(c.uses.items[0..ctx.depth], before);
-                try check(c, try ctx.bind(c, payload, v.value), b.body, goal);
+                var inner = try ctx.bind(c, payload, v.value);
+                if (tracked) {
+                    const k = try c.arena.create(Known);
+                    k.* = .{ .scrutinee = scrutinee, .variant = v.name, .payload = payload, .next = ctx.known };
+                    inner.known = k;
+                }
+                try check(c, inner, b.body, goal);
                 try release(c, ctx, if (unit) .many else n.multiplicity);
                 for (joined, c.uses.items[0..ctx.depth]) |*j, u| {
                     if (i == 0 or j.* == u) j.* = u else j.* = .many;
                 }
             }
             @memcpy(c.uses.items[0..ctx.depth], joined);
-            return eval(c, try push(c, ctx.env, try eval(c, ctx.env, n.scrutinee)), n.motive);
+            return eval(c, try push(c, ctx.env, scrutinee), n.motive);
         },
     }
 }
@@ -474,14 +526,15 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             if (!same_head) return false;
             var x = n.spine;
             var y = b.neutral.spine;
-            // Two reads of the same element are the same value whatever
-            // proofs of their bounds they were given: proofs are erased. The
+            // Two applications of a built-in that takes proofs are the same
+            // value whatever proofs they were given: proofs are erased. The
             // spine lists the last argument first.
-            if (n.head == .builtin and (n.head.builtin == .at or n.head.builtin == .atArray) and
-                spineLength(x) == 6 and spineLength(y) == 6)
-            {
-                x = x.?.next.?.next;
-                y = y.?.next.?.next;
+            if (n.head == .builtin) {
+                const p = proofs(n.head.builtin);
+                if (p.count > 0 and spineLength(x) == p.of and spineLength(y) == p.of) for (0..p.count) |_| {
+                    x = x.?.next;
+                    y = y.?.next;
+                };
             }
             while (x != null and y != null) : ({
                 x = x.?.next;
@@ -492,6 +545,18 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return x == null and y == null;
         },
     }
+}
+
+/// How many of the arguments of the built-in `b` are proofs, which come
+/// last, and how many arguments it takes in all. Provisional name.
+pub fn proofs(b: core.Builtin) struct { count: usize, of: usize } {
+    return switch (b) {
+        .at, .atArray => .{ .count = 2, .of = 6 },
+        .slice => .{ .count = 3, .of = 7 },
+        .div => .{ .count = 2, .of = 4 },
+        .floorDiv => .{ .count = 1, .of = 3 },
+        else => .{ .count = 0, .of = 0 },
+    };
 }
 
 fn spineLength(spine: normalize.Spine) usize {
