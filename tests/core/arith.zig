@@ -265,9 +265,24 @@ test "a fact that cannot hold proves its goal without splitting the other facts"
 
 test "the procedure gives up past the disjunction limit" {
     const source = "(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> (Eq(Int, x, 0) -> Empty) -> le(2, x)";
-    // Both facts split in two: x != 0 is x < 0 or x > 0.
-    try std.testing.expectEqual(.proven, try prove(source, .{ .cases = 4 }));
-    try std.testing.expectError(error.GaveUp, prove(source, .{ .cases = 3 }));
+    // One case without the facts, where x is 0. That breaks x != 0, so two
+    // more for x < 0 and x > 0, each of which breaks the first fact, so two
+    // more for each of those.
+    try std.testing.expectEqual(.proven, try prove(source, .{ .cases = 7 }));
+    try std.testing.expectError(error.GaveUp, prove(source, .{ .cases = 6 }));
+}
+
+test "a fact is split only where the values found without it break it" {
+    // Each x != k alone splits in two, which would make 4096 cases.
+    const source = comptime blk: {
+        var s: []const u8 = "(x: Int) -> le(0, x) -> ";
+        for (1..13) |k| s = s ++ std.fmt.comptimePrint("(Eq(Int, x, {d}) -> Empty) -> ", .{k});
+        break :blk s;
+    };
+    try std.testing.expectEqual(.proven, try prove(source ++ "le(0, add(x, 1))", .{ .cases = 1 }));
+    // From 0 up, each number it tries is one that a fact excludes.
+    try std.testing.expectEqual(.proven, try prove(source ++ "(Eq(Int, x, 0) -> Empty) -> lt(12, x)", .{}));
+    try std.testing.expectEqual(.unproven, try prove(source ++ "(Eq(Int, x, 0) -> Empty) -> lt(13, x)", .{}));
 }
 
 /// The largest `Number`, 2^255 - 1.

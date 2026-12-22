@@ -23,9 +23,10 @@
 //! Only facts that share an atom with the goal, directly or through other
 //! facts, take part. A goal with no atoms, such as `Empty` on a path that
 //! must be impossible, holds only when the facts contradict each other, so
-//! each group of facts connected through their atoms is tried alone. When the cases or the constraints of a case outgrow
-//! their limit, or a coefficient outgrows `Number`, the procedure gives up,
-//! which is an error, never a proof.
+//! each group of facts connected through their atoms is tried alone. When the
+//! cases or the constraints of a case outgrow their limit, or a coefficient
+//! outgrows `Number`, the procedure gives up, which is an error, never a
+//! proof.
 //!
 //! When a case has a solution, going back through its elimination steps
 //! gives each atom an integer value, the one nearest 0 that the constraints
@@ -47,7 +48,7 @@ pub const Limits = struct {
     /// The most constraints one case may hold, at the start and after each
     /// elimination step.
     constraints: usize = 256,
-    /// The most cases the disjunctions may split into.
+    /// The most cases to try while splitting the disjunctions.
     cases: usize = 64,
 };
 
@@ -281,6 +282,8 @@ const Prover = struct {
     depth: u32,
     /// Each atom met so far, once, by index.
     atoms: std.ArrayList(*const Value) = .empty,
+    /// The index of each atom by its number in the core.
+    indices: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
     /// What type `ty` says, or its negation when `positive` is false.
     fn formula(p: *Prover, ty: *const Value, positive: bool) Error!Formula {
@@ -371,17 +374,36 @@ const Prover = struct {
     }
 
     fn atom(p: *Prover, v: *const Value) Allocator.Error!u32 {
-        for (p.atoms.items, 0..) |a, i| if (try check.convertible(p.c, p.depth, a, v)) return @intCast(i);
-        try p.atoms.append(p.arena, v);
-        return @intCast(p.atoms.items.len - 1);
+        const n = try p.number(v);
+        const found = try p.indices.getOrPut(p.arena, n);
+        if (!found.found_existing) {
+            found.value_ptr.* = @intCast(p.atoms.items.len);
+            try p.atoms.append(p.arena, v);
+        }
+        return found.value_ptr.*;
+    }
+
+    /// The number of `v` in the core, which convertible values share.
+    /// Whether two values are convertible does not depend on the facts, and
+    /// each obligation reads the facts of those before it again, so this is
+    /// kept for all the obligations of a function.
+    fn number(p: *Prover, v: *const Value) Allocator.Error!u32 {
+        if (p.c.numbered.get(v)) |n| return n;
+        const like = try p.c.like.getOrPutValue(p.c.arena, shape(v), .empty);
+        const n = for (like.value_ptr.items) |x| {
+            if (try check.convertible(p.c, p.depth, @ptrCast(@alignCast(x.value)), v)) break x.number;
+        } else n: {
+            defer p.c.numbers += 1;
+            try like.value_ptr.append(p.c.arena, .{ .value = v, .number = p.c.numbers });
+            break :n p.c.numbers;
+        };
+        try p.c.numbered.put(p.c.arena, v, n);
+        return n;
     }
 
     /// Whether `parts`, which read only the `related` atoms, have no
     /// solution.
     fn decide(p: *Prover, parts: []const Formula, related: []const bool, limits: Limits) Error!Outcome {
-        const whole: Formula = .{ .all = parts };
-        if (count(whole, limits.cases) > limits.cases) return error.GaveUp;
-
         // Constraints hold one column per related atom.
         const column = try p.arena.alloc(u32, related.len);
         var columns: u32 = 0;
@@ -389,49 +411,22 @@ const Prover = struct {
             col.* = columns;
             columns += 1;
         };
-        for (try p.cases(whole)) |case| {
-            if (case.len > limits.constraints) return error.GaveUp;
-            var steps: std.ArrayList(Step) = .empty;
-            if (try p.refute(case, column, columns, limits.constraints, &steps)) continue;
-            const values = try backSubstitute(p.arena, steps.items, columns) orelse return .{ .open = null };
-            var e: Evaluation = .{ .p = p, .related = related, .column = column, .values = values };
-            const holds = e.holds(whole) catch |err| switch (err) {
-                error.GaveUp => false,
-                else => |other| return other,
-            };
-            if (!holds) return .{ .open = null };
-            const out = try p.c.arena.alloc(Assignment, e.read.items.len);
-            for (e.read.items, out) |a, *o| o.* = .{ .atom = p.atoms.items[a], .value = e.free(a) };
-            return .{ .open = out };
-        }
-        return .refuted;
-    }
-
-    /// The cases `f` splits into, each the leaves of one conjunction.
-    fn cases(p: *Prover, f: Formula) Allocator.Error![]const []const Leaf {
-        switch (f) {
-            .leaf => |l| return p.arena.dupe([]const Leaf, &.{try p.arena.dupe(Leaf, &.{l})}),
-            .any => |parts| {
-                var out: std.ArrayList([]const Leaf) = .empty;
-                for (parts) |part| try out.appendSlice(p.arena, try p.cases(part));
-                return out.items;
-            },
-            .all => |parts| {
-                // A part with no cases leaves none, and splitting the parts
-                // before it could outgrow the limit.
-                for (parts) |part| if (count(part, 0) == 0) return &.{};
-                var out: []const []const Leaf = &.{&.{}};
-                for (parts) |part| {
-                    const choices = try p.cases(part);
-                    var next: std.ArrayList([]const Leaf) = .empty;
-                    for (out) |prefix| for (choices) |choice| {
-                        try next.append(p.arena, try std.mem.concat(p.arena, Leaf, &.{ prefix, choice }));
-                    };
-                    out = next.items;
-                }
-                return out;
-            },
-        }
+        var search: Search = .{ .p = p, .column = column, .columns = columns, .limits = limits };
+        var case: Case = .{};
+        if (!try search.include(&case, .{ .all = parts })) return .refuted;
+        const values = switch (try search.solve(case)) {
+            .refuted => return .refuted,
+            .open => |values| values orelse return .{ .open = null },
+        };
+        var e: Evaluation = .{ .p = p, .related = related, .column = column, .values = values };
+        const holds = e.holds(.{ .all = parts }) catch |err| switch (err) {
+            error.GaveUp => false,
+            else => |other| return other,
+        };
+        if (!holds) return .{ .open = null };
+        const out = try p.c.arena.alloc(Assignment, e.read.items.len);
+        for (e.read.items, out) |a, *o| o.* = .{ .atom = p.atoms.items[a], .value = e.free(a) };
+        return .{ .open = out };
     }
 
     /// Whether `leaves` have no solution, by Fourier-Motzkin elimination.
@@ -494,6 +489,86 @@ const Prover = struct {
                 if (next.items.len > limit) return error.GaveUp;
             };
             rows = next;
+        }
+    }
+};
+
+/// A conjunction: constraints, and disjunctions of which one part each must
+/// hold too. Provisional name.
+const Case = struct {
+    leaves: std.ArrayList(Leaf) = .empty,
+    disjunctions: std.ArrayList([]const Formula) = .empty,
+};
+
+/// Whether a case has a solution. A disjunction is split only when the
+/// values found without it break it, so one that says nothing about a goal,
+/// such as `a != 3` where `a` is 0, costs nothing, and a branch that is
+/// already impossible is left at once. Provisional name.
+const Search = struct {
+    p: *Prover,
+    column: []const u32,
+    columns: u32,
+    limits: Limits,
+    /// The conjunctions tried so far.
+    tried: usize = 0,
+
+    const Found = union(enum) { refuted, open: ?[]const Number };
+
+    /// Adds `f` to `case`: false if nothing satisfies it.
+    fn include(s: *Search, case: *Case, f: Formula) Allocator.Error!bool {
+        switch (f) {
+            .leaf => |l| try case.leaves.append(s.p.arena, l),
+            .all => |parts| for (parts) |part| {
+                if (!try s.include(case, part)) return false;
+            },
+            .any => |parts| switch (parts.len) {
+                0 => return false,
+                1 => return s.include(case, parts[0]),
+                else => try case.disjunctions.append(s.p.arena, parts),
+            },
+        }
+        return true;
+    }
+
+    fn solve(s: *Search, case: Case) Error!Found {
+        if (s.tried == s.limits.cases or case.leaves.items.len > s.limits.constraints) return error.GaveUp;
+        s.tried += 1;
+        var steps: std.ArrayList(Step) = .empty;
+        if (try s.p.refute(case.leaves.items, s.column, s.columns, s.limits.constraints, &steps)) return .refuted;
+        const values = try backSubstitute(s.p.arena, steps.items, s.columns);
+        const broken = for (case.disjunctions.items, 0..) |parts, i| {
+            if (values == null or !s.satisfied(.{ .any = parts }, values.?)) break i;
+        } else return .{ .open = values };
+        for (case.disjunctions.items[broken]) |part| {
+            var next: Case = .{
+                .leaves = try case.leaves.clone(s.p.arena),
+                .disjunctions = try case.disjunctions.clone(s.p.arena),
+            };
+            _ = next.disjunctions.orderedRemove(broken);
+            if (!try s.include(&next, part)) continue;
+            const found = try s.solve(next);
+            if (found == .open) return found;
+        }
+        return .refuted;
+    }
+
+    /// Whether `f` holds where each atom has the value of its column. A sum
+    /// that outgrows `Number` counts as one that does not.
+    fn satisfied(s: *const Search, f: Formula, values: []const Number) bool {
+        switch (f) {
+            .leaf => |l| {
+                var sum: Number = 0;
+                for (l.coefs) |cf| sum = add(sum, mul(cf.value, values[s.column[cf.atom]]) catch return false) catch return false;
+                return sum <= l.bound;
+            },
+            .all => |parts| {
+                for (parts) |part| if (!s.satisfied(part, values)) return false;
+                return true;
+            },
+            .any => |parts| {
+                for (parts) |part| if (s.satisfied(part, values)) return true;
+                return false;
+            },
         }
     }
 };
@@ -582,6 +657,29 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 
 /// The `n` arguments of `v` when it is built-in `b`, first argument first.
 /// Well-typed facts and `Int` terms apply `b` to all `n` of them.
+/// A number that is the same for values that are convertible, and seldom for
+/// others: what the value is a variable of, a field of or a call of. Most
+/// atoms differ there, and comparing them in full takes most of the time.
+fn shape(v: *const Value) u64 {
+    if (v.* != .neutral) return 0;
+    const own: u64 = @backingInt(std.meta.activeTag(v.neutral.head));
+    const inner: u64 = switch (v.neutral.head) {
+        .level => |l| l,
+        .builtin => |b| builtin: {
+            var sum: u64 = @backingInt(b);
+            // The last arguments of these are proofs, which may differ.
+            if (b == .at or b == .atArray) break :builtin sum;
+            var spine = v.neutral.spine;
+            while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% shape(cell.value);
+            break :builtin sum;
+        },
+        .field => |f| shape(f.record) +% std.hash.Wyhash.hash(0, f.name),
+        .match => |m| shape(m.scrutinee),
+        .hole, .rec => 0,
+    };
+    return (inner *% 31 +% own) *% 0x9e3779b97f4a7c15;
+}
+
 /// The two integers that the product, quotient or shift `v` is computed
 /// from, if it is one.
 fn operands(v: *const Value) ?[2]*const Value {
@@ -624,23 +722,6 @@ fn touches(f: Formula, related: []const bool) bool {
             if (touches(part, related)) break true;
         } else false,
     };
-}
-
-/// How many cases `f` splits into, or `cap + 1` when that is more.
-fn count(f: Formula, cap: usize) usize {
-    switch (f) {
-        .leaf => return 1,
-        .any => |parts| {
-            var n: usize = 0;
-            for (parts) |part| n = @min(cap +| 1, n +| count(part, cap));
-            return n;
-        },
-        .all => |parts| {
-            var n: usize = 1;
-            for (parts) |part| n = @min(cap +| 1, n *| count(part, cap));
-            return n;
-        },
-    }
 }
 
 /// Adds `row` to `rows`, divided by the common factor of its coefficients

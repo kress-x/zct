@@ -67,7 +67,7 @@ fn named(c: Counter) u8 {
 fn bumped() void {
     // expect: 74:5: error: cannot prove c.n == 1 (assert)
     // expect: 74:5: note: no known facts share a variable with the claim
-    // expect: 74:5: note: the facts allow c.n = 2
+    // expect: 74:5: note: the facts allow c.n = 0
     var c: Counter = .{ .n = 1 };
     assert(c.n == 1);
     c.bump();
@@ -89,7 +89,7 @@ const Pair = struct { a: Counter, b: Counter, n: u8 };
 fn field() void {
     // expect: 96:5: error: cannot prove p.a.n == 1 (assert)
     // expect: 96:5: note: no known facts share a variable with the claim
-    // expect: 96:5: note: the facts allow p.a.n = 2
+    // expect: 96:5: note: the facts allow p.a.n = 0
     var p: Pair = .{ .a = .{ .n = 1 }, .b = .{ .n = 2 }, .n = 3 };
     assert(p.a.n == 1);
     p.a.bump();
@@ -169,7 +169,7 @@ fn renamed(n: u8, p: *Counter) void {
 fn inArm(yes: bool) u8 {
     // expect: 175:5: error: cannot prove c.n == 1 (assert)
     // expect: 175:5: note: no known facts share a variable with the claim
-    // expect: 175:5: note: the facts allow c.n = 2
+    // expect: 175:5: note: the facts allow c.n = 0
     var c: Counter = .{ .n = 1 };
     const r = if (yes) next(&c) else 0;
     assert(c.n == 1);

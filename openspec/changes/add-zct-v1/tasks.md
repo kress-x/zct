@@ -63,6 +63,7 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
   - `try` and other code that leaves a statement anywhere inside it, labeled blocks, loops that yield a value, `while` captures, `else |err|`, and `@as`; 127 of 547 functions have no error
   - tests and captures of opaque values and errors, `switch` captures of any kind but by pointer, `inline` prongs, `x catch null`, `x orelse error.E`, and tests that hold for fields, pointer targets, enums and bools; 156 of 571 functions have no error
   - string and array literals, `undefined`, arrays as slices, writes to array items and `for (xs) |*x|`; 223 of 586 functions have no error
+  - constants and variables of a file or type, `comptime` parameters, and paths that merge past 200 statements; 266 of 609 functions have no error
 - [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget
 
 ## 5. M4: Laws, proofs and ownership

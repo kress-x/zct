@@ -14,7 +14,7 @@ const Pair = struct { a: u32, b: u32 };
 fn aliased(xs: []u8, ys: []u8) void {
     // expect: 21:5: error: cannot prove xs[0] == 1 (assert)
     // expect: 21:5: note: no known facts share a variable with the claim
-    // expect: 21:5: note: the facts allow xs[0] = 2
+    // expect: 21:5: note: the facts allow xs[0] = 0
     if (xs.len == 0 or ys.len == 0) return;
     xs[0] = 1;
     ys[0] = 2;

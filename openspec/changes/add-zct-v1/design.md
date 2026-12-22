@@ -332,6 +332,9 @@ How the constructs that stop zct's own source are translated (Claude's calls, ma
 - A pointer to an array is a slice of its length where a slice is expected, and indexes and iterates as the array. Slicing a local array takes the local's address.
 - Assigning an item of an array, `a[i] = x`, forgets the array but for that item, and keeps the integer fields beside it. `for (xs) |*x|` gives any pointer to an item's type.
 - What a loop assigns is read from the syntax tree, not from its tokens. The tokens missed `a[i] = x` and the first name of `a, b = f()`.
+- A constant of a file or type is the integer it is declared with, or else any value of its type, the same value at each read, so a test of one holds. Its type is what it is declared with, or what its literal says: `const names = [_][]const u8{ ... }` has a known length. One declared with another expression and no type is opaque. A `var` is any value of its type at each read, since any function may write it.
+- A `comptime` parameter that is no type is a parameter like the others, and `[n]T` where `n` is one is an opaque type.
+- Each `if` and `switch` doubles the paths, so a function with many of them took most of the time. Once a function has more than 200 statements translated, counted once per path, the code after an `if` or `switch` with no `return` in it becomes a local function that every path calls. Its parameters are the locals that the paths assign, of which only the type is known then, and memory they may write is unknown too. On zct's own source, limits of 60, 100, 200 and none gave errors in the same 340 functions, at 1.17, 1.19, 1.27 and 3.18 s.
 
 How pointers and memory map to the core (Claude's calls, made in task 4.5):
 
@@ -438,6 +441,10 @@ Fourier-Motzkin elimination over the rationals, with `a < b` read as `a + 1 <= b
 Fourier-Motzkin can grow exponentially, so the procedure gets only facts connected to the goal through shared variables, and stops at a fixed constraint limit. Stopping is an error, never a pass. A goal with no variables, such as an impossible path, is tried against each group of connected facts alone (task 3.6).
 
 Two rows with the same coefficients are one, with the lower bound, and the limit counts the rows each step keeps, not the estimate made before it (task 4.1). Without this, the binary search of `tests/cases/loops.zig` gave up on its index, its invariant and its measure at the limit of 256, though 512 proved them all: its eliminations repeat rows and make rows without atoms. The limit stays 256.
+
+A disjunction is split only when the values found without it break it, and each part is tried with the facts so far before the next split (Claude's call, made in task 4.18). Before, all disjunctions were multiplied out first, so seven tests such as `a != 3` made the procedure give up on `a >= 0`, a fact it was given. The limit now counts the cases tried.
+
+Each atom gets a number in the core that convertible values share, kept for all the obligations of a function (task 4.18). Each obligation reads the facts before it again, and comparing their atoms took 70% of the time on zct's own source: checking it went from 1.27 s to 0.70 s of CPU time.
 
 Counterexamples (Claude's call): when a hole stays unfilled, the procedure picks integer values by back-substitution through its elimination steps and keeps them only if the facts and the negated goal evaluate to true on them, products included.
 

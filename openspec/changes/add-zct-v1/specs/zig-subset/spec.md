@@ -72,6 +72,17 @@ A string literal SHALL be a slice of its length, and an array literal an array o
 - **WHEN** a checked function sets `buffer[0] = 1`, passes `&buffer` to a function that takes a `[]u8`, and asserts `buffer[0] == 1`
 - **THEN** zct reports that it cannot prove the assert
 
+### Requirement: Constants and variables of a file
+A checked function SHALL be able to name the constants and variables that its file and types declare. A constant SHALL be the same value at each read, and an array or string constant SHALL keep its length. A variable SHALL be any value of its type at each read.
+
+#### Scenario: Index into a constant array
+- **WHEN** a checked function tests `i < names.len`, where `names` is a constant array of its file, and then reads `names[i]`
+- **THEN** zct proves the index is in bounds
+
+#### Scenario: Variable read twice
+- **WHEN** a checked function returns if `calls > 3`, where `calls` is a `var` of its file, and then asserts `calls <= 3`
+- **THEN** zct reports that it cannot prove the assert
+
 ### Requirement: Containers are read by declaration
 A struct, enum or union SHALL be the same type wherever its declaration is named: in its file, through an `@import`, by a dotted name, by an alias, or by `@This()`. zct SHALL read the fields of a container that contains itself through a pointer or slice.
 

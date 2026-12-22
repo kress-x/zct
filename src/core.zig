@@ -205,6 +205,15 @@ pub const Core = struct {
     /// The checker's count of the uses of each binder in scope, by de Bruijn
     /// level.
     uses: std.ArrayList(Multiplicity) = .empty,
+    /// The integer values that the arithmetic procedure met, and the number
+    /// it gave each: convertible values have the same one. `like` holds one
+    /// value of each number, by a key that convertible values share.
+    /// Provisional names.
+    numbered: std.AutoHashMapUnmanaged(*const anyopaque, u32) = .empty,
+    like: std.AutoHashMapUnmanaged(u64, std.ArrayList(Numbered)) = .empty,
+    numbers: u32 = 0,
+
+    pub const Numbered = struct { value: *const anyopaque, number: u32 };
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };

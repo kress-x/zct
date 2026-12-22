@@ -101,18 +101,41 @@ test "a context that collects unfilled holes records each one and takes it as pr
 }
 
 test "a hole that needs more cases than the limit makes the checker give up" {
-    // Each fact is a disjunction of two cases, so six facts make 64 cases,
-    // the default limit, and seven make 128.
-    const fact = "union(enum) { zero: le(0, n), one: le(1, n) }";
-    const six = std.fmt.comptimePrint("@as((n: Int) -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> le(0, n), |n| |a| |b| |c| |d| |e| |f| ?)", .{fact});
-    const seven = std.fmt.comptimePrint("@as((n: Int) -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> le(0, n), |n| |a| |b| |c| |d| |e| |f| |g| ?)", .{fact});
-    try expectAccepted(six, std.fmt.comptimePrint("(n: Int) -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> {0s} -> le(0, n)", .{fact}));
+    // Each number is 0 or 2, so they never add up to 7, which takes every
+    // way to choose them to tell: 63 cases for five numbers, and 127 for
+    // six, past the default limit of 64.
+    const Sum = struct {
+        fn of(comptime names: []const u8) []const u8 {
+            var vars: []const u8 = "";
+            var facts: []const u8 = "";
+            var binders: []const u8 = "";
+            var sum: []const u8 = "0";
+            for (names) |n| {
+                const x: []const u8 = &.{n};
+                vars = vars ++ "(" ++ x ++ ": Int) -> ";
+                facts = facts ++ "union(enum) { a: Eq(Int, " ++ x ++ ", 0), b: Eq(Int, " ++ x ++ ", 2) } -> ";
+                binders = binders ++ "|" ++ x ++ "| ";
+                sum = "add(" ++ x ++ ", " ++ sum ++ ")";
+            }
+            for (names) |n| binders = binders ++ "|_" ++ [_]u8{n} ++ "| ";
+            return "@as(" ++ vars ++ facts ++ "le(7, " ++ sum ++ ") -> le(8, " ++ sum ++ "), " ++ binders ++ "|s| ?)";
+        }
+    };
+    var fine_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer fine_arena.deinit();
+    var fine: Core = .init(fine_arena.allocator());
+    _ = try zct.check.infer(&fine, .empty, try zct.syntax.parse(&fine, comptime Sum.of("abcde")));
+    const six = comptime Sum.of("abcdef");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    try std.testing.expectError(error.GaveUp, zct.check.infer(&c, .empty, try zct.syntax.parse(&c, seven)));
-    // The record says which facts it would have used: the seven cases, not
-    // `n`'s type.
-    const case = "union(enum) { zero: le(0, #7), one: le(1, #7) }";
-    try expectUnfilled(seven, std.fmt.comptimePrint("?0 le(0, #7) from {0s}, {0s}, {0s}, {0s}, {0s}, {0s}, {0s} gave up", .{case}));
+    try std.testing.expectError(error.GaveUp, zct.check.infer(&c, .empty, try zct.syntax.parse(&c, six)));
+    // The record says which facts it would have used.
+    const facts = comptime facts: {
+        var text: []const u8 = "";
+        for (0..6) |i| text = text ++ std.fmt.comptimePrint("union(enum) {{ a: Eq(Int, #{d}, 0), b: Eq(Int, #{d}, 2) }}, ", .{ 12 - i, 12 - i });
+        break :facts text;
+    };
+    const sum = "add(#7, add(#8, add(#9, add(#10, add(#11, add(#12, 0))))))";
+    try expectUnfilled(six, "?0 le(8, " ++ sum ++ ") from " ++ facts ++ "le(7, " ++ sum ++ ") gave up");
 }

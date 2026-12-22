@@ -52,3 +52,7 @@ Facts and goals that are disjunctions SHALL be split into cases up to a fixed li
 #### Scenario: Two-case fact
 - **WHEN** the facts include `x == 0 or x >= 2` and `x != 0`, and the obligation is `x >= 2`
 - **THEN** zct proves it by cases
+
+#### Scenario: Many tests that do not matter
+- **WHEN** a path has passed the tests `a != 1` to `a != 12`, and an obligation follows from the range of `a` alone
+- **THEN** zct proves it

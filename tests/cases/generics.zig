@@ -180,13 +180,13 @@ fn idle(comptime T: type, a: T) T {
     return a + 1;
 }
 
-/// zct does not check a call that passes a comptime value.
+/// Any comptime value is an argument like another. zct cannot read an array
+/// type whose length is one, so the array is opaque.
 fn fill(comptime T: type, comptime n: usize, a: T) [n]T {
     return @splat(a);
 }
 
 fn useFill(a: u8) [2]u8 {
-    // expect: 190:12: error: unsupported construct: call of 'fill', which has a 'comptime' parameter
     return fill(u8, 2, a);
 }
 
@@ -236,8 +236,7 @@ fn user(a: u8, b: u8, c: i32, d: i32, e: u16, xs: []const u8) i32 {
 
 // expect: 174:1: note: 'atMost' is trusted: zct does not check its body
 // expect: 179:1: note: 'idle' is unchecked: no checked code calls this generic function
-// expect: 184:1: note: 'fill' is unchecked: no checked code calls this generic function
-// expect: zct: 19 functions checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
+// expect: zct: 20 functions checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 2 };
