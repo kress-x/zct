@@ -6,7 +6,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 ## Status
 
-zct checks straight-line Zig (milestone M2): integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts and ghost code. Loops, optionals, error unions, structs, pointers, allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
+zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals and error unions. Structs, pointers, allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
 
 ## Example
 
@@ -64,7 +64,7 @@ In a checked function:
 - The `assert` calls at the start of the body are the precondition. The body may rely on them, and every checked caller must prove them.
 - A later `assert` is a claim. zct proves it from what it knows at that point, and it is a fact after it.
 - A `comptime assert` is a fact, since the compiler checks it.
-- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, and `unreachable` must not be reached. A function without asserts must be safe for every value of its parameter types.
+- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, `unreachable` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
 
 Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if` and `//@ switch`. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
 
@@ -129,4 +129,6 @@ A passing run proves less than it seems in these cases:
 
 zct knows nothing yet about what a slice holds: each read of an element is any value of its type. Once it tracks contents (task 4.5), a write through a slice forgets the contents of every slice that may share its memory.
 
-These constructs are `unsupported construct` errors for now: `defer`, optionals and `orelse`, error unions, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+These constructs are `unsupported construct` errors for now: `defer`, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+
+Optionals and error unions have limits for now: `try`, and a `catch` or `orelse` that returns, breaks or runs a block, work only at the top of a statement, not inside a larger expression. zct does not know which error a value holds or when a callee fails, so `switch` on an error is unsupported and `catch unreachable` is always an error. A caller learns a callee's `ensures` only where it unwraps or returns the call directly. `if (x) |v| else |e|`, `while (x) |v|` and pointer captures `|*v|` are unsupported.
