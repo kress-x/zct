@@ -19,7 +19,6 @@ fn count(xs: []const u8, v: u8) usize {
     return r;
 }
 
-// expect: 24:5: error: unsupported construct: 'decreases'
 /// Whether `xs` holds `v`.
 //@ decreases xs.len
 fn contains(xs: []const u8, v: u8) bool {
@@ -39,14 +38,14 @@ fn last(xs: []const u8) u8 {
     return xs[i];
 }
 
-// expect: 44:5: error: unsupported construct: 'spec'
+// expect: 43:5: error: unsupported construct: 'spec'
 /// Whether `x` is the value of a decimal digit.
 //@ spec
 fn check(x: u8) bool {
     return x < 10;
 }
 
-// expect: 53:20: error: unsupported construct: call in ghost code
+// expect: 52:20: error: unsupported construct: call in ghost code
 fn digit(x: u8) u8 {
     assert(x < 10);
     //@ if (x < 10) {
@@ -78,13 +77,13 @@ noinline fn one() u8 {
     return 1;
 }
 
-// expect: 82:5: error: unsupported construct: 'lemma'
+// expect: 81:5: error: unsupported construct: 'lemma'
 //@ lemma
 fn countOfNothing(v: u8) void {
     assert(count(&.{}, v) == 0);
 }
 
-// expect: 88:5: error: unsupported construct: 'law'
+// expect: 87:5: error: unsupported construct: 'law'
 //@ law
 fn countIsBounded(xs: []const u8, v: u8) void {
     assert(count(xs, v) <= xs.len);

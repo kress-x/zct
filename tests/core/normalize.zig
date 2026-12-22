@@ -100,3 +100,15 @@ test "a recursive definition that is not applied stays as it is" {
     const t = try c.lambda("Nat", try c.lambda("pred", try countdown(&c, 0)));
     try expectNormal(&c, t, "|Nat| |pred| rec f: Nat -> Type decreases |n| n = |n| f(pred(n))");
 }
+
+test "a recursive definition without a measure stays folded when applied" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: core.Core = .init(arena.allocator());
+    // |m| (rec f: Int -> Int = |n| f(n))(m), which never ends, stays as it
+    // is rather than unfolding to f(m).
+    const ty = try c.pi(.many, "n", try c.builtin(.Int), try c.builtin(.Int));
+    const def = try c.rec("f", ty, null, try c.lambda("n", try c.app(try c.variable(1), try c.variable(0))));
+    const t = try c.lambda("m", try c.app(def, try c.variable(0)));
+    try expectNormal(&c, t, "|m| (rec f: Int -> Int = |n| f(n))(m)");
+}

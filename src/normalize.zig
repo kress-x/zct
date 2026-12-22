@@ -2,9 +2,11 @@
 //! where binders become closures, and values read back to terms in normal
 //! form. Values are allocated from the core's arena.
 //!
-//! A recursive definition unfolds one level when applied: inside the
-//! unfolded body, its own recursive calls stay folded. Checking only ever
-//! needs one level at a time, and stopping there is what keeps it finite.
+//! A recursive definition with a measure unfolds one level when applied:
+//! inside the unfolded body, its own recursive calls stay folded. Checking
+//! only ever needs one level at a time, and stopping there is what keeps it
+//! finite. One without a measure may never end, so it never unfolds, and
+//! an application of it stays neutral (design D6).
 //! Annotations have no effect on a value and are dropped.
 //!
 //! A built-in applied to all its arguments reduces when its rule applies:
@@ -167,7 +169,10 @@ pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*c
             }
             return make(c, .{ .neutral = .{ .head = n.head, .spine = spine } });
         },
-        .rec => |r| apply(c, try unfold(c, r), arg),
+        .rec => |r| if (c.get(r.term).rec.measure == null)
+            make(c, .{ .neutral = .{ .head = .{ .rec = r }, .spine = try push(c, null, arg) } })
+        else
+            apply(c, try unfold(c, r), arg),
         // The checker rejects applying these.
         .sort, .int, .pi, .record_type, .record, .sum_type, .inject => unreachable,
     };

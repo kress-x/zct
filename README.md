@@ -54,7 +54,10 @@ A function is checked when its file starts with `//@ check`, or when an annotati
 - `//@ check`: check this function. As the first line of a file, it checks every function in the file.
 - `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. A function may have several `ensures` lines.
 - `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet. The summary line counts trusted functions.
-- `invariant`, `decreases`, `law`, `lemma` and `spec` are reserved for loops, laws and proofs. zct reports them as unsupported for now.
+- `//@ decreases m`: the measure of a recursive function, an integer expression of its parameters. At each recursive call, including one through other functions that call back, `m` must be at least zero and the callee's measure must be smaller than `m`. A recursive function without one is still checked, but zct does not prove that it ends.
+- `law`, `lemma` and `spec` are reserved for laws and proofs. zct reports them as unsupported for now.
+
+Before a `while` or `for` loop, `//@ invariant P` states what holds at the start of each iteration, and `//@ decreases m` gives the loop's measure. A `while` loop needs a `decreases` for zct to prove that it ends, and so does a `for` over an open range such as `0..`.
 
 In a checked function:
 
@@ -126,4 +129,4 @@ A passing run proves less than it seems in these cases:
 
 zct knows nothing yet about what a slice holds: each read of an element is any value of its type. Once it tracks contents (task 4.5), a write through a slice forgets the contents of every slice that may share its memory.
 
-These constructs are `unsupported construct` errors for now: loops, `defer`, optionals and `orelse`, error unions, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+These constructs are `unsupported construct` errors for now: `defer`, optionals and `orelse`, error unions, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.

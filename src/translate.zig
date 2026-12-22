@@ -46,6 +46,14 @@
 //! the loop assigns keeps, inside the loop and after it, only its type's
 //! range and the facts the invariant states.
 //!
+//! A function with a `decreases` measure claims, at each call into its own
+//! cycle of recursive functions, that its measure is at least zero and that
+//! the callee's measure, with the arguments put in, is smaller. A call from
+//! a measured function to one in its cycle that zct does not check, or that
+//! has no measure, is an error, since nothing then bounds the recursion.
+//! `totality.zig` finds the cycles. A recursive function without a measure
+//! is still checked, as partial.
+//!
 //! Wrapping arithmetic, `@truncate` and `<<` by a literal are exact modular
 //! arithmetic: `x` wraps to `x - k * 2^n`, where `k` is the floor of `(x -
 //! min) / 2^n`. Signed division and remainder, and shifts by a variable,
@@ -78,6 +86,7 @@ const check = @import("check.zig");
 const explain = @import("explain.zig");
 const annotations = @import("annotations.zig");
 const Block = annotations.Block;
+const totality = @import("totality.zig");
 const Message = @import("source.zig").Message;
 
 /// Checks the functions of `tree` that its annotation blocks `blocks`
@@ -86,6 +95,9 @@ const Message = @import("source.zig").Message;
 /// each function, freed when its check ends; the messages are allocated
 /// from `arena`.
 pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Block, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!void {
+    var file_arena = std.heap.ArenaAllocator.init(gpa);
+    defer file_arena.deinit();
+    const classification = try totality.classify(file_arena.allocator(), tree, blocks);
     const file: File = .{
         .gpa = gpa,
         .arena = arena,
@@ -93,11 +105,12 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
         .blocks = blocks,
         .messages = messages,
         .summary = summary,
-        .file_wide = for (blocks) |block| {
-            if (block.file_wide) break true;
-        } else false,
+        .file_wide = annotations.fileWide(blocks),
+        .functions = classification.functions,
+        .by_node = &classification.by_node,
     };
-    try file.container(tree.rootDecls());
+    try file.recursion(classification.recursive_calls);
+    for (0..classification.functions.len) |i| try file.function(@intCast(i));
 }
 
 /// What checking one file adds to the summary of a run (diagnostics spec,
@@ -118,26 +131,34 @@ const File = struct {
     summary: *Summary,
     /// Whether the file starts with `//@ check`.
     file_wide: bool,
+    /// The file's functions, in the order they are checked, and the index
+    /// of each by its node.
+    functions: []const totality.Function,
+    by_node: *const std.AutoHashMapUnmanaged(Node.Index, u32),
 
-    /// Checks the functions among `members`, and those of the containers
-    /// they declare.
-    fn container(f: File, members: []const Node.Index) Allocator.Error!void {
-        for (members) |member| switch (f.tree.nodeTag(member)) {
-            .fn_decl => try f.function(member, members),
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const value = f.tree.fullVarDecl(member).?.ast.init_node.unwrap() orelse continue;
-                var buffer: [2]Node.Index = undefined;
-                const decl = f.tree.fullContainerDecl(&buffer, value) orelse continue;
-                try f.container(decl.ast.members);
-            },
-            else => {},
-        };
+    /// Reports each call in `calls`, from a function to one of its own
+    /// group, where the caller has a `decreases` and the callee has none
+    /// that zct checks: the recursion's measure does not reach the callee,
+    /// so zct cannot prove it ends (contracts spec, "Termination measures").
+    fn recursion(f: File, calls: []const totality.Call) Allocator.Error!void {
+        for (calls) |call| {
+            const caller = f.functions[call.caller];
+            const callee = f.functions[call.callee];
+            if (caller.status != .checked or caller.measure == null) continue;
+            if (callee.status == .checked and callee.measure != null) continue;
+            const at = f.tree.tokenStart(f.tree.firstToken(call.node));
+            if (callee.status == .checked) {
+                try f.fail(at, "cannot prove the recursion ends: '{s}' has no 'decreases'", .{callee.name});
+            } else {
+                try f.fail(at, "cannot prove the recursion ends: zct does not check '{s}'", .{callee.name});
+            }
+        }
     }
 
-    /// Checks the function `node`, a member of the container whose members
-    /// are `members`, if it is checked.
-    fn function(f: File, node: Node.Index, members: []const Node.Index) Allocator.Error!void {
-        switch (f.status(node)) {
+    /// Checks the function `functions[index]`, if it is checked.
+    fn function(f: File, index: u32) Allocator.Error!void {
+        const node = f.functions[index].node;
+        switch (f.functions[index].status) {
             .checked => {},
             .trusted => return f.trust(node),
             .unchecked, .malformed => return,
@@ -154,9 +175,8 @@ const File = struct {
             if (block.token != first) continue;
             const word = block.word orelse continue;
             switch (word) {
-                .check, .ensures => {},
+                .check, .ensures, .decreases => {},
                 .trusted, .invariant => unreachable,
-                .decreases => try f.fail(wordOffset(f.tree.source, block.start), "unsupported construct: '{t}'", .{word}),
                 .law, .lemma, .spec => {
                     try f.fail(wordOffset(f.tree.source, block.start), "unsupported construct: '{t}'", .{word});
                     proof = true;
@@ -168,7 +188,7 @@ const File = struct {
         var function_arena = std.heap.ArenaAllocator.init(f.gpa);
         defer function_arena.deinit();
         var c: Core = .init(function_arena.allocator());
-        var t: Translation = .{ .file = f, .c = &c, .node = node, .container = members, .start = start, .end = end };
+        var t: Translation = .{ .file = f, .c = &c, .index = index, .node = node, .container = f.functions[index].container, .start = start, .end = end };
         t.run() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => {},
@@ -184,29 +204,9 @@ const File = struct {
         try f.summary.trusted.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
     }
 
-    /// Whether the function `node` is checked (annotations spec, "Which
-    /// functions are checked"). A `trusted` function is not, whatever else
-    /// annotates it, and neither is one with a malformed block before or in
-    /// it, since its parse error is reported and what depends on it cannot
-    /// be checked.
+    /// Whether the function `node` is checked.
     fn status(f: File, node: Node.Index) Status {
-        const first = f.tree.firstToken(node);
-        const last = f.tree.lastToken(node);
-        const start = f.tree.tokenStart(first);
-        const end = f.tree.tokenStart(last) + f.tree.tokenSlice(last).len;
-        var result: Status = if (f.file_wide) .checked else .unchecked;
-        for (f.blocks) |block| {
-            const attached = block.token == first;
-            if (!attached and (block.start < start or block.start >= end)) continue;
-            if (block.malformed) return .malformed;
-            if (!attached) continue;
-            if (block.word == .trusted) {
-                result = .trusted;
-            } else if (result != .trusted) {
-                result = .checked;
-            }
-        }
-        return result;
+        return annotations.status(f.tree, f.blocks, f.file_wide, node);
     }
 
     /// The contract of the function `node`, allocated from `arena`
@@ -309,7 +309,7 @@ const File = struct {
     }
 };
 
-const Status = enum { unchecked, checked, trusted, malformed };
+const Status = annotations.Status;
 
 /// A Zig expression of the file, or of an annotation's text: its tree, the
 /// offset in the file of the tree's first byte, and its node. Provisional
@@ -572,8 +572,10 @@ const Obligation = struct {
     /// reported.
     assumed: bool = false,
     /// For a precondition, the offset of its condition in the callee's
-    /// contract, and the callee's name.
+    /// contract, and the callee's name. For a recursion measure, the offset
+    /// of the measure, and the name of the function it measures.
     origin: ?usize = null,
+    origin_kind: []const u8 = "precondition",
     callee: []const u8 = "",
     /// For the failing path of an `assert`, or of a ghost `switch` with no
     /// prong for some value, the depth where the path began: the facts from
@@ -603,6 +605,8 @@ const Callee = struct {
     ret: Type,
     /// Empty unless the callee is checked or trusted.
     contract: Contract,
+    /// The callee's index in `File.functions`.
+    function: ?u32,
 };
 
 /// An integer or float operand of a contract's comparison, as a term.
@@ -743,8 +747,9 @@ fn isAssignment(tag: std.zig.Token.Tag) bool {
 const Translation = struct {
     file: File,
     c: *Core,
-    /// The function's `fn_decl`, the members of its container, and its byte
-    /// range in the file.
+    /// The function's index in `File.functions`, its `fn_decl`, the members
+    /// of its container, and its byte range in the file.
+    index: u32,
     node: Node.Index,
     container: []const Node.Index,
     start: usize,
@@ -773,6 +778,8 @@ const Translation = struct {
     call_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     contract: Contract = .{},
     params: []const Local = &.{},
+    /// The function's `decreases`, if it has one.
+    measure: ?Expr = null,
     /// Whether an unsupported construct ends the translation without an
     /// error, as one in a callee's contract does.
     quiet: bool = false,
@@ -804,6 +811,7 @@ const Translation = struct {
         var params = proto.iterate(&tree);
         while (params.next()) |param| try t.parameter(param);
         t.params = try t.c.arena.dupe(Local, t.locals.items);
+        try t.functionMeasure();
         // The body assumes the precondition. An `assert` whose condition
         // the translation cannot state is assumed where it runs instead.
         for (t.contract.pre) |e| {
@@ -820,6 +828,26 @@ const Translation = struct {
         t.return_motive = try t.coreType(t.return_type);
         const term = try t.sequence(.{ .statements = try t.statements(body), .next = null });
         try t.finish(term);
+    }
+
+    /// Reads the function's `decreases`, if it has one, and checks that
+    /// the translation can state it on the parameters. Each recursive call
+    /// claims it (`recursionMeasure`).
+    fn functionMeasure(t: *Translation) Error!void {
+        const first = t.file.tree.firstToken(t.node);
+        for (t.file.blocks) |block| {
+            if (block.token != first or block.word != .decreases) continue;
+            // A malformed block keeps the function from being translated.
+            const e = block.text orelse continue;
+            if (t.measure != null) {
+                try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: a second 'decreases'", .{});
+                return error.Unsupported;
+            }
+            t.measure = .{ .tree = e.tree, .base = e.base, .node = e.node };
+        }
+        const m = t.measure orelse return;
+        const a = try t.atom(m, t.params, t.depth());
+        if (a.float != null) return t.unsupportedIn(m, m.tree.firstToken(m.node), "'decreases' of a float", .{});
     }
 
     /// Names each integer constant of the function's container and of the
@@ -908,7 +936,7 @@ const Translation = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => return t.opaque_callees.append(t.c.arena, name),
         });
-        try t.callees.append(t.c.arena, .{ .name = name, .level = level, .names = names.items, .params = params.items, .ret = ret, .contract = contract });
+        try t.callees.append(t.c.arena, .{ .name = name, .level = level, .names = names.items, .params = params.items, .ret = ret, .contract = contract, .function = t.file.by_node.get(decl) });
     }
 
     /// The type of a function with parameters `names` of types `params`,
@@ -2459,6 +2487,7 @@ const Translation = struct {
             local.* = .{ .name = param, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false };
             source.* = try operandText(t.file.arena, tree, arg);
         }
+        try t.recursionMeasure(node, f, scope, texts);
         var term = try t.c.app(try t.ref(.{ .level = f.level }), try t.c.int(t.calls));
         t.calls += 1;
         for (scope) |local| term = try t.c.app(term, try t.ref(local.value.operand));
@@ -2472,6 +2501,53 @@ const Translation = struct {
             o.callee = f.name;
         }
         return t.unpackBy(term, f.ret, f.contract.post, scope);
+    }
+
+    /// At the call `node` of `f`, a function of this one's group, on the
+    /// arguments `scope`, which `texts` spell: when both have a `decreases`,
+    /// the claims that this function's is at least 0 and that `f`'s, on the
+    /// arguments, is less (contracts spec, "Termination measures"). The
+    /// values of this function's measure are its parameters', which Zig
+    /// never changes. A callee without a measure is reported by
+    /// `File.recursion`, and one whose measure the translation cannot state
+    /// by its own check.
+    fn recursionMeasure(t: *Translation, node: Node.Index, f: Callee, scope: []const Local, texts: []const []const u8) Error!void {
+        const m = t.measure orelse return;
+        const functions = t.file.functions;
+        const g = functions[f.function orelse return];
+        if (g.group != functions[t.index].group or g.status != .checked) return;
+        const block = g.measure orelse return;
+        const gm: Expr = .{ .tree = block.tree, .base = block.base, .node = block.node };
+        const quiet = t.quiet;
+        t.quiet = true;
+        const probe = t.atom(gm, scope, t.depth());
+        t.quiet = quiet;
+        const a = probe catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported => return,
+        };
+        if (a.float != null) return;
+        // Each term is built at the depth of the binder that holds it.
+        const at = t.source.tree.firstToken(node);
+        const nonnegative = try t.holeAt(at, "{s} >= 0", .{m.text()}, "recursion measure");
+        t.measureOrigin(m, functions[t.index].name);
+        const old = (try t.atom(m, t.params, t.depth())).term;
+        _ = try t.bind(.let, .zero, "_", try t.c.ann(nonnegative, try t.call(.le, &.{ try t.c.int(0), old })));
+        const claim = try substitute(t.file.arena, gm, f.names, texts);
+        const smaller = try t.holeAt(at, "{s} < {s}", .{ claim, m.text() }, "recursion measure");
+        t.measureOrigin(gm, g.name);
+        const new = (try t.atom(gm, scope, t.depth())).term;
+        const head = (try t.atom(m, t.params, t.depth())).term;
+        _ = try t.bind(.let, .zero, "_", try t.c.ann(smaller, try t.call(.lt, &.{ new, head })));
+    }
+
+    /// Points the last obligation's note at the measure `m` of the function
+    /// called `name`.
+    fn measureOrigin(t: *Translation, m: Expr, name: []const u8) void {
+        const o = &t.obligations.items[t.obligations.items.len - 1];
+        o.origin = m.offset(m.tree.firstToken(m.node));
+        o.origin_kind = "measure";
+        o.callee = name;
     }
 
     /// The binary operation `node`, `lhs op rhs`, or the compound
@@ -3001,7 +3077,7 @@ const Translation = struct {
             }
             try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts)});
         };
-        if (o.origin) |origin| try t.file.note(origin, "precondition of '{s}' declared here", .{o.callee});
+        if (o.origin) |origin| try t.file.note(origin, "{s} of '{s}' declared here", .{ o.origin_kind, o.callee });
         // Inside a loop, the facts may be missing for want of an invariant.
         const in_loop = o.names != null;
         if (std.mem.endsWith(u8, o.kind, " overflow")) {

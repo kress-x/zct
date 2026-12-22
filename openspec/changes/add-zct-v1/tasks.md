@@ -38,7 +38,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 ## 4. M3: Loops, data, pointers and allocators
 
 - [x] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case, and the diagnostics spec's weakened-facts scenario and loop-invariant hint (from 3.9) (the `x == xs[i]` fact of a `for` capture moves to 4.5, and `decreases` on a recursive function to 4.2; see design D5)
-- [ ] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says, with `decreases` on recursive functions checked and a `rec` without a measure no longer unfolding (from 4.1)
+- [x] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says, with `decreases` on recursive functions checked and a `rec` without a measure no longer unfolding (from 4.1)
 - [ ] 4.3 Translate optionals (`.?`, `if (opt) |v|`, `orelse`) and error unions (`try`, `catch`, `ensures` on the success value); verify the unchecked-unwrap case and an `E!T` postcondition case, with the unwrap hint (from 3.9)
 - [ ] 4.4 Translate structs, enums and tagged unions, with `switch` on unions; verify field access and payload capture cases
 - [ ] 4.5 Translate `*T` and `*const T` reads and writes, and slice writes that forget non-unique contents and keep lengths; verify the aliased-write and length-survives scenarios, and the fact `x == xs[i]` inside `for (xs, 0..) |x, i|` (from 4.1)

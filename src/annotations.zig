@@ -10,6 +10,9 @@
 //! the block's first `//@` to the end of its last line, with everything but
 //! the text blanked, so its offsets are the file's offsets minus the offset
 //! of that `//@`, and a parse error points where it would in the file.
+//!
+//! The blocks attached to a function also decide whether zct checks it,
+//! which `status` answers for the translator and for `totality.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -68,6 +71,43 @@ pub fn scan(arena: Allocator, tree: Ast, messages: *std.ArrayList(Message)) Allo
         gap_start = token.loc.end;
     }
     return scanner.blocks.items;
+}
+
+/// Whether zct checks a function (annotations spec, "Which functions are
+/// checked"). Provisional name.
+pub const Status = enum { unchecked, checked, trusted, malformed };
+
+/// Whether `blocks` holds a `check` at the top of the file.
+pub fn fileWide(blocks: []const Block) bool {
+    for (blocks) |block| {
+        if (block.file_wide) return true;
+    }
+    return false;
+}
+
+/// The status of the function `node` of `tree`, whose blocks are `blocks`,
+/// in a file that starts with `//@ check` if `file_wide`. A `trusted`
+/// function is not checked, whatever else annotates it, and neither is one
+/// with a malformed block before or in it, since its parse error is
+/// reported and what depends on it cannot be checked.
+pub fn status(tree: Ast, blocks: []const Block, file_wide: bool, node: Ast.Node.Index) Status {
+    const first = tree.firstToken(node);
+    const last = tree.lastToken(node);
+    const start = tree.tokenStart(first);
+    const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
+    var result: Status = if (file_wide) .checked else .unchecked;
+    for (blocks) |block| {
+        const attached = block.token == first;
+        if (!attached and (block.start < start or block.start >= end)) continue;
+        if (block.malformed) return .malformed;
+        if (!attached) continue;
+        if (block.word == .trusted) {
+            result = .trusted;
+        } else if (result != .trusted) {
+            result = .checked;
+        }
+    }
+    return result;
 }
 
 /// A `//@` comment: where it starts, and the range of its text after `//@`.
