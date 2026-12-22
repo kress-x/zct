@@ -306,9 +306,8 @@ fn emptied(h: Holder) u8 {
     return g.shape.square;
 }
 
-/// A capture on `else` would hold one of several variants.
+/// A capture on `else` holds the whole union, so `other` is `s`.
 fn elseCapture(s: Shape) u8 {
-    // expect: 314:18: error: unsupported construct: capture on 'else'
     switch (s) {
         .circle => |r| return r,
         else => |other| {
@@ -320,7 +319,7 @@ fn elseCapture(s: Shape) u8 {
 
 /// An assignment to a variant's payload.
 fn setRadius(s: Shape) Shape {
-    // expect: 325:7: error: unsupported construct: assignment to a field of 'Shape'
+    // expect: 324:7: error: unsupported construct: assignment to a field of 'Shape'
     var t = s;
     t.circle = 3;
     return t;

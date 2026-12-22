@@ -61,6 +61,7 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 - [x] 4.17 Read the standard library's own source for the types and signatures the table lacks, or record why not; verify a call of a function outside the table counts as an unchecked call (87 of 530 functions have no error, with 322 unchecked calls; the run takes 0.29 s, up from 0.13 s)
 - [ ] 4.18 Translate the constructs that stop the most functions of `src/`, by the count measured after 4.17, listing each here as it lands
   - `try` and other code that leaves a statement anywhere inside it, labeled blocks, loops that yield a value, `while` captures, `else |err|`, and `@as`; 127 of 547 functions have no error
+  - tests and captures of opaque values and errors, `switch` captures of any kind but by pointer, `inline` prongs, `x catch null`, `x orelse error.E`, and tests that hold for fields, pointer targets, enums and bools; 156 of 571 functions have no error
 - [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget
 
 ## 5. M4: Laws, proofs and ownership

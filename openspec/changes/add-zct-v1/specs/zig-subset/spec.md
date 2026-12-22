@@ -32,7 +32,7 @@ A construct zct cannot translate in a checked function SHALL be an error at that
 - **THEN** zct reports no error for it, because it does not check trusted bodies
 
 ### Requirement: Opaque types
-A value of an opaque type SHALL be usable where only its type matters: as a parameter, a local, a field, an argument, a return value or a payload. Any other operation on it SHALL be an unsupported-construct error at the operation. zct SHALL assume that an opaque value may hold or point at a value of any type, so code that may write through one makes zct forget all of memory.
+A value of an opaque type SHALL be usable where only its type matters: as a parameter, a local, a field, an argument, a return value or a payload. A comparison of one SHALL give any bool, and `if`, `switch`, `try`, `catch` and `orelse` on one SHALL check every path. Any other operation on it SHALL be an unsupported-construct error. zct SHALL assume that an opaque value may hold or point at a value of any type, so code that may write through one makes zct forget all of memory.
 
 #### Scenario: Opaque field left alone
 - **WHEN** a checked function reads the `usize` field of a struct whose other field is a `[*]u8`
@@ -45,6 +45,21 @@ A value of an opaque type SHALL be usable where only its type matters: as a para
 #### Scenario: Write through an opaque value
 - **WHEN** a checked function asserts a fact about `xs[0]` that held before it passed a `*anyopaque` to a call
 - **THEN** zct reports that it cannot prove the assert
+
+#### Scenario: Comparison of opaque values
+- **WHEN** a checked function sets `n` from 1 to 2 if two `*anyopaque` are equal, then asserts `n == 1`
+- **THEN** zct reports that it cannot prove the assert
+
+### Requirement: Tests hold until a write
+What a test shows about a value SHALL hold for each later read of the same local, field, pointer target or element on that path, until code may write there. This SHALL cover the active variant of a union, the payload of an optional, and the variant that an enum has or does not have.
+
+#### Scenario: Union tested through a pointer
+- **WHEN** a checked function returns if `s.* != .circle`, where `s` is a `*const Shape`, and then reads `s.circle`
+- **THEN** zct reports no error
+
+#### Scenario: Write after the test
+- **WHEN** a checked function tests `n.count != null` through a pointer, sets `n.count = null`, and then reads `n.count.?`
+- **THEN** zct reports that it cannot prove `n.count != null`
 
 ### Requirement: Containers are read by declaration
 A struct, enum or union SHALL be the same type wherever its declaration is named: in its file, through an `@import`, by a dotted name, by an alias, or by `@This()`. zct SHALL read the fields of a container that contains itself through a pointer or slice.

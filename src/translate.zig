@@ -1347,7 +1347,7 @@ fn nullTested(tree: Ast, node: Node.Index) ?Node.Index {
 }
 
 /// Whether code in the statement or expression `node` may leave it, as
-/// `try`, `return`, `break` and `continue` do, or is a labeled block.
+/// `try`, `return`, `break` and `continue` do.
 fn mayExit(tree: Ast, node: Node.Index) bool {
     var token = tree.firstToken(node);
     const last = tree.lastToken(node);
@@ -1376,13 +1376,18 @@ fn isBlock(tree: Ast, node: Node.Index) bool {
 
 /// Whether the expression `node` splits its statement: it is a `try`, a
 /// `return`, `break` or `continue`, a block or a loop, or a part of it may
-/// leave it on some of its paths only, or is a block that yields nothing.
+/// leave it on some of its paths only, or is a block that yields nothing,
+/// or it is `x catch null` or `x orelse error.E`, whose paths have types
+/// that only the type the code expects holds.
 fn splits(tree: Ast, node: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .@"try", .@"return", .@"break", .@"continue" => true,
         .block_two, .block_two_semicolon, .block, .block_semicolon => true,
         .while_simple, .while_cont, .@"while", .for_simple, .@"for" => true,
-        .@"catch", .@"orelse" => isBlock(tree, tree.nodeData(node).node_and_node[1]) or mayExit(tree, node),
+        .@"catch", .@"orelse" => {
+            const rhs = tree.nodeData(node).node_and_node[1];
+            return isBlock(tree, rhs) or isNull(tree, rhs) or tree.nodeTag(rhs) == .error_value or mayExit(tree, node);
+        },
         .@"if", .if_simple => {
             const full = tree.fullIf(node).?;
             if (isBlock(tree, full.ast.then_expr)) return true;
@@ -1758,6 +1763,37 @@ const Value = struct {
 /// and the offset of the call. Provisional name.
 const Promised = struct { post: []const Ensures, scope: []const Local, at: usize };
 
+/// What code read of the value `of`, under the first `depth` binders: a
+/// field, what it points at or an element of it in some version of memory,
+/// or, as `held`, the payload that a test showed it holds. Provisional name.
+const Part = struct {
+    of: Operand,
+    how: How,
+    value: Value,
+    depth: usize,
+
+    const How = union(enum) {
+        field: []const u8,
+        load: Operand,
+        element: struct { version: ?Operand, index: Operand },
+        held,
+        /// Its variant is this one, or it is not. A bool has the variants
+        /// `true` and `false`.
+        is: []const u8,
+        isnt: []const u8,
+
+        fn same(a: How, b: How) bool {
+            return switch (a) {
+                inline .field, .is, .isnt => |name, tag| b == tag and std.mem.eql(u8, name, @field(b, @tagName(tag))),
+                else => std.meta.eql(a, b),
+            };
+        }
+    };
+};
+
+/// How many parts back zct looks for one read before. Provisional name.
+const max_parts = 256;
+
 /// A binder of the term, outermost first.
 const Binder = struct {
     /// `branch` stands for the payload binder of a prong of a `switch` in
@@ -1853,7 +1889,7 @@ const Place = struct { local: usize, path: []const u8 };
 /// What a test shows about a place: that `value` there, an optional,
 /// holds the payload, or, a union, has the active `variant` with the
 /// payload. Provisional name.
-const Narrowing = struct { place: Place, value: Value, variant: ?[]const u8 = null };
+const Narrowing = struct { place: ?Place, value: Value, variant: ?[]const u8 = null };
 
 /// A function of the file that the body calls, bound by a lambda of its
 /// type (design D4).
@@ -1968,15 +2004,14 @@ const Frame = struct {
 /// as `yields` says. Provisional name.
 const Ending = struct { label: ?[]const u8, yields: ?*const Yield = null };
 
-/// The statement being translated, what follows it, and, if some part of
-/// it may leave it, as `try` does, the values of its parts so far, since
-/// the paths after that part translate the statement again (design D2).
-/// Provisional name.
+/// The statement being translated, what follows it, and the values of its
+/// parts so far, which code that translates it `again` after a split reads
+/// (design D2). Provisional name.
 const Step = struct {
     s: Statement,
     rest: *const Frame,
-    exits: bool,
     memo: ?*const Memo = null,
+    again: bool = false,
 };
 
 /// The value of the expression `node`, evaluated already: as `expressionAs`
@@ -2097,7 +2132,23 @@ const K = union(enum) {
     ended: *const Yield,
     /// `if (x) |capture|`, or `while`: test the optional or error union `x`.
     captured: struct { node: Node.Index, capture: ?Ast.TokenIndex, err: ?Ast.TokenIndex, yes: *const K, no: *const K },
+    /// Go on with `k`, where `capture`, if given, names `value`.
+    named: struct { capture: ?Capture, value: Value, k: *const K },
+    /// Go on with `k`, where `of` has the variant that `names` holds, or none
+    /// of those.
+    noted: struct { of: Operand, names: []const []const u8, holds: bool, k: *const K },
+    /// Leave the function with the error of a `try`.
+    failed: *const Frame,
+    /// A value of the type that a join expects.
+    given: Value,
+    /// Go on with code translated once for several paths, the function at
+    /// this level (`shared`).
+    jump: u32,
 };
+
+/// How many prongs of a `switch` go on with the same code before zct
+/// translates it once for all of them. Provisional name.
+const max_repeats = 4;
 
 const k_step: K = .step;
 const k_true: K = .{ .boolean = true };
@@ -2105,7 +2156,7 @@ const k_false: K = .{ .boolean = false };
 
 /// A condition: a Zig expression, a comparison of two integers, or all or
 /// any of several, as a prong of a `switch` on an integer tests.
-const Cond = union(enum) { expr: Node.Index, compare: Compare, all: []const Cond, any: []const Cond };
+const Cond = union(enum) { expr: Node.Index, compare: Compare, all: []const Cond, any: []const Cond, any_bool };
 
 /// `decide(a, b)`, with its prongs swapped if `negate`.
 const Compare = struct { decide: core.Builtin, a: Value, b: Value, negate: bool = false };
@@ -2113,6 +2164,18 @@ const Compare = struct { decide: core.Builtin, a: Value, b: Value, negate: bool 
 /// How a mismatched type is reported: plainly, or as a `return` at its
 /// token.
 const Mode = union(enum) { plain, @"return": Ast.TokenIndex };
+
+/// A prong of a `switch` on an enum or union, and which of its variants,
+/// and how many, it takes. Provisional name.
+const Prong = struct {
+    case: Ast.full.SwitchCase,
+    variants: []bool,
+    count: usize,
+
+    fn takes(p: Prong, variant: usize) bool {
+        return p.variants[variant];
+    }
+};
 
 /// What the prongs of an `if` or `switch` do: run statements and then
 /// those of the frame, yield a value of type `ty`, or go on after a split.
@@ -2122,7 +2185,7 @@ const ArmMode = union(enum) { statement: *const Frame, value: struct { ty: Type,
 const Comparison = union(enum) {
     known: bool,
     decide: Compare,
-    boolean: struct { value: Value, negate: bool },
+    boolean: struct { value: Value, negate: bool, tested: ?struct { of: Operand, name: []const u8 } = null },
     /// Whether `value`, a union, which `node` gives, has the variant `name` active.
     variant: VariantTest,
 };
@@ -2207,6 +2270,9 @@ const Translation = struct {
     /// The name of the local whose address `addr(T, k)` is, by `k`, for
     /// the notes.
     addresses: std.AutoHashMapUnmanaged(Number, []const u8) = .empty,
+    /// What the code read of values so far on this path, so that reading
+    /// the same again gives the same value. Provisional name.
+    parts: std.ArrayList(Part) = .empty,
     /// The next number for a memory version or an address: each is used
     /// once. Provisional name.
     fresh: Number = 0,
@@ -2256,7 +2322,7 @@ const Translation = struct {
     /// has met.
     named_types: std.ArrayList(NamedType) = .empty,
     /// The statement being translated. Provisional name.
-    step: Step = .{ .s = undefined, .rest = undefined, .exits = false },
+    step: Step = .{ .s = undefined, .rest = undefined },
     /// What `error.Split` splits the current statement at.
     split: Split = undefined,
 
@@ -3608,7 +3674,7 @@ const Translation = struct {
             t.step = step;
         }
         t.source = s.source;
-        t.step = .{ .s = s, .rest = rest, .exits = !s.source.ghost and mayExit(s.source.tree, s.node) };
+        t.step = .{ .s = s, .rest = rest };
         return t.stepOn() catch |err| switch (err) {
             error.Split => return try t.splitThen(&k_step),
             else => |e| return e,
@@ -3821,9 +3887,8 @@ const Translation = struct {
         std.mem.reverse([]const u8, names.items);
         std.mem.reverse(Ast.TokenIndex, fields.items);
         const index = try t.assignee(root);
-        const old = t.locals.items[index].value;
         const structs = try t.c.arena.alloc(Type.Container, names.items.len);
-        var ty = old.ty;
+        var ty = t.locals.items[index].value.ty;
         for (names.items, fields.items, structs) |name, field, *st| {
             if (ty != .structure) return t.unsupportedAt(field, "assignment to a field of '{s}'", .{ty.name()});
             st.* = ty.structure;
@@ -3837,6 +3902,8 @@ const Translation = struct {
             break :value Value{ .operand = result.operand, .ty = ty };
         } else try t.expressionAs(rhs, ty, .plain);
         const leaf = try t.refineValue(if (op == null) rhs else lhs, value, ty);
+        // Read now: evaluating the value may have written the other fields.
+        const old = t.locals.items[index].value;
         const record = try t.rebuilt(try t.ref(old.operand), structs, names.items, leaf);
         const level = try t.bind(.let, .many, "_", try t.c.ann(record, try t.coreType(old.ty)));
         const local = &t.locals.items[index];
@@ -4098,7 +4165,7 @@ const Translation = struct {
                 m.* = try t.c.lambda(t.binders.items[i].name, m.*);
             }
         }
-        t.binders.shrinkRetainingCapacity(d);
+        t.unbind(d);
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, entry);
 
@@ -4148,7 +4215,7 @@ const Translation = struct {
             body = try t.c.lambda(t.binders.items[i].name, body);
         }
         const rec = try t.c.rec(name, loop_ty, measure_term, body);
-        t.binders.shrinkRetainingCapacity(d);
+        t.unbind(d);
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, entry);
         t.loops -= 1;
@@ -4657,6 +4724,10 @@ const Translation = struct {
         switch (cond) {
             .expr => |node| return t.branchExpr(node, yes, no, motive),
             .compare => |cmp| return t.decide(cmp, yes, no, motive),
+            .any_bool => {
+                const mark = t.binders.items.len;
+                return t.close(mark, try t.branchBool(try t.anyValue(.bool, "_"), yes, no, motive));
+            },
             .all => |conds| {
                 if (conds.len == 0) return t.runK(yes, motive);
                 if (conds.len == 1) return t.branch(conds[0], yes, no, motive);
@@ -4707,7 +4778,14 @@ const Translation = struct {
                 const term = switch (try t.comparison(node)) {
                     .known => |holds| try t.runK(if (holds) yes else no, motive),
                     .decide => |cmp| try t.decide(cmp, yes, no, motive),
-                    .boolean => |b| if (b.negate) try t.branchBool(b.value, no, yes, motive) else try t.branchBool(b.value, yes, no, motive),
+                    .boolean => |b| bool: {
+                        var holds, var fails = if (b.negate) .{ no, yes } else .{ yes, no };
+                        if (b.tested) |x| {
+                            holds = try t.noting(holds, x.of, try t.c.arena.dupe([]const u8, &.{x.name}), true);
+                            fails = try t.noting(fails, x.of, try t.c.arena.dupe([]const u8, &.{x.name}), false);
+                        }
+                        break :bool try t.branchBool(b.value, holds, fails, motive);
+                    },
                     .variant => |v| try t.branchVariant(v, yes, no, motive),
                 };
                 return t.close(mark, term);
@@ -4753,17 +4831,27 @@ const Translation = struct {
             .bang_equal => .{ .decide = .decideEq, .a = a, .b = b, .negate = true },
             else => unreachable,
         } };
-        if (tag != .equal_equal and tag != .bang_equal) return t.mismatch(node, a.ty, b.ty);
+        const equality = tag == .equal_equal or tag == .bang_equal;
+        // The result of comparing a value zct cannot read, or comparing
+        // optionals, pointers or errors, is any bool.
+        const unread = if (equality) switch (a.ty) {
+            .unknown, .optional, .pointer, .error_set => true,
+            else => b.ty == .unknown or b.ty == .optional,
+        } else a.ty == .unknown or b.ty == .unknown;
+        if (unread) return .{ .boolean = .{ .value = try t.anyValue(.bool, try collapsed(t.file.arena, t.text(node))), .negate = false } };
+        if (!equality) return t.mismatch(node, a.ty, b.ty);
         const unequal = tag == .bang_equal;
         if (a.ty == .bool and b.ty == .bool) {
             if (a.operand == .boolean and b.operand == .boolean) return .{ .known = (a.operand.boolean == b.operand.boolean) != unequal };
             return .{ .boolean = .{ .value = try t.sumEquality(a, b, &.{ "false", "true" }), .negate = unequal } };
         }
         if (a.ty == .enumeration and a.ty.coerces(b.ty)) {
+            if (std.meta.eql(a.operand, b.operand)) return .{ .known = !unequal };
             const members = try t.membersOf(a.ty);
-            if (lhs_literal or rhs_literal) {
-                const name = tree.tokenSlice(tree.nodeMainToken(if (lhs_literal) lhs else rhs));
-                return .{ .boolean = .{ .value = try t.isVariant(if (lhs_literal) b else a, members, name), .negate = unequal } };
+            if (t.activeVariant(a.operand) orelse t.activeVariant(b.operand)) |name| {
+                const x = if (t.activeVariant(a.operand) != null) b else a;
+                if (t.variantKnown(x.operand, members, name)) |holds| return .{ .known = holds != unequal };
+                return .{ .boolean = .{ .value = try t.isVariant(x, members, name), .negate = unequal, .tested = .{ .of = x.operand, .name = name } } };
             }
             const variants = try t.c.arena.alloc([]const u8, members.len);
             for (members, variants) |m, *v| v.* = m.name;
@@ -4793,10 +4881,17 @@ const Translation = struct {
         const place = try t.placeOf(v.node);
         const scrutinee = try operandText(t.file.arena, t.source.tree, v.node);
         const variants = try t.membersOf(v.value.ty);
+        if (t.variantKnown(v.value.operand, variants, v.name) == false) return t.runK(fails, motive);
+        const none = try t.noting(fails, v.value.operand, try t.c.arena.dupe([]const u8, &.{v.name}), false);
+        const others = try t.shared(none, variants.len - 1, motive);
         const branches = try t.c.arena.alloc(core.Branch, variants.len);
         for (variants, branches) |variant, *b| {
-            const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = v.value, .variant = variant.name } else null;
-            const k = if (std.mem.eql(u8, variant.name, v.name)) holds else fails;
+            if (t.variantKnown(v.value.operand, variants, variant.name) == false) {
+                b.* = .{ .name = variant.name, .binder = "_", .body = try t.excludedArm(motive) };
+                continue;
+            }
+            const narrow: Narrowing = .{ .place = place, .value = v.value, .variant = variant.name };
+            const k = if (std.mem.eql(u8, variant.name, v.name)) holds else others;
             const name = try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ scrutinee, variant.name });
             b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, null, null) };
         }
@@ -4853,9 +4948,10 @@ const Translation = struct {
 
     fn branchBool(t: *Translation, value: Value, yes: *const K, no: *const K, motive: Term) Error!Term {
         if (value.operand == .boolean) return t.runK(if (value.operand.boolean) yes else no, motive);
+        if (t.activeVariant(value.operand)) |name| return t.runK(if (std.mem.eql(u8, name, "true")) yes else no, motive);
         const branches = try t.c.arena.dupe(core.Branch, &.{
-            .{ .name = "false", .binder = "_", .body = try t.arm(no, motive) },
-            .{ .name = "true", .binder = "_", .body = try t.arm(yes, motive) },
+            .{ .name = "false", .binder = "_", .body = try t.arm(try t.noting(no, value.operand, &.{"false"}, true), motive) },
+            .{ .name = "true", .binder = "_", .body = try t.arm(try t.noting(yes, value.operand, &.{"true"}, true), motive) },
         });
         return t.c.match(.many, try t.ref(value.operand), "_", motive, branches);
     }
@@ -4905,7 +5001,29 @@ const Translation = struct {
                 return t.absurdAt(y.step.s.source.tree.lastToken(y.of.node), motive, "the block never ends", "unreachable", true, null);
             },
             .captured => |c| t.captureBranch(c.node, c.capture, c.err, c.yes, c.no, motive),
+            .named => |n| t.withPayload(n.k, motive, n.value, null, n.capture),
+            .noted => |n| {
+                for (n.names) |name| try t.noteVariant(n.of, name, n.holds);
+                return t.runK(n.k, motive);
+            },
+            .failed => |rest| {
+                const mark = t.binders.items.len;
+                const err: Operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) };
+                return t.close(mark, try t.exitAfter(rest, true, .{ .err = err }));
+            },
+            .given => |v| t.ref(v.operand),
+            .jump => |level| t.c.app(try t.ref(.{ .level = level }), try t.unit()),
         };
+    }
+
+    /// `k` for `count` prongs that each go on with it and know nothing it
+    /// needs: from `max_repeats` up, a function translated once, since the
+    /// code after a prong would be translated once for each otherwise.
+    fn shared(t: *Translation, k: *const K, count: usize, motive: Term) Error!*const K {
+        if (count < max_repeats) return k;
+        const body = try t.c.lambda("_", try t.arm(k, motive));
+        const ty = try t.c.pi(.many, "_", try t.c.recordType(&.{}), motive);
+        return t.kPointer(.{ .jump = try t.bind(.let, .many, "_", try t.c.ann(body, ty)) });
     }
 
     /// Runs `k`, code of the current statement, once for each path of a
@@ -4933,7 +5051,7 @@ const Translation = struct {
     /// expects the type `ty`, if it is given.
     fn splitAt(t: *Translation, node: Node.Index, ty: ?Type, typed: bool, mode: Mode) Error {
         // An expression that joins its paths has no split in it.
-        if (t.joining > 0 or !t.step.exits) {
+        if (t.joining > 0 or t.source.ghost) {
             const main = t.source.tree.nodeMainToken(node);
             return t.unsupportedAt(main, "'{s}' inside an expression", .{t.source.tree.tokenSlice(main)});
         }
@@ -4944,7 +5062,7 @@ const Translation = struct {
 
     /// Records the value of `node`, evaluated in the current statement.
     fn remember(t: *Translation, node: Node.Index, value: Value, typed: bool) Allocator.Error!void {
-        if (!t.step.exits or t.joining > 0) return;
+        if (t.joining > 0) return;
         const memo = try t.c.arena.create(Memo);
         memo.* = .{ .node = node, .value = value, .typed = typed, .next = t.step.memo };
         t.step.memo = memo;
@@ -4952,11 +5070,17 @@ const Translation = struct {
 
     /// The value of `node`, if the current statement evaluated it already.
     fn remembered(t: *Translation, node: Node.Index, typed: bool) ?Value {
+        if (!t.step.again) return null;
         var memo = t.step.memo;
         while (memo) |m| : (memo = m.next) {
             if (m.node == node and m.typed == typed) return m.value;
         }
         return null;
+    }
+
+    /// The payload `value`, which the split `y` unwraps, as its value.
+    fn yieldedAs(t: *Translation, value: Value, y: *const Yield) Error!Value {
+        return if (y.of.ty) |ty| t.wrapped(y.of.node, value, ty, y.of.mode) else value;
     }
 
     /// Goes on after the split `y` with its value.
@@ -4975,6 +5099,7 @@ const Translation = struct {
             } else y.seen.* = value.ty;
         }
         try t.remember(y.of.node, value, y.of.typed);
+        t.step.again = true;
         return t.guard(y.k);
     }
 
@@ -5092,8 +5217,8 @@ const Translation = struct {
     fn evaluateAs(t: *Translation, node: Node.Index, ty: Type, mode: Mode) Error!Value {
         const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
-            .@"if", .if_simple, .@"switch", .switch_comma, .block_two, .block_two_semicolon, .block, .block_semicolon, .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
-                if (t.remembered(node, false)) |value| return t.coerced(node, value, ty, mode);
+            .@"if", .if_simple, .@"switch", .switch_comma, .@"catch", .@"orelse", .block_two, .block_two_semicolon, .block, .block_semicolon, .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
+                if (t.remembered(node, false)) |value| return t.wrapped(node, value, ty, mode);
                 if (splits(tree, node)) return t.splitAt(node, ty, true, mode);
             },
             else => {},
@@ -5171,6 +5296,17 @@ const Translation = struct {
         return .{ .operand = value.operand, .ty = ty, .payload = value.payload, .variant = value.variant };
     }
 
+    /// `value`, the value of `node`, as a value of `ty`, which Zig coerces
+    /// it to or wraps it in.
+    fn wrapped(t: *Translation, node: Node.Index, value: Value, ty: Type, mode: Mode) Error!Value {
+        switch (ty) {
+            .optional => |o| if (value.ty != .optional and value.coerces(o.child.*)) return t.someOf(node, .{ .operand = value.operand, .ty = o.child.* }, ty),
+            .error_union => if (value.ty != .unknown) return t.resultOf(node, value, ty, mode),
+            else => {},
+        }
+        return t.coerced(node, value, ty, mode);
+    }
+
     /// The expression `node`, of type `from`, where Zig expects `to`.
     fn mismatchAs(t: *Translation, node: Node.Index, from: Type, to: Type, mode: Mode) Error {
         return switch (mode) {
@@ -5193,13 +5329,42 @@ const Translation = struct {
             else => payload: {
                 if (declLiteral(tree, node)) break :payload try t.expressionAs(node, child, mode);
                 const value = try t.expression(node);
-                if (value.ty == .optional) return t.coerced(node, value, ty, mode);
-                if (!value.coerces(child)) return t.coerced(node, value, ty, mode);
+                if (value.ty == .optional or !value.coerces(child)) return t.coerced(node, value, ty, mode);
                 break :payload Value{ .operand = value.operand, .ty = child };
             },
         };
+        return t.someOf(node, payload, ty);
+    }
+
+    /// `payload`, the value of `node`, of the child type of the optional
+    /// type `ty`, as a value of `ty`.
+    fn someOf(t: *Translation, node: Node.Index, payload: Value, ty: Type) Error!Value {
+        const child = ty.optional.child.*;
         const some = try t.c.ann(try t.c.inject("some", try t.refineValue(node, payload, child)), try t.coreType(ty));
         return .{ .operand = .{ .level = try t.bind(.let, .many, "_", some) }, .ty = ty, .payload = payload.operand };
+    }
+
+    /// What `x`, a value of the type `ty`, which zct cannot read, holds: any
+    /// value of a type it cannot read either.
+    fn partOf(t: *Translation, x: Node.Index, ty: Type) Error!Value {
+        const source = try collapsed(t.file.arena, t.text(x));
+        return t.anyValue(.{ .unknown = .{ .name = try std.fmt.allocPrint(t.file.arena, "a part of '{s}'", .{ty.name()}), .unit = t.source.unit } }, source);
+    }
+
+    /// `x orelse rhs` or `x catch rhs` (`node`), where `value`, the value of
+    /// `x`, has a type zct cannot read, and `rhs` is a value.
+    fn unreadDefault(t: *Translation, node: Node.Index, x: Node.Index, value: Value, rhs: Node.Index, capture: ?Capture) Error!Value {
+        const part = try t.partOf(x, value.ty);
+        const test_ = try t.anyValue(.bool, try collapsed(t.file.arena, t.text(node)));
+        const default = try t.kPointer(.{ .value = .{ .node = rhs, .ty = part.ty, .mode = .plain } });
+        const named = try t.kPointer(.{ .named = .{ .capture = capture, .value = part, .k = default } });
+        const w = t.writes;
+        t.joining += 1;
+        const term = try t.branchBool(test_, try t.kPointer(.{ .given = part }), named, try t.coreType(part.ty));
+        t.leaveJoin(w);
+        const level = try t.bind(.let, .many, "_", term);
+        try t.afterJoin(w);
+        return .{ .operand = .{ .level = level }, .ty = part.ty };
     }
 
     /// `opt.?`: the payload of `opt`, which must not be null.
@@ -5219,6 +5384,7 @@ const Translation = struct {
         const tree = t.source.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const opt = try t.expression(lhs);
+        if (opt.ty == .unknown) return t.unreadDefault(node, lhs, opt, rhs, null);
         if (opt.ty != .optional) return t.unsupportedAt(tree.nodeMainToken(node), "'orelse' on '{s}'", .{opt.ty.name()});
         const none = try t.kPointer(.{ .value = .{ .node = rhs, .ty = opt.ty.optional.child.*, .mode = .plain } });
         return t.unwrapping(node, opt, none);
@@ -5244,7 +5410,10 @@ const Translation = struct {
         const value = try t.unpack(term, child);
         // With `.?`, the value is the payload: a default may not meet what
         // the callee promises of it.
-        if (opt.promised) |p| if (none.* == .absurd) try t.assumeEnsures(p.post, p.scope, value, p.at);
+        if (none.* == .absurd) {
+            if (opt.promised) |p| try t.assumeEnsures(p.post, p.scope, value, p.at);
+            _ = try t.notePart(opt.operand, .held, .{ .operand = opt.operand, .ty = opt.ty, .payload = value.operand });
+        }
         try t.afterJoin(w);
         return value;
     }
@@ -5258,13 +5427,18 @@ const Translation = struct {
         if (capture) |token| if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
         const mark = t.binders.items.len;
         const opt = try t.expression(x);
+        if (opt.ty == .unknown) {
+            const test_ = try t.anyValue(.bool, try collapsed(t.file.arena, t.text(node)));
+            const held = try t.kPointer(.{ .named = .{ .capture = try t.captureOf(capture, x), .value = try t.partOf(x, opt.ty), .k = some } });
+            return t.close(mark, try t.branchBool(test_, held, none, motive));
+        }
         if (opt.ty != .optional) {
             if (capture) |token| return t.unsupportedAt(token, "capture of '{s}'", .{opt.ty.name()});
             return t.mismatch(node, opt.ty, .{ .optional = .{ .name = "null", .child = &.void } });
         }
         const child = opt.ty.optional.child.*;
         const captured = try t.captureOf(capture, x);
-        const narrow: ?Narrowing = if (try t.placeOf(x)) |place| .{ .place = place, .value = opt } else null;
+        const narrow: Narrowing = .{ .place = try t.placeOf(x), .value = opt };
         if (opt.payload) |p| return t.close(mark, try t.withPayload(some, motive, .{ .operand = p, .ty = child }, null, captured));
         const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.?", .{try operandText(t.file.arena, tree, x)});
         const some_body = try t.armWith(some, motive, child, name, narrow, captured, opt.promised);
@@ -5287,6 +5461,13 @@ const Translation = struct {
             else => null,
         };
         const value = if (unwraps) |c| c.value else try t.expression(x);
+        if (value.ty == .unknown) {
+            const test_ = try t.anyValue(.bool, try collapsed(t.file.arena, t.text(x)));
+            const part = try t.partOf(x, value.ty);
+            const ok = try t.kPointer(.{ .named = .{ .capture = try t.captureOf(capture, x), .value = part, .k = yes } });
+            const failed = try t.kPointer(.{ .named = .{ .capture = try t.captureOf(error_token, x), .value = part, .k = no } });
+            return t.close(mark, try t.branchBool(test_, ok, failed, motive));
+        }
         if (value.ty != .error_union) return t.unsupportedAt(error_token, "capture of '{s}'", .{value.ty.name()});
         const failed = try t.armWith(no, motive, try t.errorSetOf(value.ty), "_", null, try t.captureOf(error_token, x), null);
         const promised: ?Promised = if (unwraps) |c| .{ .post = c.post, .scope = c.scope, .at = t.offset(tree.firstToken(x)) } else null;
@@ -5329,9 +5510,10 @@ const Translation = struct {
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const main = tree.nodeMainToken(node);
         const eu = try t.expression(lhs);
+        const token: ?Ast.TokenIndex = if (tree.tokenTag(main + 1) == .pipe) main + 2 else null;
+        if (eu.ty == .unknown) return t.unreadDefault(node, lhs, eu, rhs, try t.captureOf(token, lhs));
         if (eu.ty != .error_union) return t.unsupportedAt(main, "'catch' on '{s}'", .{eu.ty.name()});
         const payload = eu.ty.error_union.payload.*;
-        const capture: ?Ast.TokenIndex = if (tree.tokenTag(main + 1) == .pipe) main + 2 else null;
         const err = if (tree.nodeTag(rhs) == .unreachable_literal) err: {
             const claim = try std.fmt.allocPrint(t.file.arena, "{s} is not an error", .{try operandText(t.file.arena, tree, lhs)});
             break :err try t.kPointer(.{ .absurd = .{ .token = tree.nodeMainToken(rhs), .claim = claim, .kind = "unreachable", .assumed = false } });
@@ -5339,7 +5521,7 @@ const Translation = struct {
         const motive = try t.refined(payload);
         const w = t.writes;
         t.joining += 1;
-        const err_body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, try t.captureOf(capture, lhs), null);
+        const err_body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, try t.captureOf(token, lhs), null);
         t.leaveJoin(w);
         const branches = try t.c.arena.dupe(core.Branch, &.{
             .{ .name = "err", .binder = "_", .body = err_body },
@@ -5369,15 +5551,29 @@ const Translation = struct {
         };
         const value = if (unwraps) |c| c.value else try t.expression(operand);
         const word = tree.tokenSlice(main);
+        if (tag == .@"try") {
+            if (t.source.ghost) return t.failAt(main, "ghost code cannot return", .{});
+            if (t.return_type != .error_union) return t.unsupportedAt(main, "'try' in a function returning '{s}'", .{t.return_type.name()});
+        }
+        if (value.ty == .unknown) {
+            const test_ = try t.anyValue(.bool, try collapsed(t.file.arena, t.text(e)));
+            const part = try t.partOf(operand, value.ty);
+            const ok = try t.kPointer(.{ .yield = .{ .value = try t.yieldedAs(part, y), .to = y } });
+            if (tag == .@"try") return t.branchBool(test_, ok, try t.kPointer(.{ .failed = t.step.rest }), t.return_motive);
+            const typed = try t.c.arena.create(Yield);
+            typed.* = y.*;
+            if (y.of.ty == null) typed.of.ty = part.ty;
+            const default = try t.kPointer(.{ .arm = .{ .node = tree.nodeData(e).node_and_node[1], .to = typed } });
+            const token: ?Ast.TokenIndex = if (tag == .@"catch" and tree.tokenTag(main + 1) == .pipe) main + 2 else null;
+            return t.branchBool(test_, ok, try t.kPointer(.{ .named = .{ .capture = try t.captureOf(token, operand), .value = part, .k = default } }), t.return_motive);
+        }
         const payload_ty: Type = switch (tag) {
             .@"orelse" => if (value.ty == .optional) value.ty.optional.child.* else return t.unsupportedAt(main, "'orelse' on '{s}'", .{value.ty.name()}),
             else => if (value.ty == .error_union) value.ty.error_union.payload.* else return t.unsupportedAt(main, "'{s}' on '{s}'", .{ word, value.ty.name() }),
         };
-        if (tag == .@"orelse") if (value.payload) |p| return t.yielded(.{ .operand = p, .ty = payload_ty }, y);
+        if (tag == .@"orelse") if (value.payload) |p| return t.yielded(try t.yieldedAs(.{ .operand = p, .ty = payload_ty }, y), y);
         const failed = failed: switch (tag) {
             .@"try" => {
-                if (t.source.ghost) return t.failAt(main, "ghost code cannot return", .{});
-                if (t.return_type != .error_union) return t.unsupportedAt(main, "'try' in a function returning '{s}'", .{t.return_type.name()});
                 const level = try t.bind(.branch, .many, "_", undefined);
                 const body = try t.exitAfter(t.step.rest, true, .{ .err = .{ .level = level } });
                 t.pop();
@@ -5387,7 +5583,7 @@ const Translation = struct {
                 // The right side gives a value of the payload's type.
                 const typed = try t.c.arena.create(Yield);
                 typed.* = y.*;
-                typed.of.ty = payload_ty;
+                if (y.of.ty == null) typed.of.ty = payload_ty;
                 const k = try t.kPointer(.{ .arm = .{ .node = tree.nodeData(e).node_and_node[1], .to = typed } });
                 if (tag == .@"orelse") break :failed try t.arm(k, t.return_motive);
                 const capture: ?Ast.TokenIndex = if (tree.tokenTag(main + 1) == .pipe) main + 2 else null;
@@ -5405,7 +5601,7 @@ const Translation = struct {
         if (tag == .@"orelse") if (try t.placeOf(operand)) |place| {
             try t.narrowTo(place, .{ .operand = value.operand, .ty = value.ty, .payload = payload.operand });
         };
-        const continued = try t.yielded(payload, y);
+        const continued = try t.yielded(try t.yieldedAs(payload, y), y);
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, locals);
         const succeeded = try t.close(inner, continued);
@@ -5449,7 +5645,7 @@ const Translation = struct {
             else => null,
         };
         const value = if (unwraps) |c| c.value else switch (tree.nodeTag(operand)) {
-            .@"if", .if_simple, .@"switch", .switch_comma => try t.expressionAs(operand, ty, mode),
+            .@"if", .if_simple, .@"switch", .switch_comma, .@"catch", .@"orelse" => try t.expressionAs(operand, ty, mode),
             .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(operand, payload_ty, mode),
             else => if (isNull(tree, operand)) try t.expressionAs(operand, payload_ty, mode) else try t.expression(operand),
         };
@@ -5474,8 +5670,12 @@ const Translation = struct {
                 return t.c.match(.many, try t.ref(value.operand), "_", t.return_motive, branches);
             },
             else => {
-                if (!value.coerces(payload_ty)) return t.mismatchAs(operand, value.ty, ty, mode);
-                const payload: Value = .{ .operand = value.operand, .ty = payload_ty, .payload = value.payload };
+                const payload = if (value.coerces(payload_ty))
+                    Value{ .operand = value.operand, .ty = payload_ty, .payload = value.payload }
+                else if (payload_ty == .optional or hasUnknown(value.ty) or hasUnknown(payload_ty))
+                    try t.wrapped(operand, value, payload_ty, mode)
+                else
+                    return t.mismatchAs(operand, value.ty, ty, mode);
                 return t.exitAfter(rest, false, .{ .ok = .{ .token = token, .result = .{ .node = operand, .value = payload } } });
             },
         }
@@ -5501,12 +5701,23 @@ const Translation = struct {
             .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(node, payload_ty, mode),
             else => if (isNull(tree, node) or declLiteral(tree, node)) try t.expressionAs(node, payload_ty, mode) else try t.expression(node),
         };
+        return t.resultOf(node, value, ty, mode);
+    }
+
+    /// `value`, the value of `node`, as a value of the error union type
+    /// `ty`, which Zig wraps it in if it is not one.
+    fn resultOf(t: *Translation, node: Node.Index, value: Value, ty: Type, mode: Mode) Error!Value {
+        const payload_ty = ty.error_union.payload.*;
         const variant: []const u8, const term = switch (value.ty) {
             .error_set => .{ "err", try t.ref(value.operand) },
             .error_union => return t.coerced(node, value, ty, mode),
             else => term: {
-                if (!value.coerces(payload_ty)) return t.mismatchAs(node, value.ty, ty, mode);
-                const payload: Value = .{ .operand = value.operand, .ty = payload_ty, .payload = value.payload };
+                const payload = if (value.coerces(payload_ty))
+                    Value{ .operand = value.operand, .ty = payload_ty, .payload = value.payload }
+                else if (payload_ty == .optional or hasUnknown(value.ty) or hasUnknown(payload_ty))
+                    try t.wrapped(node, value, payload_ty, mode)
+                else
+                    return t.mismatchAs(node, value.ty, ty, mode);
                 break :term .{ "ok", try t.refineValue(node, payload, payload_ty) };
             },
         };
@@ -5525,7 +5736,11 @@ const Translation = struct {
     /// are as before afterwards.
     fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?Narrowing, capture: ?Capture) Error!Term {
         const locals = try t.c.arena.dupe(Local, t.locals.items);
-        if (narrow) |n| try t.narrowTo(n.place, .{ .operand = n.value.operand, .ty = n.value.ty, .payload = payload.operand, .variant = n.variant });
+        if (narrow) |n| {
+            const v: Value = .{ .operand = n.value.operand, .ty = n.value.ty, .payload = payload.operand, .variant = n.variant };
+            if (n.place) |place| try t.narrowTo(place, v);
+            _ = try t.notePart(v.operand, .held, v);
+        }
         if (capture) |c| {
             const name = t.source.tree.tokenSlice(c.token);
             if (!std.mem.eql(u8, name, "_")) try t.locals.append(t.c.arena, .{ .name = name, .value = payload, .mutable = false, .ghost = t.source.ghost, .known = c.known });
@@ -5556,7 +5771,9 @@ const Translation = struct {
         };
         const term = try t.c.match(.many, try t.ref(u.operand), "_", motive, branches);
         try t.nameJoin(term, try collapsed(t.file.arena, t.text(node)));
-        return t.unpack(term, m.ty.*);
+        const payload = try t.unpack(term, m.ty.*);
+        _ = try t.notePart(u.operand, .held, .{ .operand = u.operand, .ty = u.ty, .payload = payload.operand, .variant = name });
+        return payload;
     }
 
     /// Records that `place` holds `value` until its local is assigned.
@@ -5627,7 +5844,7 @@ const Translation = struct {
 
     fn expression(t: *Translation, node: Node.Index) Error!Value {
         if (t.remembered(node, false)) |value| return value;
-        const value = try t.evaluate(node);
+        const value = t.withHeld(try t.evaluate(node));
         try t.remember(node, value, false);
         return value;
     }
@@ -5669,11 +5886,11 @@ const Translation = struct {
                 if (try t.namedContainer(lhs)) |ty| return t.declaredValue(node, ty, name);
                 var target = try t.expression(lhs);
                 // Zig reads a field through a pointer as through `p.*`.
-                if (target.ty == .pointer) target = try t.pointee(target);
+                if (target.ty == .pointer) target = t.withHeld(try t.pointee(target));
                 switch (target.ty) {
                     .structure => |st| {
                         const m = memberNamed(try t.membersOf(target.ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
-                        return t.unpack(try t.c.field(try t.ref(target.operand), name), m.ty.*);
+                        return t.fieldOf(target, name, m.ty.*);
                     },
                     .tagged_union => |u| return t.variantOf(node, target, u),
                     else => {},
@@ -5916,7 +6133,9 @@ const Translation = struct {
         const ty: Type = .{ .enumeration = e };
         _ = memberNamed(try t.membersOf(ty), variant) orelse return t.unsupported(node);
         const injected = try t.c.ann(try t.c.inject(variant, try t.c.record(&.{})), try t.coreType(ty));
-        return .{ .operand = .{ .level = try t.bind(.let, .many, "_", injected) }, .ty = ty };
+        const value: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", injected) }, .ty = ty };
+        try t.noteVariant(value.operand, variant, true);
+        return value;
     }
 
     /// The type of the `if` or `switch` `node` by Zig's peer type
@@ -5932,8 +6151,8 @@ const Translation = struct {
 
     fn joinOf(t: *Translation, node: Node.Index) Error!?Type {
         const tree = t.source.tree;
-        const Prong = struct { node: Node.Index, capture: ?Ast.TokenIndex = null, ty: ?Type = null };
-        var prongs: std.ArrayList(Prong) = .empty;
+        const Typed = struct { node: Node.Index, capture: ?Ast.TokenIndex = null, ty: ?Type = null };
+        var prongs: std.ArrayList(Typed) = .empty;
         switch (tree.nodeTag(node)) {
             .@"if", .if_simple => {
                 const full = tree.fullIf(node).?;
@@ -5950,7 +6169,7 @@ const Translation = struct {
                 var scrutinee: ?Type = null;
                 for (full.ast.cases) |case_node| {
                     const case = tree.fullSwitchCase(case_node).?;
-                    var prong: Prong = .{ .node = case.ast.target_expr, .capture = case.payload_token };
+                    var prong: Typed = .{ .node = case.ast.target_expr, .capture = case.payload_token };
                     if (case.payload_token != null) {
                         if (scrutinee == null) scrutinee = try t.prongType(full.ast.condition);
                         prong.ty = scrutinee;
@@ -5973,7 +6192,7 @@ const Translation = struct {
             };
             const found = try t.prongType(prong.node);
             t.locals.shrinkRetainingCapacity(locals);
-            t.binders.shrinkRetainingCapacity(binders);
+            t.unbind(binders);
             const ty = found orelse continue;
             const j = joined orelse {
                 joined = ty;
@@ -6000,25 +6219,36 @@ const Translation = struct {
         }
         const step = t.step;
         defer t.step = step;
+        // Nothing of this stays but the type: what it wrote is forgotten too.
+        const locals = try t.c.arena.dupe(Local, t.locals.items);
         const binders = t.binders.items.len;
         const obligations = t.obligations.items.len;
+        const escapes = t.escapes.items.len;
         const holes = t.c.holes;
-        const value = while (true) {
-            break t.expression(node) catch |err| switch (err) {
+        const writes = t.writes;
+        defer {
+            t.locals.items.len = locals.len;
+            @memcpy(t.locals.items, locals);
+            t.unbind(binders);
+            t.obligations.shrinkRetainingCapacity(obligations);
+            t.escapes.shrinkRetainingCapacity(@min(escapes, t.escapes.items.len));
+            t.c.holes = holes;
+            t.writes = writes;
+        }
+        while (true) {
+            const value = t.expression(node) catch |err| switch (err) {
                 error.Split => {
                     // Any value of its type will do.
                     const at = t.split;
                     const ty = at.ty orelse try t.splitType(at.node) orelse return null;
                     try t.remember(at.node, try t.anyValue(ty, "_"), at.typed);
+                    t.step.again = true;
                     continue;
                 },
                 else => |e| return e,
             };
-        };
-        t.binders.shrinkRetainingCapacity(binders);
-        t.obligations.shrinkRetainingCapacity(obligations);
-        t.c.holes = holes;
-        return value.ty;
+            return value.ty;
+        }
     }
 
     /// The type of the split `node`, as `prongType` gives it.
@@ -6047,11 +6277,10 @@ const Translation = struct {
         const full = tree.fullSwitch(node).?;
         if (full.label_token) |token| return t.unsupportedAt(token, "labeled switch", .{});
         const cases = try t.c.arena.alloc(Ast.full.SwitchCase, full.ast.cases.len);
-        var default: ?Node.Index = null;
+        var default: ?Ast.full.SwitchCase = null;
         for (full.ast.cases, cases) |case_node, *case| {
             case.* = tree.fullSwitchCase(case_node).?;
-            if (case.inline_token) |token| return t.unsupportedAt(token, "'inline' prong", .{});
-            if (case.ast.values.len == 0) default = case.ast.target_expr;
+            if (case.ast.values.len == 0) default = case.*;
         }
         const motive = switch (arm_mode) {
             .statement, .split => t.return_motive,
@@ -6059,57 +6288,102 @@ const Translation = struct {
         };
         const mark = t.binders.items.len;
         const scrutinee = try t.expression(full.ast.condition);
-        if (scrutinee.ty != .tagged_union) for (cases) |case| {
-            if (case.payload_token) |token| return t.unsupportedAt(token, "capture", .{});
+        for (cases) |case| if (case.payload_token) |token| {
+            if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
+            if (tree.tokenTag(token + 1) == .comma) return t.unsupportedAt(token + 2, "tag capture", .{});
         };
         const term = switch (scrutinee.ty) {
             .tagged_union => try t.switchUnion(full, scrutinee, cases, default, arm_mode, motive),
             .enumeration => term: {
                 const variants = try t.membersOf(scrutinee.ty);
+                const taken = try t.prongsTaken(full, scrutinee, cases, default, variants);
+                const ks = try t.c.arena.alloc(*const K, taken.len);
+                for (taken, ks) |p, *k| k.* = try t.shared(try t.notingProng(try t.prongNaming(p.case, scrutinee, full, arm_mode), scrutinee.operand, p, variants), p.count, motive);
                 const branches = try t.c.arena.alloc(core.Branch, variants.len);
-                for (variants, branches) |v, *b| {
-                    const variant = v.name;
-                    const case = try t.prongFor(cases, variant);
-                    const target = if (case) |c| c.ast.target_expr else default orelse
-                        return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant});
-                    b.* = .{ .name = variant, .binder = "_", .body = try t.arm(try t.prongK(target, arm_mode), motive) };
+                for (variants, branches, 0..) |v, *b, i| {
+                    const k = for (taken, ks) |p, k| {
+                        if (p.takes(i)) break k;
+                    } else {
+                        b.* = .{ .name = v.name, .binder = "_", .body = try t.excludedArm(motive) };
+                        continue;
+                    };
+                    b.* = .{ .name = v.name, .binder = "_", .body = try t.arm(k, motive) };
                 }
                 break :term try t.c.match(.many, try t.ref(scrutinee.operand), "_", motive, branches);
             },
             .bool => term: {
                 const yes = try t.boolProng(cases, true) orelse default orelse return t.unsupported(node);
                 const no = try t.boolProng(cases, false) orelse default orelse return t.unsupported(node);
-                break :term try t.branchBool(scrutinee, try t.prongK(yes, arm_mode), try t.prongK(no, arm_mode), motive);
+                break :term try t.branchBool(scrutinee, try t.prongNaming(yes, scrutinee, full, arm_mode), try t.prongNaming(no, scrutinee, full, arm_mode), motive);
             },
             .int, .comptime_int => try t.switchInt(node, scrutinee, cases, default, arm_mode, motive),
+            .unknown, .error_set => term: {
+                // Any prong may be the one that runs.
+                var k: ?*const K = null;
+                for (cases) |case| {
+                    const value = if (scrutinee.ty == .unknown and case.payload_token != null) try t.partOf(full.ast.condition, scrutinee.ty) else scrutinee;
+                    const target = try t.prongNaming(case, value, full, arm_mode);
+                    k = if (k) |others| try t.kPointer(.{ .cond = .{ .cond = .any_bool, .then = target, .@"else" = others } }) else target;
+                }
+                break :term try t.runK(k orelse return t.unsupported(node), motive);
+            },
             else => return t.unsupportedAt(full.ast.switch_token, "'switch' on '{s}'", .{scrutinee.ty.name()}),
         };
         return t.close(mark, term);
+    }
+
+    /// The prongs of `full`, a `switch` on an enum or union with `variants`,
+    /// and the variants each takes, but for those that `scrutinee` is known
+    /// not to have.
+    fn prongsTaken(t: *Translation, full: Ast.full.Switch, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Ast.full.SwitchCase, variants: []const Type.Member) Error![]const Prong {
+        var list: std.ArrayList(Prong) = .empty;
+        for (variants, 0..) |v, i| {
+            const case = try t.prongFor(cases, v.name) orelse default orelse
+                return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{v.name});
+            if (t.variantKnown(scrutinee.operand, variants, v.name) == false) continue;
+            const p = for (list.items) |*p| {
+                if (p.case.ast.target_expr == case.ast.target_expr) break p;
+            } else p: {
+                const taken = try t.c.arena.alloc(bool, variants.len);
+                @memset(taken, false);
+                try list.append(t.c.arena, .{ .case = case, .variants = taken, .count = 0 });
+                break :p &list.items[list.items.len - 1];
+            };
+            p.variants[i] = true;
+            p.count += 1;
+        }
+        return list.items;
     }
 
     /// A `switch` on a value of the union `u`: each variant goes on with
     /// the prong that names it, or with `else`, where the scrutinee's place,
     /// if it has one, is known to hold that variant, and the capture, if
     /// any, names its payload. A known variant goes on with its prong only.
-    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
+    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Ast.full.SwitchCase, arm_mode: ArmMode, motive: Term) Error!Term {
         const tree = t.source.tree;
-        for (cases) |case| if (case.payload_token) |token| {
-            if (case.ast.values.len == 0) return t.unsupportedAt(token, "capture on 'else'", .{});
-            if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
-            if (tree.tokenTag(token + 1) == .comma) return t.unsupportedAt(token + 2, "tag capture", .{});
-        };
         const place = try t.placeOf(full.ast.condition);
         const source = try operandText(t.file.arena, tree, full.ast.condition);
         const variants = try t.membersOf(scrutinee.ty);
+        const taken = try t.prongsTaken(full, scrutinee, cases, default, variants);
+        const ks = try t.c.arena.alloc(*const K, taken.len);
+        for (taken, ks) |p, *k| {
+            // A prong for named variants captures a payload, and `else` the
+            // union itself.
+            const own = p.case.payload_token != null and p.case.ast.values.len > 0;
+            k.* = if (own) try t.prongK(p.case.ast.target_expr, arm_mode) else try t.prongNaming(p.case, scrutinee, full, arm_mode);
+            if (!own and scrutinee.variant == null) k.* = try t.shared(if (p.count == 1) k.* else try t.notingProng(k.*, scrutinee.operand, p, variants), p.count, motive);
+        }
         const branches = try t.c.arena.alloc(core.Branch, variants.len);
-        for (variants, branches) |variant, *b| {
+        for (variants, branches, 0..) |variant, *b, i| {
             if (scrutinee.variant) |active| if (!std.mem.eql(u8, active, variant.name)) continue;
-            const case = try t.prongFor(cases, variant.name);
-            const target = if (case) |c| c.ast.target_expr else default orelse
-                return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant.name});
-            const capture = try t.captureOf(if (case) |c| c.payload_token else null, full.ast.condition);
-            const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = scrutinee, .variant = variant.name } else null;
-            const k = try t.prongK(target, arm_mode);
+            const case, const k = for (taken, ks) |p, k| {
+                if (p.takes(i)) break .{ p.case, k };
+            } else {
+                b.* = .{ .name = variant.name, .binder = "_", .body = try t.excludedArm(motive) };
+                continue;
+            };
+            const capture = try t.captureOf(if (case.ast.values.len > 0) case.payload_token else null, full.ast.condition);
+            const narrow: Narrowing = .{ .place = place, .value = scrutinee, .variant = variant.name };
             if (scrutinee.variant != null) return t.withPayload(k, motive, .{ .operand = scrutinee.payload.?, .ty = variant.ty.* }, narrow, capture);
             const name = if (capture) |c| tree.tokenSlice(c.token) else try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, variant.name });
             b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, capture, null) };
@@ -6121,26 +6395,27 @@ const Translation = struct {
     /// `else` prong, the last prong is what is left, as Zig checks that the
     /// prongs cover every value. Zig does not check ghost code, so there
     /// the last prong is tested too, and what is left must be impossible.
-    fn switchInt(t: *Translation, node: Node.Index, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
+    fn switchInt(t: *Translation, node: Node.Index, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Ast.full.SwitchCase, arm_mode: ArmMode, motive: Term) Error!Term {
         var tested: std.ArrayList(Ast.full.SwitchCase) = .empty;
         for (cases) |case| {
             if (case.ast.values.len > 0) try tested.append(t.c.arena, case);
         }
         const tree = t.source.tree;
-        var k = if (default) |target| try t.prongK(target, arm_mode) else if (t.source.ghost) try t.kPointer(.{ .absurd = .{
+        const full = tree.fullSwitch(node).?;
+        var k = if (default) |case| try t.prongNaming(case, scrutinee, full, arm_mode) else if (t.source.ghost) try t.kPointer(.{ .absurd = .{
             .token = tree.nodeMainToken(node),
-            .claim = try std.fmt.allocPrint(t.file.arena, "a prong matches {s}", .{t.text(tree.fullSwitch(node).?.ast.condition)}),
+            .claim = try std.fmt.allocPrint(t.file.arena, "a prong matches {s}", .{t.text(full.ast.condition)}),
             .kind = "switch",
             .assumed = false,
             .floor = t.depth(),
-        } }) else try t.prongK((tested.pop() orelse return t.unsupported(node)).ast.target_expr, arm_mode);
+        } }) else try t.prongNaming(tested.pop() orelse return t.unsupported(node), scrutinee, full, arm_mode);
         var i = tested.items.len;
         while (i > 0) {
             i -= 1;
             const case = tested.items[i];
             const conds = try t.c.arena.alloc(Cond, case.ast.values.len);
             for (case.ast.values, conds) |item, *cond| cond.* = try t.itemCond(scrutinee, item);
-            k = try t.kPointer(.{ .cond = .{ .cond = .{ .any = conds }, .then = try t.prongK(case.ast.target_expr, arm_mode), .@"else" = k } });
+            k = try t.kPointer(.{ .cond = .{ .cond = .{ .any = conds }, .then = try t.prongNaming(case, scrutinee, full, arm_mode), .@"else" = k } });
         }
         return t.runK(k, motive);
     }
@@ -6181,18 +6456,26 @@ const Translation = struct {
         return null;
     }
 
-    /// The target of the prong for `value` of a `switch` on a bool.
-    fn boolProng(t: *Translation, cases: []const Ast.full.SwitchCase, value: bool) Error!?Node.Index {
+    /// The prong for `value` of a `switch` on a bool.
+    fn boolProng(t: *Translation, cases: []const Ast.full.SwitchCase, value: bool) Error!?Ast.full.SwitchCase {
         const tree = t.source.tree;
         for (cases) |case| {
             for (case.ast.values) |item| {
                 if (tree.nodeTag(item) != .identifier) return t.unsupported(item);
                 const name = tree.tokenSlice(tree.nodeMainToken(item));
                 const named = if (std.mem.eql(u8, name, "true")) true else if (std.mem.eql(u8, name, "false")) false else return t.unsupported(item);
-                if (named == value) return case.ast.target_expr;
+                if (named == value) return case;
             }
         }
         return null;
+    }
+
+    /// The prong `case` of `full`, whose capture, if it has one, names
+    /// `value`.
+    fn prongNaming(t: *Translation, case: Ast.full.SwitchCase, value: Value, full: Ast.full.Switch, arm_mode: ArmMode) Error!*const K {
+        const k = try t.prongK(case.ast.target_expr, arm_mode);
+        const capture = try t.captureOf(case.payload_token, full.ast.condition) orelse return k;
+        return t.kPointer(.{ .named = .{ .capture = capture, .value = value, .k = k } });
     }
 
     fn prongK(t: *Translation, target: Node.Index, arm_mode: ArmMode) Allocator.Error!*const K {
@@ -7337,22 +7620,28 @@ const Translation = struct {
     /// memory are equal.
     fn element(t: *Translation, node: Node.Index) Error!Value {
         const r = try t.read(node);
-        return t.unpack(r.term, r.elem);
+        const how: Part.How = .{ .element = .{ .version = if (r.base.ty == .slice) try t.versionOf(r.elem) else null, .index = r.index.operand } };
+        return t.partRead(r.base.operand, how) orelse t.notePart(r.base.operand, how, try t.unpack(r.term, r.elem));
     }
 
     /// The version of the memory of the values of type `ty`, which holds
     /// what slices and pointers to them point at, as a term. The memory's
     /// local is made on first use, with a version that no fact mentions.
     fn memoryOf(t: *Translation, ty: Type) Allocator.Error!Term {
+        return t.ref(try t.versionOf(ty));
+    }
+
+    /// The version of the memory of `ty` now.
+    fn versionOf(t: *Translation, ty: Type) Allocator.Error!Operand {
         var i = t.locals.items.len;
         while (i > 0) {
             i -= 1;
             const m = t.locals.items[i].memory orelse continue;
-            if (alike(m, ty)) return t.ref(t.locals.items[i].value.operand);
+            if (alike(m, ty)) return t.locals.items[i].value.operand;
         }
         const version = t.newVersion();
         try t.locals.append(t.c.arena, .{ .name = "(memory)", .value = .{ .operand = .{ .int = version }, .ty = .comptime_int }, .mutable = true, .memory = ty });
-        return t.c.int(version);
+        return .{ .int = version };
     }
 
     /// A number that is used once, as a memory version or an address.
@@ -7422,7 +7711,9 @@ const Translation = struct {
     /// The value that the pointer `p` points at, in memory now.
     fn pointee(t: *Translation, p: Value) Allocator.Error!Value {
         const child = p.ty.pointer.child.*;
-        return t.unpack(try t.call(.load, &.{ try t.refined(child), try t.ref(p.operand), try t.memoryOf(child) }), child);
+        const version = try t.versionOf(child);
+        if (t.partRead(p.operand, .{ .load = version })) |v| return v;
+        return t.notePart(p.operand, .{ .load = version }, try t.unpack(try t.call(.load, &.{ try t.refined(child), try t.ref(p.operand), try t.ref(version) }), child));
     }
 
     /// Whether the assignment to `lhs` writes to memory rather than to a
@@ -7489,9 +7780,10 @@ const Translation = struct {
         }
         const value = if (op) |o| value: {
             // Zig reads the old value before it evaluates `rhs`.
-            var leaf = t.remembered(lhs, false) orelse try t.unpack(old, root_ty);
-            if (t.remembered(lhs, false) == null) for (names.items, structs) |name, st| {
-                leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
+            const leaf = t.remembered(lhs, false) orelse leaf: {
+                var leaf = try t.unpack(old, root_ty);
+                for (names.items, structs) |name, st| leaf = try t.fieldOf(leaf, name, memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
+                break :leaf leaf;
             };
             try t.remember(lhs, leaf, false);
             const operator = tree.tokenSlice(tree.nodeMainToken(node));
@@ -7890,6 +8182,106 @@ const Translation = struct {
         return @intCast(t.binders.items.len);
     }
 
+    /// Drops the binders from `mark` up, and what was read of values there.
+    fn unbind(t: *Translation, mark: usize) void {
+        t.binders.shrinkRetainingCapacity(mark);
+        while (t.parts.items.len > 0 and t.parts.items[t.parts.items.len - 1].depth > mark) _ = t.parts.pop();
+    }
+
+    /// What was read of `of` as `how` says, if it was.
+    fn partRead(t: *Translation, of: Operand, how: Part.How) ?Value {
+        var i = t.parts.items.len;
+        const last = i -| max_parts;
+        while (i > last) {
+            i -= 1;
+            const part = t.parts.items[i];
+            if (std.meta.eql(part.of, of) and part.how.same(how)) return part.value;
+        }
+        return null;
+    }
+
+    /// Records that `of`, read as `how` says, is `value`, for the code under
+    /// the binders in scope now.
+    fn notePart(t: *Translation, of: Operand, how: Part.How, value: Value) Allocator.Error!Value {
+        if (of == .level) try t.parts.append(t.c.arena, .{ .of = of, .how = how, .value = value, .depth = t.binders.items.len });
+        return value;
+    }
+
+    /// `value`, with the payload that a test showed it holds, if one did.
+    fn withHeld(t: *Translation, value: Value) Value {
+        if (value.payload != null or (value.ty != .optional and value.ty != .tagged_union)) return value;
+        const known = t.partRead(value.operand, .held) orelse return value;
+        var v = value;
+        v.payload = known.payload;
+        v.variant = known.variant;
+        return v;
+    }
+
+    /// Records whether the enum, union or bool `of` has the variant `name`,
+    /// for the code under the binders in scope now.
+    fn noteVariant(t: *Translation, of: Operand, name: []const u8, holds: bool) Allocator.Error!void {
+        _ = try t.notePart(of, if (holds) .{ .is = name } else .{ .isnt = name }, undefined);
+    }
+
+    /// Whether `of`, with the variants `members`, has the variant `name`, if
+    /// the tests on this path tell.
+    fn variantKnown(t: *Translation, of: Operand, members: []const Type.Member, name: []const u8) ?bool {
+        const active = t.activeVariant(of) orelse {
+            if (t.partRead(of, .{ .isnt = name }) != null) return false;
+            for (members) |m| {
+                if (!std.mem.eql(u8, m.name, name) and t.partRead(of, .{ .isnt = m.name }) == null) return null;
+            }
+            return true;
+        };
+        return std.mem.eql(u8, active, name);
+    }
+
+    fn activeVariant(t: *Translation, of: Operand) ?[]const u8 {
+        var i = t.parts.items.len;
+        const last = i -| max_parts;
+        while (i > last) {
+            i -= 1;
+            const part = t.parts.items[i];
+            if (std.meta.eql(part.of, of)) switch (part.how) {
+                .is => |name| return name,
+                .held => return part.value.variant orelse continue,
+                else => {},
+            };
+        }
+        return null;
+    }
+
+    /// `k`, where `of` is known to have the variant `name`, or not to have
+    /// any of `names`.
+    fn noting(t: *Translation, k: *const K, of: Operand, names: []const []const u8, holds: bool) Allocator.Error!*const K {
+        if (names.len == 0) return k;
+        return t.kPointer(.{ .noted = .{ .of = of, .names = names, .holds = holds, .k = k } });
+    }
+
+    /// `k`, the prong `p` of a `switch` on `of`, which knows the variants it
+    /// is taken for.
+    fn notingProng(t: *Translation, k: *const K, of: Operand, p: Prong, members: []const Type.Member) Allocator.Error!*const K {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (members, 0..) |m, i| {
+            if (p.takes(i) == (p.count == 1)) try names.append(t.c.arena, m.name);
+        }
+        return t.noting(k, of, names.items, p.count == 1);
+    }
+
+    /// The prong of a variant that the value switched on is known not to have.
+    fn excludedArm(t: *Translation, motive: Term) Allocator.Error!Term {
+        _ = try t.bind(.branch, .many, "_", undefined);
+        const term = try t.absurdAt(t.source.tree.nodeMainToken(t.step.s.node), motive, "the variant is another", "unreachable", true, null);
+        t.pop();
+        return term;
+    }
+
+    /// The field `name` of the struct `s`, of type `ty`.
+    fn fieldOf(t: *Translation, s: Value, name: []const u8, ty: Type) Allocator.Error!Value {
+        if (t.partRead(s.operand, .{ .field = name })) |v| return v;
+        return t.notePart(s.operand, .{ .field = name }, try t.unpack(try t.c.field(try t.ref(s.operand), name), ty));
+    }
+
     /// Adds a binder and returns its level.
     fn bind(t: *Translation, kind: @FieldType(Binder, "kind"), multiplicity: Multiplicity, name: []const u8, term: Term) Allocator.Error!u32 {
         const level = t.depth();
@@ -7899,8 +8291,8 @@ const Translation = struct {
 
     /// Removes the binder of a prong.
     fn pop(t: *Translation) void {
-        const b = t.binders.pop().?;
-        std.debug.assert(b.kind == .branch);
+        std.debug.assert(t.binders.items[t.binders.items.len - 1].kind == .branch);
+        t.unbind(t.binders.items.len - 1);
     }
 
     /// Wraps the `let`s bound since there were `mark` binders around `body`,
@@ -7914,7 +8306,7 @@ const Translation = struct {
             std.debug.assert(b.kind == .let);
             term = try t.c.let(b.multiplicity, b.name, b.term, term);
         }
-        t.binders.shrinkRetainingCapacity(mark);
+        t.unbind(mark);
         return term;
     }
 
