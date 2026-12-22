@@ -1,0 +1,397 @@
+//! Prints what the checker knew about a claim it could not prove as Zig
+//! (diagnostics spec): the facts as comparisons, and a counterexample's
+//! values as assignments. Provisional name.
+//!
+//! A fact is a type the arithmetic procedure reads: `le`, `lt` and
+//! `Eq(Int, a, b)` print as comparisons, a record type as one fact per
+//! field, a sum type as `or`, and a function into `Empty` as the negated
+//! comparison. Any other type says nothing the procedure reads, and prints
+//! nothing.
+//!
+//! An `Int` value prints as the Zig expression it stands for: a variable by
+//! its name, `add`, `sub` and `mul` as operators, `len(T, xs)` as `xs.len`,
+//! a call's result as the call, without the number that tells calls apart
+//! or the proofs, and the value of an `if` or `switch` as its source.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const core = @import("core.zig");
+const normalize = @import("normalize.zig");
+const Core = core.Core;
+const Term = core.Term;
+const Value = normalize.Value;
+
+/// What the values under the binders of a function's term stand for.
+/// Provisional name.
+pub const Names = struct {
+    /// The name of each binder, by level; `_` for one that has none.
+    levels: []const []const u8,
+    /// For each binder, by level, the number of parameters, when it binds a
+    /// function the body calls.
+    arity: []const ?u32,
+    /// The source of each `if` or `switch` that yields a value, by the
+    /// `match` node at its top.
+    joins: *const std.AutoHashMapUnmanaged(Term, []const u8),
+    /// The name of the `const` a call is bound to, by the call's number.
+    calls: *const std.AutoHashMapUnmanaged(u32, []const u8),
+};
+
+/// Each fact of `values`, types under `depth` binders, that says something
+/// about integers, in Zig syntax, in the order given and once each.
+/// Allocated from `arena`.
+pub fn facts(c: *Core, arena: Allocator, depth: u32, names: Names, values: []const *const Value) Allocator.Error![]const []const u8 {
+    var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names };
+    var out: std.ArrayList([]const u8) = .empty;
+    for (values) |v| {
+        const prop = try p.prop(v, true);
+        const parts: []const Prop = switch (prop) {
+            .all => |all| all,
+            else => &.{prop},
+        };
+        for (parts) |part| {
+            const text = try p.render(part, false);
+            for (out.items) |seen| {
+                if (std.mem.eql(u8, seen, text)) break;
+            } else try out.append(arena, text);
+        }
+    }
+    return out.items;
+}
+
+/// The `Int` value `v` as a Zig expression, allocated from `arena`.
+pub fn value(c: *Core, arena: Allocator, depth: u32, names: Names, v: *const Value) Allocator.Error![]const u8 {
+    var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names };
+    var out: Writer.Allocating = .init(arena);
+    p.expr(&out.writer, v, .lowest) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// A proposition in negation normal form: a comparison, or all or any of
+/// several. `all` of none is true, and `any` of none is false.
+const Prop = union(enum) {
+    comparison: []const u8,
+    all: []const Prop,
+    any: []const Prop,
+};
+
+/// How tightly an expression binds, as Zig's operator precedence.
+const Precedence = enum(u8) { lowest, comparison, shift, additive, multiplicative, primary };
+
+const Printer = struct {
+    c: *Core,
+    depth: u32,
+    arena: Allocator,
+    names: Names,
+
+    /// What the type `ty` says, or its negation when `positive` is false.
+    fn prop(p: *Printer, ty: *const Value, positive: bool) Allocator.Error!Prop {
+        if (args(ty, .le, 2)) |a| return p.compare(a[0], if (positive) .le else .gt, a[1]);
+        if (args(ty, .lt, 2)) |a| return p.compare(a[0], if (positive) .lt else .ge, a[1]);
+        if (args(ty, .Eq, 3)) |a| return p.compare(a[1], if (positive) .eq else .ne, a[2]);
+        switch (ty.*) {
+            .record_type => |entries| return p.junction(entries, positive, positive),
+            .sum_type => |entries| return p.junction(entries, positive, !positive),
+            .pi => |f| {
+                const codomain = try normalize.instantiate(p.c, f.codomain, try normalize.variable(p.c, p.depth));
+                if (codomain.* == .sum_type and codomain.sum_type.len == 0) return p.prop(f.domain, !positive);
+            },
+            else => {},
+        }
+        return .{ .all = &.{} };
+    }
+
+    /// All of `entries` when `all`, otherwise any, each as `prop` gives it,
+    /// flattened and simplified.
+    fn junction(p: *Printer, entries: []const normalize.Entry, positive: bool, all: bool) Allocator.Error!Prop {
+        var parts: std.ArrayList(Prop) = .empty;
+        for (entries) |e| {
+            const part = try p.prop(e.value, positive);
+            switch (part) {
+                .all => |inner| if (all) try parts.appendSlice(p.arena, inner) else if (inner.len == 0) return part else try parts.append(p.arena, part),
+                .any => |inner| if (!all) try parts.appendSlice(p.arena, inner) else if (inner.len == 0) return part else try parts.append(p.arena, part),
+                .comparison => try parts.append(p.arena, part),
+            }
+        }
+        if (parts.items.len == 1) return parts.items[0];
+        return if (all) .{ .all = parts.items } else .{ .any = parts.items };
+    }
+
+    const Operator = enum {
+        le,
+        lt,
+        gt,
+        ge,
+        eq,
+        ne,
+
+        fn text(o: Operator) []const u8 {
+            return switch (o) {
+                .le => "<=",
+                .lt => "<",
+                .gt => ">",
+                .ge => ">=",
+                .eq => "==",
+                .ne => "!=",
+            };
+        }
+
+        /// The operator of `b o a`, which says what `a o b` says.
+        fn swapped(o: Operator) Operator {
+            return switch (o) {
+                .le => .ge,
+                .lt => .gt,
+                .gt => .lt,
+                .ge => .le,
+                .eq, .ne => o,
+            };
+        }
+    };
+
+    /// `a o b`, with a literal on the right.
+    fn compare(p: *Printer, a: *const Value, o: Operator, b: *const Value) Allocator.Error!Prop {
+        const left, const op, const right = if (a.* == .int and b.* != .int) .{ b, o.swapped(), a } else .{ a, o, b };
+        var out: Writer.Allocating = .init(p.arena);
+        const w = &out.writer;
+        p.expr(w, left, .shift) catch return error.OutOfMemory;
+        w.print(" {s} ", .{op.text()}) catch return error.OutOfMemory;
+        p.expr(w, right, .shift) catch return error.OutOfMemory;
+        return .{ .comparison = out.written() };
+    }
+
+    /// `prop` as Zig, in parentheses if it is a junction `nested` in another.
+    fn render(p: *Printer, prop_: Prop, nested: bool) Allocator.Error![]const u8 {
+        const parts, const word, const empty = switch (prop_) {
+            .comparison => |text| return text,
+            .all => |parts| .{ parts, " and ", "true" },
+            .any => |parts| .{ parts, " or ", "false" },
+        };
+        if (parts.len == 0) return empty;
+        var out: Writer.Allocating = .init(p.arena);
+        const w = &out.writer;
+        if (nested) w.writeAll("(") catch return error.OutOfMemory;
+        for (parts, 0..) |part, i| {
+            if (i > 0) w.writeAll(word) catch return error.OutOfMemory;
+            w.writeAll(try p.render(part, true)) catch return error.OutOfMemory;
+        }
+        if (nested) w.writeAll(")") catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    /// The value `v` as a Zig expression, in parentheses if it binds less
+    /// tightly than `min`.
+    fn expr(p: *Printer, w: *Writer, v: *const Value, min: Precedence) (Writer.Error || Allocator.Error)!void {
+        switch (v.*) {
+            .int => |n| return w.print("{d}", .{n}),
+            .inject => |i| return if (std.mem.eql(u8, i.name, "true") or std.mem.eql(u8, i.name, "false"))
+                w.writeAll(i.name)
+            else
+                w.print(".{s}", .{i.name}),
+            .neutral => {},
+            else => return w.writeAll("?"),
+        }
+        const n = v.neutral;
+        switch (n.head) {
+            .level => |level| return p.call(w, level, n.spine),
+            .builtin => |b| {
+                if (binary(b)) |op| if (args(v, b, 2)) |a| {
+                    const own: Precedence = switch (b) {
+                        .add, .sub => .additive,
+                        .mul => .multiplicative,
+                        else => .shift,
+                    };
+                    return p.infix(w, a[0], op, a[1], own, min);
+                };
+                if (args(v, .len, 2)) |a| {
+                    try p.expr(w, a[1], .primary);
+                    return w.writeAll(".len");
+                }
+                if (args(v, .value, 3)) |a| return p.expr(w, a[2], min);
+                if (args(v, .fit, 3)) |a| return p.expr(w, a[2], min);
+                if (args(v, .div, 4)) |a| return p.infix(w, a[0], "/", a[1], .multiplicative, min);
+                if (args(v, .floorDiv, 3)) |a| return p.builtinCall(w, "@divFloor", &.{ a[0], a[1] });
+                if (args(v, .divFloor, 2)) |a| return p.builtinCall(w, "@divFloor", &a);
+                if (args(v, .divTrunc, 2)) |a| return p.builtinCall(w, "@divTrunc", &a);
+                if (args(v, .at, 5)) |a| return p.index(w, a[1], a[2]);
+                if (args(v, .atArray, 6)) |a| return p.index(w, a[2], a[3]);
+                if (args(v, .slice, 7)) |a| {
+                    try p.expr(w, a[1], .primary);
+                    try w.writeAll("[");
+                    try p.expr(w, a[2], .lowest);
+                    try w.writeAll("..");
+                    try p.expr(w, a[3], .lowest);
+                    return w.writeAll("]");
+                }
+                return w.print("{t}(?)", .{b});
+            },
+            .field => |f| {
+                try p.expr(w, f.record, .primary);
+                return w.print(".{s}", .{f.name});
+            },
+            .match => |m| {
+                const text = p.names.joins.get(m.closure.term) orelse "the value of an 'if' or 'switch'";
+                return w.print("({s})", .{text});
+            },
+            .hole, .rec => return w.writeAll("?"),
+        }
+    }
+
+    fn infix(p: *Printer, w: *Writer, a: *const Value, op: []const u8, b: *const Value, own: Precedence, min: Precedence) (Writer.Error || Allocator.Error)!void {
+        const wrap = @backingInt(own) < @backingInt(min);
+        if (wrap) try w.writeAll("(");
+        try p.expr(w, a, own);
+        try w.print(" {s} ", .{op});
+        // Zig's operators group to the left, so a right operand of the same
+        // precedence needs parentheses.
+        try p.expr(w, b, @fromBackingInt(@intCast(@backingInt(own) + 1)));
+        if (wrap) try w.writeAll(")");
+    }
+
+    fn builtinCall(p: *Printer, w: *Writer, name: []const u8, operands: []const *const Value) (Writer.Error || Allocator.Error)!void {
+        try w.print("{s}(", .{name});
+        for (operands, 0..) |operand, i| {
+            if (i > 0) try w.writeAll(", ");
+            try p.expr(w, operand, .lowest);
+        }
+        try w.writeAll(")");
+    }
+
+    fn index(p: *Printer, w: *Writer, xs: *const Value, i: *const Value) (Writer.Error || Allocator.Error)!void {
+        try p.expr(w, xs, .primary);
+        try w.writeAll("[");
+        try p.expr(w, i, .lowest);
+        try w.writeAll("]");
+    }
+
+    /// The binder at `level` applied to `spine`: a variable, or a call of a
+    /// function the body calls, by its parameters.
+    fn call(p: *Printer, w: *Writer, level: u32, spine: normalize.Spine) (Writer.Error || Allocator.Error)!void {
+        const name = if (level < p.names.levels.len) p.names.levels[level] else "?";
+        if (spine == null) return w.writeAll(name);
+        var all: std.ArrayList(*const Value) = .empty;
+        var cell = spine;
+        while (cell) |c| : (cell = c.next) try all.append(p.arena, c.value);
+        std.mem.reverse(*const Value, all.items);
+        const arity = if (level < p.names.arity.len) p.names.arity[level] else null;
+        if (arity != null and all.items.len > 0 and all.items[0].* == .int) {
+            const number = std.math.cast(u32, all.items[0].int);
+            if (number) |n| if (p.names.calls.get(n)) |bound| return w.writeAll(bound);
+        }
+        // The number that tells calls apart comes first, and the proofs of
+        // the precondition last.
+        const operands = if (arity) |n| all.items[1..][0..@min(n, all.items.len - 1)] else all.items;
+        try w.print("{s}(", .{name});
+        for (operands, 0..) |operand, i| {
+            if (i > 0) try w.writeAll(", ");
+            try p.expr(w, operand, .lowest);
+        }
+        try w.writeAll(")");
+    }
+};
+
+fn binary(b: core.Builtin) ?[]const u8 {
+    return switch (b) {
+        .add => "+",
+        .sub => "-",
+        .mul => "*",
+        .shl => "<<",
+        .shr => ">>",
+        else => null,
+    };
+}
+
+/// The arguments of `v`, if it is the built-in `b` applied to `n` of them.
+fn args(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const Value {
+    if (v.* != .neutral or v.neutral.head != .builtin or v.neutral.head.builtin != b) return null;
+    var out: [n]*const Value = undefined;
+    var spine = v.neutral.spine;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const cell = spine orelse return null;
+        out[i] = cell.value;
+        spine = cell.next;
+    }
+    if (spine != null) return null;
+    return out;
+}
+
+/// The facts `terms`, under binders named `levels`, as `facts` prints them.
+fn expectFacts(levels: []const []const u8, arity: []const ?u32, terms: []const *const fn (*Core) Allocator.Error!Term, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    var env: normalize.Env = null;
+    for (0..levels.len) |level| env = try normalize.push(&c, env, try normalize.variable(&c, @intCast(level)));
+    var values: std.ArrayList(*const Value) = .empty;
+    for (terms) |t| try values.append(arena.allocator(), try normalize.eval(&c, env, try t(&c)));
+    const joins: std.AutoHashMapUnmanaged(Term, []const u8) = .empty;
+    const calls: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    const names: Names = .{ .levels = levels, .arity = arity, .joins = &joins, .calls = &calls };
+    const got = try facts(&c, arena.allocator(), @intCast(levels.len), names, values.items);
+    try std.testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| try std.testing.expectEqualStrings(e, g);
+}
+
+fn call2(c: *Core, b: core.Builtin, x: Term, y: Term) Allocator.Error!Term {
+    return c.app(try c.app(try c.builtin(b), x), y);
+}
+
+test "a fact prints as a Zig comparison, with the literal on the right" {
+    // Under binders a (level 0) and b (level 1): index 1 is a, index 0 is b.
+    try expectFacts(&.{ "a", "b" }, &.{ null, null }, &.{
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return call2(c, .le, try c.int(0), try call2(c, .sub, try c.variable(1), try call2(c, .add, try c.variable(0), try c.int(1))));
+            }
+        }.f,
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return call2(c, .lt, try call2(c, .mul, try call2(c, .add, try c.variable(1), try c.variable(0)), try c.int(2)), try c.int(256));
+            }
+        }.f,
+    }, &.{ "a - (b + 1) >= 0", "(a + b) * 2 < 256" });
+}
+
+test "a record of facts prints as each fact, a sum as 'or', and a function into Empty as the negation" {
+    try expectFacts(&.{"x"}, &.{null}, &.{
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return c.recordType(&.{
+                    .{ .name = "low", .term = try call2(c, .le, try c.int(0), try c.variable(0)) },
+                    .{ .name = "high", .term = try call2(c, .lt, try c.variable(0), try c.int(10)) },
+                });
+            }
+        }.f,
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return c.pi(.many, "_", try call2(c, .lt, try c.variable(0), try c.int(5)), try c.builtin(.Empty));
+            }
+        }.f,
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return c.sumType(&.{
+                    .{ .name = "false", .term = try call2(c, .lt, try c.variable(0), try c.int(7)) },
+                    .{ .name = "true", .term = try call2(c, .le, try c.int(9), try c.variable(0)) },
+                });
+            }
+        }.f,
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                return c.builtin(.Int);
+            }
+        }.f,
+    }, &.{ "x >= 0", "x < 10", "x >= 5", "x < 7 or x >= 9" });
+}
+
+test "a call prints by its parameters, without its number or proofs" {
+    // f (level 0) takes one parameter; n (level 1) is a parameter.
+    try expectFacts(&.{ "f", "n" }, &.{ 1, null }, &.{
+        struct {
+            fn f(c: *Core) Allocator.Error!Term {
+                const result = try c.app(try c.app(try c.app(try c.variable(1), try c.int(3)), try c.variable(0)), try c.int(0));
+                return call2(c, .le, result, try c.variable(0));
+            }
+        }.f,
+    }, &.{"f(n) <= n"});
+}

@@ -28,7 +28,7 @@ fn expectAccepted(source: []const u8, expected: []const u8) !void {
 /// Checks that `source` is rejected for its holes, and that a context that
 /// collects them records what the checker knew about each, printed as
 /// `expected`, one hole per line: its number, the goal, the facts after
-/// "from" and the values after "with", or "gave up".
+/// "from", the values after "with", and "gave up" when the procedure did.
 fn expectUnfilled(source: []const u8, expected: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -49,10 +49,7 @@ fn expectUnfilled(source: []const u8, expected: []const u8) !void {
         if (n > 0) try w.writeAll("\n");
         try w.print("?{d} ", .{u.hole});
         try printValue(&c, u.depth, u.goal, w);
-        const why = u.why orelse {
-            try w.writeAll(" gave up");
-            continue;
-        };
+        const why = u.why;
         for (why.facts, 0..) |f, i| {
             try w.writeAll(if (i == 0) " from " else ", ");
             try printValue(&c, u.depth, f, w);
@@ -62,6 +59,7 @@ fn expectUnfilled(source: []const u8, expected: []const u8) !void {
             try printValue(&c, u.depth, a.atom, w);
             try w.print(" = {d}", .{a.value});
         }
+        if (u.gave_up) try w.writeAll(" gave up");
     }
     try std.testing.expectEqualStrings(expected, out.written());
 }
@@ -113,5 +111,8 @@ test "a hole that needs more cases than the limit makes the checker give up" {
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
     try std.testing.expectError(error.GaveUp, zct.check.infer(&c, .empty, try zct.syntax.parse(&c, seven)));
-    try expectUnfilled(seven, "?0 le(0, #7) gave up");
+    // The record says which facts it would have used: the seven cases, not
+    // `n`'s type.
+    const case = "union(enum) { zero: le(0, #7), one: le(1, #7) }";
+    try expectUnfilled(seven, std.fmt.comptimePrint("?0 le(0, #7) from {0s}, {0s}, {0s}, {0s}, {0s}, {0s}, {0s} gave up", .{case}));
 }

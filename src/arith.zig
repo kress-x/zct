@@ -57,8 +57,9 @@ pub const Verdict = union(enum) {
 
 /// What the procedure knew about a goal it could not prove. Provisional name.
 pub const Unproven = struct {
-    /// The facts that share an atom with the goal, directly or through other
-    /// facts, in the order they were given.
+    /// The facts that share an atom with the goal, or with the operands of
+    /// a product, quotient or shift in it, directly or through other facts,
+    /// in the order they were given.
     facts: []const *const Value,
     /// The values, when the procedure finds them, that satisfy the facts
     /// and break the goal.
@@ -87,8 +88,9 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     const negated = try p.formula(goal, false);
     const translated = try p.arena.alloc(Formula, facts.len);
     for (facts, translated) |fact, *f| f.* = try p.formula(fact, true);
-    const related = try p.arena.alloc(bool, p.atoms.items.len);
-    @memset(related, false);
+    var related_list: std.ArrayList(bool) = .empty;
+    try related_list.appendNTimes(p.arena, false, p.atoms.items.len);
+    const related = related_list.items;
     const taken = try p.arena.alloc(bool, facts.len);
     @memset(taken, false);
 
@@ -98,10 +100,16 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     mark(negated, related);
     if (std.mem.indexOfScalar(bool, related, true) != null) {
         try connect(p.arena, translated, taken, related, &parts);
-        return switch (try p.decide(parts.items, related, limits)) {
-            .refuted => .proven,
-            .open => |values| unproven(c, facts, taken, values),
+        const values = switch (try p.decide(parts.items, related, limits)) {
+            .refuted => return .proven,
+            .open => |values| values,
         };
+        // The verdict also lists the facts about the operands of a product
+        // in the goal, which the decision does not need, since it treats
+        // the product as an atom of its own.
+        try p.markOperands(&related_list);
+        try connect(p.arena, translated, taken, related_list.items, &parts);
+        return unproven(c, facts, taken, values);
     }
 
     // A goal with no atoms, such as `Empty` on a path that must be
@@ -129,6 +137,39 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     }
     if (gave_up) return error.GaveUp;
     return unproven(c, facts, taken, null);
+}
+
+/// The facts of `facts` that share an atom with `goal`, or with the
+/// operands of a product, quotient or shift in it, directly or through
+/// other facts, in the order given: those `prove` would have listed, for a
+/// note when it gives up. All of them when the goal has no atoms, or when a
+/// fact or the goal does not translate. Allocated from the core's arena.
+pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value) Allocator.Error![]const *const Value {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+    const all = facts;
+    const negated = p.formula(goal, false) catch |err| switch (err) {
+        error.GaveUp => return all,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const translated = try p.arena.alloc(Formula, facts.len);
+    for (facts, translated) |fact, *f| f.* = p.formula(fact, true) catch |err| switch (err) {
+        error.GaveUp => return all,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var marked: std.ArrayList(bool) = .empty;
+    try marked.appendNTimes(p.arena, false, p.atoms.items.len);
+    mark(negated, marked.items);
+    if (std.mem.indexOfScalar(bool, marked.items, true) == null) return all;
+    try p.markOperands(&marked);
+    const taken = try p.arena.alloc(bool, facts.len);
+    @memset(taken, false);
+    var parts: std.ArrayList(Formula) = .empty;
+    try connect(p.arena, translated, taken, marked.items, &parts);
+    var kept: std.ArrayList(*const Value) = .empty;
+    for (facts, taken) |f, t| if (t) try kept.append(c.arena, f);
+    return kept.items;
 }
 
 /// Appends to `parts` each fact of `translated` not yet `taken` that shares
@@ -253,6 +294,29 @@ const Prover = struct {
             return;
         };
         try sum.coefs.append(p.arena, .{ .atom = id, .value = k });
+    }
+
+    /// Marks in `marked` the atoms of the operands of each marked product,
+    /// quotient or shift, and theirs in turn, adding the atoms that are new.
+    /// A product is an atom of its own, which shares no atom with the facts
+    /// about its operands, though those are about the same variables.
+    fn markOperands(p: *Prover, marked: *std.ArrayList(bool)) Allocator.Error!void {
+        var work: std.ArrayList(u32) = .empty;
+        for (marked.items, 0..) |m, i| if (m) try work.append(p.arena, @intCast(i));
+        while (work.pop()) |i| {
+            for (operands(p.atoms.items[i]) orelse continue) |operand| {
+                var sum: Linear = .{};
+                p.linear(&sum, operand, 1) catch |err| switch (err) {
+                    error.GaveUp => continue,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                try marked.appendNTimes(p.arena, false, p.atoms.items.len - marked.items.len);
+                for (sum.coefs.items) |cf| if (!marked.items[cf.atom]) {
+                    marked.items[cf.atom] = true;
+                    try work.append(p.arena, cf.atom);
+                };
+            }
+        }
     }
 
     fn atom(p: *Prover, v: *const Value) Allocator.Error!u32 {
@@ -465,6 +529,17 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 
 /// The `n` arguments of `v` when it is built-in `b`, first argument first.
 /// Well-typed facts and `Int` terms apply `b` to all `n` of them.
+/// The two integers that the product, quotient or shift `v` is computed
+/// from, if it is one.
+fn operands(v: *const Value) ?[2]*const Value {
+    if (builtinArgs(v, .div, 4)) |a| return a[0..2].*;
+    if (builtinArgs(v, .floorDiv, 3)) |a| return a[0..2].*;
+    for ([_]core.Builtin{ .mul, .divTrunc, .divFloor, .shl, .shr }) |b| {
+        if (builtinArgs(v, b, 2)) |a| return a;
+    }
+    return null;
+}
+
 fn builtinArgs(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const Value {
     if (v.* != .neutral or v.neutral.head != .builtin or v.neutral.head.builtin != b) return null;
     var out: [n]*const Value = undefined;

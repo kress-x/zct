@@ -147,8 +147,11 @@ pub const Unfilled = struct {
     /// The hole's type, under `depth` binders.
     goal: *const Value,
     depth: u32,
-    /// What the procedure knew about the goal, or null when it gave up.
-    why: ?arith.Unproven,
+    /// What the procedure knew about the goal. When it gave up, the facts
+    /// related to the goal, and no values.
+    why: arith.Unproven,
+    /// Whether the procedure stopped at a limit before it could decide.
+    gave_up: bool = false,
 };
 
 pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
@@ -314,12 +317,17 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 facts[ctx.depth - 1 - i] = cell.?.value;
                 cell = cell.?.next;
             }
-            const why: ?arith.Unproven = if (arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) |verdict| switch (verdict) {
+            const verdict = arith.prove(c, c.arena, ctx.depth, facts, ty, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.GaveUp => {
+                    const out = ctx.unfilled orelse return error.GaveUp;
+                    const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, facts, ty), .values = null };
+                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .why = why, .gave_up = true });
+                },
+            };
+            const why = switch (verdict) {
                 .proven => return,
                 .unproven => |why| why,
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.GaveUp => if (ctx.unfilled == null) return error.GaveUp else null,
             };
             const out = ctx.unfilled orelse return error.UnfilledHole;
             try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .why = why });

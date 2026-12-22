@@ -61,6 +61,7 @@ const Core = core.Core;
 const Term = core.Term;
 const Multiplicity = core.Multiplicity;
 const check = @import("check.zig");
+const explain = @import("explain.zig");
 const annotations = @import("annotations.zig");
 const Block = annotations.Block;
 const Message = @import("source.zig").Message;
@@ -70,13 +71,14 @@ const Message = @import("source.zig").Message;
 /// prove and each construct it cannot translate. `gpa` backs an arena for
 /// each function, freed when its check ends; the messages are allocated
 /// from `arena`.
-pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Block, messages: *std.ArrayList(Message)) Allocator.Error!void {
+pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Block, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!void {
     const file: File = .{
         .gpa = gpa,
         .arena = arena,
         .tree = tree,
         .blocks = blocks,
         .messages = messages,
+        .summary = summary,
         .file_wide = for (blocks) |block| {
             if (block.file_wide) break true;
         } else false,
@@ -84,12 +86,22 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
     try file.container(tree.rootDecls());
 }
 
+/// What checking one file adds to the summary of a run (diagnostics spec,
+/// "Summary line" and "Trust gaps are named"). Provisional name.
+pub const Summary = struct {
+    /// The functions checked, not counting proofs.
+    checked: u32 = 0,
+    /// One note per trusted function, at its `fn` token.
+    trusted: std.ArrayList(Message) = .empty,
+};
+
 const File = struct {
     gpa: Allocator,
     arena: Allocator,
     tree: Ast,
     blocks: []const Block,
     messages: *std.ArrayList(Message),
+    summary: *Summary,
     /// Whether the file starts with `//@ check`.
     file_wide: bool,
 
@@ -111,7 +123,11 @@ const File = struct {
     /// Checks the function `node`, a member of the container whose members
     /// are `members`, if it is checked.
     fn function(f: File, node: Node.Index, members: []const Node.Index) Allocator.Error!void {
-        if (f.status(node) != .checked) return;
+        switch (f.status(node)) {
+            .checked => {},
+            .trusted => return f.trust(node),
+            .unchecked, .malformed => return,
+        }
         const first = f.tree.firstToken(node);
         const last = f.tree.lastToken(node);
         const start = f.tree.tokenStart(first);
@@ -134,6 +150,7 @@ const File = struct {
             }
         }
         if (proof) return;
+        f.summary.checked += 1;
         var function_arena = std.heap.ArenaAllocator.init(f.gpa);
         defer function_arena.deinit();
         var c: Core = .init(function_arena.allocator());
@@ -142,6 +159,15 @@ const File = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => {},
         };
+    }
+
+    /// Lists the trusted function `node` in the summary.
+    fn trust(f: File, node: Node.Index) Allocator.Error!void {
+        var buffer: [1]Node.Index = undefined;
+        const proto = f.tree.fullFnProto(&buffer, node).?;
+        const name = if (proto.name_token) |token| f.tree.tokenSlice(token) else "?";
+        const text = try std.fmt.allocPrint(f.arena, "'{s}' is trusted: zct does not check its body", .{name});
+        try f.summary.trusted.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
     }
 
     /// Whether the function `node` is checked (annotations spec, "Which
@@ -261,6 +287,12 @@ const File = struct {
         const text = try std.fmt.allocPrint(f.arena, format, args);
         try f.messages.append(f.arena, .{ .kind = .@"error", .offset = offset, .text = text });
     }
+
+    /// Adds a note at `offset`, which follows the error before it.
+    fn note(f: File, offset: usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
+        const text = try std.fmt.allocPrint(f.arena, format, args);
+        try f.messages.append(f.arena, .{ .kind = .note, .offset = offset, .text = text });
+    }
 };
 
 const Status = enum { unchecked, checked, trusted, malformed };
@@ -305,6 +337,29 @@ const Ensures = struct { capture: ?[]const u8, expr: Expr };
 fn nodeText(tree: Ast, node: Node.Index) []const u8 {
     const last = tree.lastToken(node);
     return tree.source[tree.tokenStart(tree.firstToken(node)) .. tree.tokenStart(last) + tree.tokenSlice(last).len];
+}
+
+/// `text` with each run of whitespace made one space, allocated from
+/// `arena`, as where source that spans lines appears in a note.
+fn collapsed(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, word);
+    }
+    return out.items;
+}
+
+/// The wrapping form of the operator that `source` starts with, such as
+/// `+%` for `+` or `*%=` for `*=`, if it has one.
+fn wrappingForm(source: []const u8) ?[]const u8 {
+    const forms = [_][2][]const u8{
+        .{ "+=", "+%=" }, .{ "-=", "-%=" }, .{ "*=", "*%=" },
+        .{ "+", "+%" },   .{ "-", "-%" },   .{ "*", "*%" },
+    };
+    for (forms) |form| if (std.mem.startsWith(u8, source, form[0])) return form[1];
+    return null;
 }
 
 /// The source of `node`, in parentheses unless it is a name, a literal or
@@ -502,6 +557,10 @@ const Obligation = struct {
     /// precondition's `assert` or of a `comptime assert` is: it is never
     /// reported.
     assumed: bool = false,
+    /// For a precondition, the offset of its condition in the callee's
+    /// contract, and the callee's name.
+    origin: ?usize = null,
+    callee: []const u8 = "",
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
@@ -613,6 +672,12 @@ const Translation = struct {
     constants: std.ArrayList(Local) = .empty,
     /// What each hole claims, by hole number.
     obligations: std.ArrayList(Obligation) = .empty,
+    /// The source of each `if` or `switch` that yields a value, by the
+    /// `match` terms of its condition, for the notes of `finish`.
+    joins: std.AutoHashMapUnmanaged(Term, []const u8) = .empty,
+    /// The name of the `const` each call is bound to, by the call's number,
+    /// for a `const` whose value is that call.
+    call_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     contract: Contract = .{},
     params: []const Local = &.{},
     /// Whether an unsupported construct ends the translation without an
@@ -1234,12 +1299,19 @@ const Translation = struct {
                 if (tree.nodeTag(init) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "undefined"))
                     return t.unsupportedAt(tree.nodeMainToken(init), "'undefined'", .{});
                 const mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var;
+                const before = t.calls;
                 const value = if (decl.ast.type_node.unwrap()) |type_node| value: {
                     const ty = try t.typeOf(type_node) orelse return t.unsupportedType(type_node);
                     break :value try t.expressionAs(init, ty, .plain);
                 } else try t.expression(init);
                 if (mutable and value.ty == .comptime_int) return t.unsupportedAt(decl.ast.mut_token, "'var' of type 'comptime_int'", .{});
-                try t.locals.append(t.c.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .value = value, .mutable = mutable, .ghost = ghost });
+                const name = tree.tokenSlice(decl.ast.mut_token + 1);
+                // A call numbers itself after its arguments, so the call the
+                // `const` is bound to is the last one numbered.
+                var buffer: [1]Node.Index = undefined;
+                if (!mutable and t.calls > before and tree.fullCall(&buffer, init) != null)
+                    try t.call_names.put(t.c.arena, t.calls - 1, name);
+                try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = mutable, .ghost = ghost });
                 return null;
             },
             .assign => {
@@ -1537,6 +1609,20 @@ const Translation = struct {
         }
     }
 
+    /// Records `source` as the text of each `match` that `join` makes of a
+    /// condition, keeping the text of an inner join already recorded.
+    fn nameJoin(t: *Translation, join: Term, source: []const u8) Allocator.Error!void {
+        switch (t.c.get(join)) {
+            .let => |n| try t.nameJoin(n.body, source),
+            .match => |n| {
+                const entry = try t.joins.getOrPut(t.c.arena, join);
+                if (!entry.found_existing) entry.value_ptr.* = source;
+                for (n.branches) |b| try t.nameJoin(b.body, source);
+            },
+            else => {},
+        }
+    }
+
     /// `value`, the prong `node` of a join, as a value of type
     /// `refined(ty)`, with a hole that claims its predicate.
     fn refineValue(t: *Translation, node: Node.Index, value: Value, ty: Type) Allocator.Error!Term {
@@ -1556,7 +1642,11 @@ const Translation = struct {
         const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.expressionAs(tree.nodeData(node).node_and_token[0], ty, mode),
-            .@"if", .if_simple, .@"switch", .switch_comma => return t.unpack(try t.joinArm(node, ty, mode), ty),
+            .@"if", .if_simple, .@"switch", .switch_comma => {
+                const join = try t.joinArm(node, ty, mode);
+                try t.nameJoin(join, try collapsed(t.file.arena, t.text(node)));
+                return t.unpack(join, ty);
+            },
             .enum_literal => {
                 if (ty != .enumeration) return t.unsupported(node);
                 return t.enumValue(node, ty.enumeration, tree.tokenSlice(tree.nodeMainToken(node)));
@@ -1882,6 +1972,11 @@ const Translation = struct {
         for (f.contract.pre) |e| {
             const claim = try substitute(t.file.arena, e, f.names, texts);
             term = try t.c.app(term, try t.holeAt(tree.firstToken(node), "{s}", .{claim}, "precondition"));
+            const o = &t.obligations.items[t.obligations.items.len - 1];
+            // Each condition is the argument of `assert(`, two tokens
+            // before it.
+            o.origin = e.offset(e.tree.firstToken(e.node) - 2);
+            o.callee = f.name;
         }
         return t.unpackBy(term, f.ret, f.contract.post, scope);
     }
@@ -2345,17 +2440,57 @@ const Translation = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return t.file.fail(t.file.tree.tokenStart(t.file.tree.nodeMainToken(t.node)), "internal error: the translation does not check: {s}", .{@errorName(err)}),
         };
+        const levels = try t.c.arena.alloc([]const u8, t.binders.items.len);
+        const arity = try t.c.arena.alloc(?u32, t.binders.items.len);
+        for (t.binders.items, levels, arity) |b, *name, *n| {
+            name.* = b.name;
+            n.* = null;
+        }
+        for (t.callees.items) |f| arity[f.level] = @intCast(f.params.len);
+        const names: explain.Names = .{ .levels = levels, .arity = arity, .joins = &t.joins, .calls = &t.call_names };
         var reported: std.StringHashMapUnmanaged(void) = .empty;
         for (unfilled.items) |u| {
             const o = t.obligations.items[u.hole];
             if (o.assumed) continue;
             const key = try std.fmt.allocPrint(t.c.arena, "{d}\x00{s}", .{ o.offset, o.claim });
             if ((try reported.getOrPut(t.c.arena, key)).found_existing) continue;
-            if (u.why == null) {
+            if (u.gave_up) {
                 try t.file.fail(o.offset, "cannot prove {s} ({s}): the arithmetic procedure gave up", .{ o.claim, o.kind });
             } else {
                 try t.file.fail(o.offset, "cannot prove {s} ({s})", .{ o.claim, o.kind });
             }
+            try t.explainHole(o, u, names);
+        }
+    }
+
+    /// The notes after the error for the obligation `o` that the hole `u`
+    /// leaves unproven (diagnostics spec): the known facts, the values that
+    /// break the claim when the procedure found them, where a precondition
+    /// comes from, and last a hint for a common fix.
+    fn explainHole(t: *Translation, o: Obligation, u: check.Unfilled, names: explain.Names) Allocator.Error!void {
+        const arena = t.file.arena;
+        const known = try explain.facts(t.c, arena, u.depth, names, u.why.facts);
+        if (known.len == 0) {
+            try t.file.note(o.offset, "no known facts share a variable with the claim", .{});
+        } else {
+            try t.file.note(o.offset, "known facts: {s}", .{try std.mem.join(arena, ", ", known)});
+        }
+        if (u.why.values) |values| if (values.len > 0) {
+            const parts = try arena.alloc([]const u8, values.len);
+            for (values, parts) |a, *part| {
+                part.* = try std.fmt.allocPrint(arena, "{s} = {d}", .{ try explain.value(t.c, arena, u.depth, names, a.atom), a.value });
+            }
+            try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts)});
+        };
+        if (o.origin) |origin| try t.file.note(origin, "precondition of '{s}' declared here", .{o.callee});
+        if (std.mem.endsWith(u8, o.kind, " overflow")) {
+            if (wrappingForm(t.file.tree.source[o.offset..])) |op| {
+                try t.file.note(o.offset, "to fix: assert a bound at the start of the function, or use '{s}'", .{op});
+            } else {
+                try t.file.note(o.offset, "to fix: assert a bound at the start of the function", .{});
+            }
+        } else if (std.mem.eql(u8, o.kind, "index out of bounds") or std.mem.eql(u8, o.kind, "division by zero") or std.mem.eql(u8, o.kind, "negative dividend")) {
+            try t.file.note(o.offset, "to fix: test 'if ({s})' first, or assert it at the start of the function", .{o.claim});
         }
     }
 
@@ -2376,7 +2511,15 @@ const Translation = struct {
         const main = tree.nodeMainToken(node);
         const tag = tree.nodeTag(node);
         switch (tag) {
-            .call_one, .call_one_comma, .call, .call_comma => return t.unsupportedAt(tree.firstToken(node), "call", .{}),
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const fn_expr = tree.fullCall(&buffer, node).?.ast.fn_expr;
+                if (t.quiet) return error.Unsupported;
+                const at = t.offset(tree.firstToken(node));
+                try t.file.fail(at, "unsupported construct: call to '{s}'", .{t.text(fn_expr)});
+                try t.file.note(at, "to call it from checked code, wrap it in a '//@ trusted' function with a contract", .{});
+                return error.Unsupported;
+            },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return t.unsupportedAt(main, "'{s}'", .{tree.tokenSlice(main)}),
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => return t.unsupportedAt(main, "'{s}' declaration", .{tree.tokenSlice(main)}),
             .while_simple, .while_cont, .@"while" => return t.unsupportedAt(main, "'while' loop", .{}),

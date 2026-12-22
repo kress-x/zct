@@ -29,7 +29,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [x] 3.6 Create the obligations for arithmetic operators, wrapping operators, division and its builtins, shifts, `@intCast`, indexing, slicing, `unreachable`, asserts and `@memcpy`; verify one passing and one failing case per obligation in the contracts spec, and the Branch condition as a fact scenario with `xs[i]` (3.5 verified that fact with `i + 1`, before indexing existed)
 - [x] 3.7 Add contracts: leading asserts and ghost asserts as preconditions, caller obligations, `ensures |r|`, `comptime assert` as a fact, and `trusted`; verify the contracts spec scenarios as cases, and the zig-subset float comparison scenario, which needs `ensures`
 - [x] 3.8 Add ghost code: ghost asserts, `const`, `if` and `switch`, with errors for assigning real variables and for real code using ghost names; verify the ghost code scenarios as cases
-- [ ] 3.9 Add diagnostics: the Zig format, the known-facts note, the counterexample note, fix hints, unsupported-construct errors that name the way around, trust notes and the summary line; verify the diagnostics spec scenarios as cases with exact expected output
+- [x] 3.9 Add diagnostics: the Zig format, the known-facts note, the counterexample note, fix hints, unsupported-construct errors that name the way around, trust notes and the summary line; verify the diagnostics spec scenarios as cases with exact expected output (the weakened-facts scenario and the loop-invariant hint move to 4.1, the unwrap hint to 4.3, and the summary fields and trust notes to the tasks that supply them; see design D5)
 - [ ] 3.10 Add `examples/bugs/` pairs for overflow in an average, division by a value that can be zero, and slicing past the end; verify each buggy file fails at its seeded line, each twin passes, and both compile with `zig test`
 - [ ] 3.11 Add the benchmark generator and `zig build bench` with ReleaseFast, per-phase timing and the one-second budget, with a `-Dbudget-ms` option for testing; verify it passes on klap1-mac and fails with `-Dbudget-ms=1`
 - [ ] 3.12 Add the sample consumer project in `examples/consumer/` depending on zct by path, with `zig build check` and an install step that depends on it; verify `zig build check` and `zig build` fail with a seeded bug and pass without it
@@ -37,31 +37,31 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 
 ## 4. M3: Loops, data, pointers and allocators
 
-- [ ] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case
+- [ ] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case, and the diagnostics spec's weakened-facts scenario and loop-invariant hint (from 3.9)
 - [ ] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says
-- [ ] 4.3 Translate optionals (`.?`, `if (opt) |v|`, `orelse`) and error unions (`try`, `catch`, `ensures` on the success value); verify the unchecked-unwrap case and an `E!T` postcondition case
+- [ ] 4.3 Translate optionals (`.?`, `if (opt) |v|`, `orelse`) and error unions (`try`, `catch`, `ensures` on the success value); verify the unchecked-unwrap case and an `E!T` postcondition case, with the unwrap hint (from 3.9)
 - [ ] 4.4 Translate structs, enums and tagged unions, with `switch` on unions; verify field access and payload capture cases
 - [ ] 4.5 Translate `*T` and `*const T` reads and writes, and slice writes that forget non-unique contents and keep lengths; verify the aliased-write and length-survives scenarios
 - [ ] 4.6 Check generics once per concrete type, with the instantiation note, and list uncalled generics as unchecked; verify the `max(u8, ...)` and `max(i32, ...)` cases
 - [ ] 4.7 Add the standard library contract table from design D5, allocator and container entries included, and the unsupported-call error for anything else; verify the `indexOfScalar` and `std.sort.pdq` cases
-- [ ] 4.8 Treat calls to unchecked functions as any value of their type, count them, and reject calls whose return type needs comptime evaluation; verify the unchecked-callee case and its summary note
+- [ ] 4.8 Treat calls to unchecked functions as any value of their type, count them, and reject calls whose return type needs comptime evaluation; verify the unchecked-callee case and its summary note, with trust notes for unchecked callees and unchecked generics and the summary's unchecked-calls count (from 3.9)
 - [ ] 4.9 Resolve names across files through relative `@import` and `--module`, with unresolved modules giving unchecked calls; verify the cli spec module scenarios
-- [ ] 4.10 Scan unchecked code for calls to checked functions with preconditions and warn, exempting `test` blocks; verify the unchecked-caller and test-caller cases and exit status 0 on warnings only
+- [ ] 4.10 Scan unchecked code for calls to checked functions with preconditions and warn, exempting `test` blocks; verify the unchecked-caller and test-caller cases and exit status 0 on warnings only, and the summary's count of calls from unchecked code (from 3.9)
 - [ ] 4.11 Copy `defer` onto every exit path and `errdefer` onto error paths, in reverse order; verify translation tests for order and for error-only paths
 - [ ] 4.12 Add `examples/bugs/` pairs for an off-by-one loop, an unchecked `.?` and a sum that overflows without its invariant; verify each fails at its seeded line and each twin passes
 - [ ] 4.13 Extend the benchmark templates to loops, data, pointers and allocators, and the README with the new gaps; verify `zig build bench` is still under budget
 
 ## 5. M4: Laws, proofs and ownership
 
-- [ ] 5.1 Add laws: allowed statements, hypotheses and claims; verify the law scenarios, including the error for a real statement in a law
+- [ ] 5.1 Add laws: allowed statements, hypotheses and claims; verify the law scenarios, including the error for a real statement in a law, and the summary's laws-proven count (from 3.9)
 - [ ] 5.2 Unfold total callees one level in laws, lemmas and specs, and keep partial ones opaque; verify `getFirst` needs no proof and the partial-callee case fails
 - [ ] 5.3 Add proof steps: ghost asserts, ghost calls to laws, and ghost `if` and `switch` case splits; verify the using-another-law and case-split scenarios
 - [ ] 5.4 Add induction through recursive ghost calls under `decreases`; verify `countTwo` is proven and a non-decreasing recursive ghost call fails
 - [ ] 5.5 Add lemmas and spec functions, with totality and side-effect checks; verify the spec-function scenarios and that lemmas are checked
 - [ ] 5.6 Make every law in `tests/` and `examples/` called from a `test` block; verify `zig build test` runs them
-- [ ] 5.7 Add the laws digest per design D9, `zct laws` and `--expect-digest`; verify every laws-digest spec scenario, including `zig fmt` and path-order stability
+- [ ] 5.7 Add the laws digest per design D9, `zct laws` and `--expect-digest`; verify every laws-digest spec scenario, including `zig fmt` and path-order stability, and the digest in the summary line (from 3.9)
 - [ ] 5.8 Add the use-counting pass: resources from the table and the `deinit` convention, moves, and `defer` and `errdefer` paths; verify the leak, error-path leak, container, user type, double free, use after free and copy-then-deinit scenarios
-- [ ] 5.9 Infer parameter ownership and returned ownership, solving recursive functions together, and count unchecked and `trusted` callees as ownership gaps; verify the callee-frees and returned-allocation scenarios and the summary count
+- [ ] 5.9 Infer parameter ownership and returned ownership, solving recursive functions together, and count unchecked and `trusted` callees as ownership gaps; verify the callee-frees and returned-allocation scenarios and the summary count, with a trust note per ownership gap and the full "Summary of a run" scenario (from 3.9)
 - [ ] 5.10 Keep facts about other memory across writes through unique allocations; verify the fresh-buffer scenario
 - [ ] 5.11 Add the borrow dataflow pass: loans, shared and mutable borrows, liveness for non-lexical lifetimes, and conflicts with mutating, growing, moving and freeing the owner; verify the two-mutable, shared, list-grows and by-value scenarios, the list-grows case built from `probes/dangling.zig`
 - [ ] 5.12 Reject borrows that outlive a local, and check returned borrows with `borrows(r, p)`; verify the pointer-to-local, ambiguous-source and caller-keeps-source scenarios

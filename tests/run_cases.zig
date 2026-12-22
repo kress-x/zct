@@ -3,7 +3,13 @@
 //! zct must print, without the case's path, such as
 //! `// expect: 2:16: error: expected ';' after statement`; zct must print
 //! those lines in order and nothing else, and exit with status 1 when one is
-//! an error and 0 otherwise.
+//! an error and 0 otherwise. A line that starts with `zct: `, such as the
+//! summary, is not about a place in the case and takes no path.
+//!
+//! Notes and the summary are opt-in, so that a case about one error need
+//! not spell out every note: a case that expects no note is compared
+//! without zct's notes, and one that expects no `zct: ` line without the
+//! summary that ends zct's output.
 //!
 //! A case is a `.zig` file. A case that must not compile, such as one that
 //! does not parse, ends in `.zig.invalid` instead, because `zig build test`
@@ -43,7 +49,7 @@ pub fn main(init: std.process.Init) !u8 {
         const text = try dir.readFileAlloc(io, path, arena, .unlimited);
         const expected = try expectations(arena, path, text);
         const result = try std.process.run(arena, io, .{ .argv = &.{ zct, "check", path }, .cwd = .{ .dir = dir } });
-        if (matches(expected, result.stderr, result.term)) continue;
+        if (matches(expected, try relevant(arena, expected, result.stderr), result.term)) continue;
         failed += 1;
         std.debug.print("case {s}: expected status {d} and:\n", .{ path, expectedStatus(expected) });
         for (expected) |line| std.debug.print("  {s}\n", .{line});
@@ -72,6 +78,8 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 }
 
 const marker = "// expect: ";
+const own = "zct: ";
+const note = ": note: ";
 
 /// The lines zct must print for the case at `path` with source `text`.
 fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.Error![]const []const u8 {
@@ -80,7 +88,8 @@ fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.
     while (it.next()) |line| {
         const trimmed = std.mem.trimStart(u8, line, " \t");
         if (!std.mem.startsWith(u8, trimmed, marker)) continue;
-        try lines.append(arena, try std.mem.concat(arena, u8, &.{ path, ":", trimmed[marker.len..] }));
+        const rest = trimmed[marker.len..];
+        try lines.append(arena, if (std.mem.startsWith(u8, rest, own)) rest else try std.mem.concat(arena, u8, &.{ path, ":", rest }));
     }
     return lines.items;
 }
@@ -88,6 +97,33 @@ fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.
 fn expectedStatus(expected: []const []const u8) u8 {
     for (expected) |line| if (std.mem.indexOf(u8, line, ": error: ") != null) return 1;
     return 0;
+}
+
+/// The lines of `stderr` that a case expecting `expected` is compared
+/// with: without notes unless it expects one, and without the final
+/// `zct: ` line unless it expects one.
+fn relevant(arena: Allocator, expected: []const []const u8, stderr: []const u8) Allocator.Error![]const u8 {
+    const notes = for (expected) |line| {
+        if (std.mem.indexOf(u8, line, note) != null) break true;
+    } else false;
+    const summary = for (expected) |line| {
+        if (std.mem.startsWith(u8, line, own)) break true;
+    } else false;
+    var body = stderr;
+    if (!summary and std.mem.endsWith(u8, body, "\n")) {
+        const start = if (std.mem.lastIndexOfScalar(u8, body[0 .. body.len - 1], '\n')) |i| i + 1 else 0;
+        if (std.mem.startsWith(u8, body[start..], own)) body = body[0..start];
+    }
+    if (notes) return body;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 and it.peek() == null) break;
+        if (std.mem.indexOf(u8, line, note) != null) continue;
+        try out.appendSlice(arena, line);
+        try out.append(arena, '\n');
+    }
+    return out.items;
 }
 
 /// Whether zct printed exactly the `expected` lines and exited with the
@@ -107,11 +143,26 @@ const testing = std.testing;
 test "expectations are the expect comments in order, with the case's path" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const text = "// expect: 1:1: error: a\nconst a = 1; // expect: 9:9: error: not a whole line\n    // expect: 3:5: note: b\n";
+    const text = "// expect: 1:1: error: a\nconst a = 1; // expect: 9:9: error: not a whole line\n    // expect: 3:5: note: b\n// expect: zct: 1 function checked\n";
     const lines = try expectations(arena.allocator(), "x.zig", text);
-    try testing.expectEqual(2, lines.len);
+    try testing.expectEqual(3, lines.len);
     try testing.expectEqualStrings("x.zig:1:1: error: a", lines[0]);
     try testing.expectEqualStrings("x.zig:3:5: note: b", lines[1]);
+    try testing.expectEqualStrings("zct: 1 function checked", lines[2]);
+}
+
+test "a case is compared without notes or the summary unless it expects them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const output = "x.zig:1:1: error: a\nx.zig:2:1: note: b\nzct: 1 function checked\n";
+    try testing.expectEqualStrings("x.zig:1:1: error: a\n", try relevant(a, &.{"x.zig:1:1: error: a"}, output));
+    try testing.expectEqualStrings("x.zig:1:1: error: a\nx.zig:2:1: note: b\n", try relevant(a, &.{"x.zig:2:1: note: b"}, output));
+    try testing.expectEqualStrings("x.zig:1:1: error: a\nzct: 1 function checked\n", try relevant(a, &.{"zct: 1 function checked"}, output));
+    try testing.expectEqualStrings(output, try relevant(a, &.{ "x.zig:2:1: note: b", "zct: 1 function checked" }, output));
+    // Only a final `zct: ` line is the summary.
+    try testing.expectEqualStrings("zct: x\nx.zig:1:1: error: a\n", try relevant(a, &.{}, "zct: x\nx.zig:1:1: error: a\n"));
+    try testing.expectEqualStrings("", try relevant(a, &.{}, "zct: 0 functions checked\n"));
 }
 
 test "a case matches only its exact lines and status" {

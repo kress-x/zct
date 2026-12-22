@@ -46,6 +46,9 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         },
     };
     var status: Status = .ok;
+    var checked: u32 = 0;
+    // The trust notes of every file, printed after all other messages.
+    var trusted: std.ArrayList(struct { path: []const u8, text: []const u8, message: source.Message }) = .empty;
     for (found) |path| {
         const text = cwd.readFileAllocOptions(io, path, arena.allocator(), .unlimited, .of(u8), 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -60,54 +63,81 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             try source.appendParseError(arena.allocator(), tree, 0, text.len, &messages);
         } else {
             const blocks = try annotations.scan(arena.allocator(), tree, &messages);
-            try translate.checkFile(gpa, arena.allocator(), tree, blocks, &messages);
+            var summary: translate.Summary = .{};
+            try translate.checkFile(gpa, arena.allocator(), tree, blocks, &messages, &summary);
             try source.sortByLocation(arena.allocator(), messages.items);
+            checked += summary.checked;
+            for (summary.trusted.items) |message| {
+                try trusted.append(arena.allocator(), .{ .path = path, .text = text, .message = message });
+            }
         }
         for (messages.items) |message| {
             try source.write(stderr, path, text, message);
             if (message.kind == .@"error") status = .errors;
         }
     }
+    for (trusted.items) |t| try source.write(stderr, t.path, t.text, t.message);
+    // The other counts of the diagnostics spec's summary come with the
+    // tasks that add what they count.
+    try stderr.print("zct: {d} function{s} checked, {d} trusted\n", .{ checked, if (checked == 1) "" else "s", trusted.items.len });
     return status;
 }
 
 const testing = std.testing;
 
-fn expectRun(expected: Status, args: []const [:0]const u8, stderr_part: []const u8) !void {
+/// Runs zct with `args` in a directory holding `src/sub/a.zig`, empty,
+/// `bad.zig`, which does not parse, and `trust.zig`, with a checked and a
+/// trusted function. Expects `expected`, and a stderr that is `stderr_part`
+/// when `whole` and holds it otherwise.
+fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_part: []const u8) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "src/sub");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/sub/a.zig", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zig", .data = "const a = ;\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "trust.zig", .data = "//@ check\nfn f(a: u8) u8 {\n    return a + 1;\n}\n//@ trusted\nfn g() void {}\n" });
     var stderr: Io.Writer.Allocating = .init(testing.allocator);
     defer stderr.deinit();
 
     const status = try run(testing.allocator, testing.io, tmp.dir, args, &stderr.writer);
 
     try testing.expectEqual(expected, status);
-    if (stderr_part.len == 0) {
-        try testing.expectEqualStrings("", stderr.written());
+    if (whole) {
+        try testing.expectEqualStrings(stderr_part, stderr.written());
     } else if (std.mem.indexOf(u8, stderr.written(), stderr_part) == null) {
         std.debug.print("stderr lacks '{s}':\n{s}\n", .{ stderr_part, stderr.written() });
         return error.TestExpectedStderr;
     }
 }
 
-test "check on a directory exits 0" {
-    try expectRun(.ok, &.{ "check", "src" }, "");
+test "check on a directory exits 0 and prints only the summary" {
+    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 trusted\n");
 }
 
 test "check on a file that does not parse exits 1 with the parse error" {
-    try expectRun(.errors, &.{ "check", "src", "bad.zig" }, "bad.zig:1:11: error: expected expression, found ';'\n");
+    try expectRun(.errors, &.{ "check", "src", "bad.zig" }, false, "bad.zig:1:11: error: expected expression, found ';'\n");
+}
+
+test "trust notes follow the other messages of every file, and the summary ends the output" {
+    try expectRun(.errors, &.{ "check", "trust.zig", "bad.zig" }, true,
+        \\bad.zig:1:11: error: expected expression, found ';'
+        \\trust.zig:3:14: error: cannot prove a + 1 <= 255 (u8 overflow)
+        \\trust.zig:3:14: note: known facts: a >= 0, a <= 255
+        \\trust.zig:3:14: note: the facts allow a = 255
+        \\trust.zig:3:14: note: to fix: assert a bound at the start of the function, or use '+%'
+        \\trust.zig:6:1: note: 'g' is trusted: zct does not check its body
+        \\zct: 1 function checked, 1 trusted
+        \\
+    );
 }
 
 test "check on a missing path exits 2 and names the path" {
-    try expectRun(.cannot_run, &.{ "check", "src", "missing.zig" }, "'missing.zig'");
+    try expectRun(.cannot_run, &.{ "check", "src", "missing.zig" }, false, "'missing.zig'");
 }
 
 test "bad arguments exit 2 with the usage" {
-    try expectRun(.cannot_run, &.{}, usage);
-    try expectRun(.cannot_run, &.{"check"}, usage);
-    try expectRun(.cannot_run, &.{ "chek", "src" }, usage);
-    try expectRun(.cannot_run, &.{ "check", "--frobnicate", "src" }, "'--frobnicate'");
+    try expectRun(.cannot_run, &.{}, true, usage);
+    try expectRun(.cannot_run, &.{"check"}, true, usage);
+    try expectRun(.cannot_run, &.{ "chek", "src" }, true, usage);
+    try expectRun(.cannot_run, &.{ "check", "--frobnicate", "src" }, false, "'--frobnicate'");
 }
