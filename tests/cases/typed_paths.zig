@@ -25,12 +25,12 @@ fn findUntyped(xs: []const u8, x: u8) ?usize {
 
 //@ check
 fn halfOf(x: u8) u8 {
-    // expect: 33:28: error: cannot prove h + 128 <= 255 (u8 overflow)
-    // expect: 33:28: note: known facts: h >= 0, h <= 255
-    // expect: 33:28: note: the facts allow h = 128
+    // expect: 33:28: error: cannot prove h + 129 <= 255 (u8 overflow)
+    // expect: 33:28: note: known facts: x >= 0, x <= 255, x / 2 >= 0, x / 2 <= x, x / 2 * 2 <= x, x < x / 2 * 2 + 2, x - x / 2 * 2 == 0
+    // expect: 33:28: note: the facts allow x / 2 = 127, x = 254
     // expect: 33:28: note: to fix: assert a bound at the start of the function, or use '+%'
     const half = if (x % 2 == 0) x / 2 else null;
-    if (half) |h| return h + 128;
+    if (half) |h| return h + 129;
     return 0;
 }
 
@@ -161,7 +161,7 @@ test "each function runs on values that do not trap" {
     const expectEqual = std.testing.expectEqual;
     try expectEqual(1, find("ab", 'b'));
     try expectEqual(1, findUntyped("ab", 'b'));
-    try expectEqual(129, halfOf(2));
+    try expectEqual(130, halfOf(2));
     try expectEqual(1, halfOfWrong(2));
     try expectEqual(2, either(null, 2));
     try expectEqual(2, eitherWrong(null, 2));
@@ -175,4 +175,4 @@ test "each function runs on values that do not trap" {
 }
 // expect: 138:1: note: 'isSmall' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 156:9: note: 'digit' has a precondition that zct cannot state, so it does not check it where checked code calls it
-// expect: zct: 15 functions checked, 0 trusted, 3 unchecked calls, 0 calls from unchecked code
+// expect: zct: 15 functions checked, 0 laws proven, 0 trusted, 3 unchecked calls, 0 calls from unchecked code

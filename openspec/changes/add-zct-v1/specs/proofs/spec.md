@@ -21,6 +21,17 @@ A function marked `//@ law` SHALL return `void` and hold only `const` declaratio
 - **WHEN** a function marked `//@ law` contains a `var` declaration or an assignment
 - **THEN** zct reports an error at that statement
 
+### Requirement: Where hypotheses end
+A law's hypotheses SHALL end before its first assert that calls a function other than a spec function or one of the standard library, before its first `const` declaration or ghost code other than an assert, and before its last assert when nothing else would be a claim.
+
+#### Scenario: Assert that calls code
+- **WHEN** a law holds only `assert(xs.len > 0);` and `assert(get(xs, 0) == xs[0]);`
+- **THEN** the first is a hypothesis and the second a claim
+
+#### Scenario: Only comparisons
+- **WHEN** a law holds only `assert(x < 10);` and `assert(x < 20);`
+- **THEN** the first is a hypothesis and the second a claim
+
 ### Requirement: Laws run as tests
 A law SHALL remain an ordinary Zig function, so a `test` block can call it on sample inputs and `zig build test` runs it with Zig's own arithmetic.
 
@@ -29,7 +40,7 @@ A law SHALL remain an ordinary Zig function, so a `test` block can call it on sa
 - **THEN** `zig test` compiles and runs it, and a false claim on those arguments panics at its assert
 
 ### Requirement: Unfolding total callees in claims
-Inside a law, a lemma or a spec, each call to a total checked function SHALL unfold one level, split on its branches. A function SHALL be total when every loop has a `decreases` measure or is a `for` loop over a range or slice, and every recursive call has a `decreases` measure. Partial functions SHALL still be checked for every obligation but SHALL NOT unfold.
+Inside a law, a lemma or a spec, each call to a total checked function SHALL unfold one level, split on its branches. A function SHALL be total when every loop has a `decreases` measure or is a `for` loop over a range or slice, and every recursive call has a `decreases` measure. Partial functions SHALL still be checked for every obligation but SHALL NOT unfold. A total function that changes nothing SHALL also unfold in the conditions and ghost code of ordinary code.
 
 #### Scenario: Claim proven by unfolding
 - **WHEN** a law claims `get(xs, 0) == xs[0]` and `get` returns `xs[i]`

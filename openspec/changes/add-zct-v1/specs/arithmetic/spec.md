@@ -28,6 +28,17 @@ zct SHALL decide obligations over linear integer arithmetic, treating any non-li
 - **WHEN** the facts include `a * b <= 100` and the obligation is `a * b + 1 <= 101`
 - **THEN** zct proves it, treating `a * b` as one atom
 
+### Requirement: Equal arguments give equal results
+zct SHALL treat two reads of a slice or array, or two calls of a function that changes nothing, as the same value when the facts make their arguments equal and no memory they read was written between them.
+
+#### Scenario: Equal indexes
+- **WHEN** the facts are `xs[0] == 7` and `i == 0` and the obligation is `xs[i] == 7`
+- **THEN** zct proves it
+
+#### Scenario: Element of a part of a slice
+- **WHEN** the obligation is `xs[1..][i - 1] == xs[i]`
+- **THEN** zct proves it
+
 ### Requirement: Giving up is an error
 When the procedure stops at its size limit, the obligation SHALL be reported as an error saying the arithmetic procedure gave up, never as a pass.
 

@@ -164,7 +164,7 @@ fn opening(s: []const u8, big: bool) u64 {
 // expect: 103:1: note: 'pairOf' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 126:1: note: 'times' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 137:1: note: 'pairFrom' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 13 functions checked, 1 trusted, 11 unchecked calls, 0 calls from unchecked code
+// expect: zct: 13 functions checked, 0 laws proven, 1 trusted, 11 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const items = [_][]const u8{ "ab", "c" };

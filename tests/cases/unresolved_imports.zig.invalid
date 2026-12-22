@@ -75,10 +75,10 @@ fn field(a: u8) u8 {
     return make().extra.pick(a);
 }
 
-/// Ghost code makes no calls, not even through a module.
+/// Ghost code calls no function without a contract.
 //@ check
 fn ghostly(a: u8) u8 {
-    // expect: 82:23: error: unsupported construct: call in ghost code
+    // expect: 82:23: error: ghost code cannot call 'extra.pick': zct has no contract for it
     //@ const k: u8 = extra.pick(a);
     return a;
 }
@@ -91,4 +91,4 @@ fn ghostly(a: u8) u8 {
 // expect: 75:12: note: 'make' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: 75:12: note: 'make().extra.pick' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: 75:19: note: '@TypeOf(make())' is a type zct cannot read, so it assumes that operations on its values do not trap
-// expect: zct: 9 functions checked, 0 trusted, 10 unchecked calls, 0 calls from unchecked code, 2 unchecked operations
+// expect: zct: 9 functions checked, 0 laws proven, 0 trusted, 10 unchecked calls, 0 calls from unchecked code, 2 unchecked operations

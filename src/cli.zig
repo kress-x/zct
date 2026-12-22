@@ -175,6 +175,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         units.list.items[unit].imports = imports;
     }
     var checked: u32 = 0;
+    var laws: u32 = 0;
     var trusted: u32 = 0;
     var unchecked_calls: u32 = 0;
     var calls_from_unchecked: u32 = 0;
@@ -192,6 +193,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         try translate.checkFile(gpa, arena, &units, unit, &loaded.messages, &summary);
         timing.leave(outer);
         checked += summary.checked;
+        laws += summary.laws;
         trusted += summary.trusted;
         unchecked_calls += summary.unchecked_calls;
         calls_from_unchecked += summary.calls_from_unchecked;
@@ -217,9 +219,11 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     }
     // The other counts of the diagnostics spec's summary come with the
     // tasks that add what they count.
-    try stderr.print("zct: {d} function{s} checked, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code", .{
+    try stderr.print("zct: {d} function{s} checked, {d} law{s} proven, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code", .{
         checked,
         if (checked == 1) "" else "s",
+        laws,
+        if (laws == 1) "" else "s",
         trusted,
         unchecked_calls,
         if (unchecked_calls == 1) "" else "s",
@@ -302,7 +306,7 @@ fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_p
 }
 
 test "check on a directory exits 0 and prints only the summary" {
-    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code\n");
+    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code\n");
 }
 
 test "check on a file that does not parse exits 1 with the parse error" {
@@ -317,7 +321,7 @@ test "trust notes follow the other messages of every file, and the summary ends 
         \\trust.zig:3:14: note: the facts allow a = 255
         \\trust.zig:3:14: note: to fix: assert a bound at the start of the function, or use '+%'
         \\trust.zig:6:1: note: 'g' is trusted: zct does not check its body
-        \\zct: 1 function checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
         \\
     );
 }
@@ -325,7 +329,7 @@ test "trust notes follow the other messages of every file, and the summary ends 
 test "the summary counts a single unchecked call in the singular" {
     try expectRun(.ok, &.{ "check", "once.zig" }, true,
         \\once.zig:1:1: note: 'h' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
         \\
     );
 }
@@ -395,7 +399,7 @@ test "a call through a named module is checked against the callee's precondition
         \\src/main.zig:5:12: error: cannot prove 20 < 10 (precondition)
         \\src/main.zig:5:12: note: no known facts share a variable with the claim
         \\lib/util.zig:6:5: note: precondition of 'small' declared here
-        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
         \\
     );
 }
@@ -412,7 +416,7 @@ test "a relative import resolves from the importing file, each file is read once
     ;
     try expectFiles(&.{ util_zig, .{ "src/a.zig", main_zig }, .{ "src/b.zig", main_zig } }, .ok, &.{ "check", "--module=util=lib/util.zig", "src", "lib" },
         \\lib/util.zig:10:5: note: 'loose' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 3 functions checked, 0 trusted, 2 unchecked calls, 0 calls from unchecked code
+        \\zct: 3 functions checked, 0 laws proven, 0 trusted, 2 unchecked calls, 0 calls from unchecked code
         \\
     );
 }
@@ -452,7 +456,7 @@ test "a call from unchecked code to a checked function with a precondition is a 
         },
     }, .ok, &.{ "check", "--module", "util=lib/util.zig", "src" },
         \\src/main.zig:4:12: warning: call of 'util.small' from unchecked code: zct does not check its precondition here
-        \\zct: 1 function checked, 0 trusted, 0 unchecked calls, 1 call from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 1 call from unchecked code
         \\
     );
 }
@@ -481,7 +485,7 @@ test "one overflow error and two warnings exit with status 1, each message in th
         \\src/main.zig:9:14: note: known facts: a >= 0, a <= 255
         \\src/main.zig:9:14: note: the facts allow a = 255
         \\src/main.zig:9:14: note: to fix: assert a bound at the start of the function, or use '+%'
-        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls, 2 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 2 calls from unchecked code
         \\
     );
 }
@@ -506,7 +510,7 @@ test "an import zct cannot read is an error at each import of it, and calls thro
         \\src/main.zig:2:21: error: cannot read imported file 'lib/dir.zig': IsDir
         \\src/main.zig:3:23: error: cannot read imported file 'lib/dir.zig': IsDir
         \\src/main.zig:7:5: note: 'gone.run' is unchecked: zct cannot resolve @import("gone.zig"), so it assumes only its result's type where checked code calls it
-        \\zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
         \\
     );
 }
@@ -544,7 +548,7 @@ test "facts about a call of another file's function name it by its import" {
         \\src/main.zig:8:25: note: known facts: a >= 0, a <= 255, a < 10, util.bump(a) >= 0, util.bump(a) <= 255, a < util.bump(a)
         \\src/main.zig:8:25: note: the facts allow util.bump(a) = 6, a = 0
         \\src/main.zig:8:25: note: to fix: assert a bound at the start of the function, or use '+%'
-        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
         \\
     );
 }
@@ -577,7 +581,7 @@ test "a struct of another file is read there, and a call of a generic function o
         },
     }, .ok, &.{ "check", "src" },
         \\lib/types.zig:3:5: note: 'same' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 2 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
         \\
     );
 }
@@ -603,10 +607,10 @@ test "without the library's source, a result of an unlisted std function is opaq
         \\
     }};
     const note = "a.zig:4:15: note: 'std.mem.count' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it\n";
-    const summary = "zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code\n";
+    const summary = "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code\n";
     try expectFiles(sources, .ok, &.{ "check", "a.zig" }, note ++ summary);
     try expectFiles(sources, .ok, &.{ "check", "--zig-lib-dir", "nowhere", "a.zig" }, note ++
         "a.zig:5:14: note: '@TypeOf(std.mem.count(u8, xs, \"a\"))' is a type zct cannot read, so it assumes that operations on its values do not trap\n" ++
-        "zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation\n");
+        "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation\n");
     try expectFiles(sources, .cannot_run, &.{ "check", "a.zig", "--zig-lib-dir" }, "zct: error: '--zig-lib-dir' needs <path>\n" ++ usage);
 }

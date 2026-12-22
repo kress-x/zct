@@ -30,8 +30,8 @@ fn untouched(xs: []u8, ys: []u16) void {
 
 fn written(xs: []u8) void {
     // expect: 37:5: error: cannot prove a == first(xs) (assert)
-    // expect: 37:5: note: known facts: a >= 0, a <= 255
-    // expect: 37:5: note: the facts allow first(xs) = 0, a = 1
+    // expect: 37:5: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, a >= 0, a <= 255, xs.len > 0, xs[0] >= 0, xs[0] <= 255, xs[0] == 7
+    // expect: 37:5: note: the facts allow first(xs) = 7, xs.len = 1, xs[0] = 7, a = 0
     const a = first(xs);
     if (xs.len > 0) xs[0] = 7;
     assert(a == first(xs));

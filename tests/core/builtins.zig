@@ -141,6 +141,23 @@ test "two reads of an element in one version are equal, whatever proves their bo
     );
 }
 
+test "a sum is the same value however it is written" {
+    const sums = [_][2][]const u8{
+        .{ "add(1, sub(i, 1))", "i" },
+        .{ "sub(i, i)", "0" },
+        .{ "mul(2, add(i, j))", "add(add(j, i), add(i, j))" },
+        .{ "sub(mul(i, j), j)", "add(mul(i, j), sub(0, j))" },
+    };
+    inline for (sums) |pair| {
+        const ty = "(i: Int) -> (j: Int) -> Eq(Int, sub(add(i, j), j), i) -> Eq(Int, " ++ pair[0] ++ ", " ++ pair[1] ++ ")";
+        try expectAccepted("@as(" ++ ty ++ ", |i| |j| |e| refl(Int, " ++ pair[0] ++ "))", ty);
+    }
+    const wrong = [_][2][]const u8{ .{ "add(1, i)", "i" }, .{ "mul(i, j)", "mul(j, j)" }, .{ "sub(i, j)", "sub(j, i)" } };
+    inline for (wrong) |pair| {
+        try expectRejected("@as((i: Int) -> (j: Int) -> Eq(Int, " ++ pair[0] ++ ", " ++ pair[1] ++ "), |i| |j| refl(Int, " ++ pair[0] ++ "))", error.TypeMismatch);
+    }
+}
+
 test "load reads what a pointer points at, in a version of memory" {
     try expectAccepted("@as((p: Ptr(Int)) -> (m: Int) -> Int, |p| |m| load(Int, p, m))", "Ptr(Int) -> Int -> Int");
     try expectAccepted("@as(Ptr(Int), addr(Int, 3))", "Ptr(Int)");

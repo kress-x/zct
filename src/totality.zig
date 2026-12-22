@@ -621,11 +621,25 @@ fn isThis(tree: Ast, node: Node.Index) bool {
     return tree.nodeTag(node) == .builtin_call_two and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This");
 }
 
+/// The name that the identifier `slice` spells: Zig takes `@"check"` for
+/// `check`, which ghost code writes where a word of zct starts a line.
+/// Provisional name.
+pub fn plainName(slice: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, slice, "@\"") or slice.len < 4) return slice;
+    const name = slice[2 .. slice.len - 1];
+    for (name, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z', '_' => {},
+        '0'...'9' => if (i == 0) return slice,
+        else => return slice,
+    };
+    return name;
+}
+
 /// Appends to `names` those of `node`, such as `std.mem.eql`, whose first
 /// may be an `@import`. False for other code.
 fn dotted(arena: Allocator, tree: Ast, node: Node.Index, names: *std.ArrayList([]const u8)) Allocator.Error!bool {
     switch (tree.nodeTag(node)) {
-        .identifier => try names.append(arena, tree.tokenSlice(tree.nodeMainToken(node))),
+        .identifier => try names.append(arena, plainName(tree.tokenSlice(tree.nodeMainToken(node)))),
         .field_access => {
             const lhs, const name = tree.nodeData(node).node_and_token;
             if (!try dotted(arena, tree, lhs, names)) return false;

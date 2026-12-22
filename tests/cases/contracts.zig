@@ -14,8 +14,8 @@ fn get(xs: []const u8, i: usize) u8 {
 
 /// An assert after a `const` is a claim to prove, not a precondition.
 fn late(xs: []const u8, i: usize) u8 {
-    const j = i;
     // expect: 19:5: error: cannot prove j < xs.len (assert)
+    const j = i;
     assert(j < xs.len);
     return xs[j];
 }
@@ -41,9 +41,9 @@ fn second(xs: []const u8) u8 {
 /// Breaks the postcondition on one path.
 //@ ensures |r| r <= xs.len
 fn tooFar(xs: []const u8, stop: bool) usize {
+    // expect: 47:9: error: cannot prove (xs.len + 1) <= xs.len (postcondition)
     assert(xs.len < 100);
     if (stop) {
-        // expect: 47:9: error: cannot prove (xs.len + 1) <= xs.len (postcondition)
         return xs.len + 1;
     }
     return xs.len;
@@ -88,10 +88,10 @@ fn byteOrZero(xs: []const u8) u8 {
 /// Two calls are two values, even with the same arguments: here the
 /// second call sees the write between them.
 fn twoCalls(xs: []u8) void {
+    // expect: 95:5: error: cannot prove a == b (assert)
     const a = byteOrZero(xs);
     if (xs.len > 0) xs[0] = a +% 1;
     const b = byteOrZero(xs);
-    // expect: 95:5: error: cannot prove a == b (assert)
     assert(a == b);
 }
 
@@ -107,8 +107,8 @@ fn isAscii(c: u8) bool {
     return c < 128;
 }
 
-/// A precondition zct cannot state, because it calls a function: calls of
-/// it count as unchecked.
+/// A precondition that calls a function, which unfolds where a caller must
+/// prove it.
 fn asciiOnly(c: u8) u8 {
     assert(isAscii(c));
     return c;
@@ -118,10 +118,15 @@ fn callsAsciiOnly() u8 {
     return asciiOnly('a');
 }
 
+fn callsAsciiOnlyOfAny(c: u8) u8 {
+    // expect: 123:12: error: cannot prove isAscii(c) (precondition)
+    return asciiOnly(c);
+}
+
 /// Floats are opaque, so zct cannot prove anything about their values.
 //@ ensures |r| r == a + b
 fn fsum(a: f64, b: f64) f64 {
-    // expect: 125:5: error: cannot prove (a + b) == a + b (postcondition)
+    // expect: 130:5: error: cannot prove (a + b) == a + b (postcondition)
     return a + b;
 }
 

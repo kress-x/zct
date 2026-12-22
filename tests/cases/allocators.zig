@@ -185,7 +185,7 @@ fn undeclared(gpa: Allocator) !void {
     list.deinit(gpa);
 }
 // expect: 184:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: zct: 19 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+// expect: zct: 19 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);

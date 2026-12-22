@@ -252,6 +252,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, me
     // Checking an instance may queue more, after it.
     var i: usize = 0;
     while (i < instances.items.len) : (i += 1) try file.instance(i);
+    try file.lawsProven();
     try file.uncalled();
     try file.uncheckedCallees();
     try file.uncheckedOperations();
@@ -434,6 +435,8 @@ const Gap = union(enum) {
 /// What checking one file adds to the summary of a run (diagnostics spec,
 /// "Summary line" and "Trust gaps are named"). Provisional name.
 pub const Summary = struct {
+    /// The laws that zct proved.
+    laws: u32 = 0,
     /// The functions checked, not counting proofs. A generic function
     /// counts once, however many of its instances are checked.
     checked: u32 = 0,
@@ -1114,34 +1117,72 @@ const File = struct {
         const last = f.tree.lastToken(node);
         const start = f.tree.tokenStart(first);
         const end = f.tree.tokenStart(last) + f.tree.tokenSlice(last).len;
-        // The words that change how a function is checked come in later
-        // tasks; until then each is an error, and a proof's body is not
-        // checked as code.
-        var proof = false;
-        for (f.blocks) |block| {
-            if (block.token != first) continue;
-            const word = block.word orelse continue;
-            switch (word) {
-                .check, .ensures, .decreases => {},
-                .trusted, .invariant => unreachable,
-                .law, .lemma, .spec => {
-                    try f.fail(wordOffset(f.tree.source, block.start), "unsupported construct: '{t}'", .{word});
-                    proof = true;
-                },
-            }
-        }
-        if (proof) return;
-        if (count) f.summary.checked += 1;
+        const kind = f.functions[index].kind;
+        if (kind.proof()) {
+            if (!try f.proofShape(node, kind)) return;
+        } else if (count) f.summary.checked += 1;
+        const messages = f.messages.items.len;
+        var buffer: [1]Node.Index = undefined;
         var function_arena = std.heap.ArenaAllocator.init(f.gpa);
         defer function_arena.deinit();
         var c: Core = .init(function_arena.allocator());
-        var t: Translation = .{ .file = f, .c = &c, .index = index, .node = node, .container = f.functions[index].container, .start = start, .end = end };
+        var t: Translation = .{ .file = f, .c = &c, .index = index, .root = f.index, .kind = f.functions[index].kind, .node = node, .container = f.functions[index].container, .start = start, .end = end };
         try t.bindings.appendSlice(c.arena, bindings);
         t.run() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Split => unreachable,
             error.Unsupported => {},
         };
+        if (kind != .spec or f.messages.items.len > messages) return;
+        const token = f.tree.fullFnProto(&buffer, node).?.ast.fn_token;
+        const name = f.functions[index].name;
+        if (!f.functions[index].ends) {
+            try f.fail(f.tree.tokenStart(token), "cannot prove the spec function '{s}' ends: each loop and recursion in it, and in what it calls, needs a 'decreases'", .{name});
+        } else if (!f.functions[index].pure) {
+            try f.fail(f.tree.tokenStart(token), "the spec function '{s}' may have side effects, or give two calls two results", .{name});
+        }
+    }
+
+    /// Whether the law or lemma `node` returns `void` and holds only what one
+    /// may: `const` declarations, `assert` calls and ghost code. Reports the
+    /// first other statement. Provisional name.
+    fn proofShape(f: File, node: Node.Index, kind: totality.Kind) Allocator.Error!bool {
+        const tree = f.tree;
+        var proto_buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, node).?;
+        const ret = proto.ast.return_type.unwrap().?;
+        if (!std.mem.eql(u8, nodeText(tree, ret), "void")) {
+            try f.fail(tree.tokenStart(tree.firstToken(ret)), "a {t} returns 'void'", .{kind});
+            return false;
+        }
+        var buffer: [2]Node.Index = undefined;
+        for (tree.blockStatements(&buffer, tree.nodeData(node).node_and_node[1]).?) |statement| {
+            const first = tree.firstToken(statement);
+            if (tree.fullVarDecl(statement) != null) {
+                if (tree.tokenTag(first) == .keyword_const) continue;
+            } else if (try f.assertCondition(tree, statement) != null) continue;
+            try f.fail(tree.tokenStart(first), "a {t} holds only 'const' declarations, 'assert' calls and ghost code", .{kind});
+            return false;
+        }
+        return true;
+    }
+
+    /// Counts in the summary each law that zct proved: one without an error
+    /// in it, which checked code calls if it is generic.
+    fn lawsProven(f: File) Allocator.Error!void {
+        const tree = f.tree;
+        for (f.functions) |function_| {
+            if (function_.kind != .law or !f.checks(function_.node)) continue;
+            const first = tree.firstToken(function_.node);
+            var start: usize = tree.tokenStart(first);
+            for (f.blocks) |block| if (block.token == first) {
+                start = @min(start, block.start);
+            };
+            const end = tree.tokenStart(tree.lastToken(function_.node));
+            for (f.messages.items) |m| {
+                if (m.kind == .@"error" and m.unit == null and start <= m.offset and m.offset <= end) break;
+            } else f.summary.laws += 1;
+        }
     }
 
     /// Lists the trusted functions of the file that have no body, such as
@@ -1187,7 +1228,8 @@ const File = struct {
     /// The contract of the function `node`, allocated from `arena`
     /// (contracts spec): its `ensures` lines, and the `assert` calls and
     /// ghost `//@ assert(P);` lines at the start of its body, before any
-    /// other statement or ghost code.
+    /// other statement or ghost code. The precondition of a law or lemma is
+    /// its hypotheses (`hypotheses`).
     fn contract(f: File, arena: Allocator, node: Node.Index) Allocator.Error!Contract {
         const tree = f.tree;
         const unit = f.index;
@@ -1204,6 +1246,14 @@ const File = struct {
         if (tree.nodeTag(node) != .fn_decl) return .{ .post = post.items };
         const body = tree.nodeData(node).node_and_node[1];
         var buffer: [2]Node.Index = undefined;
+        if (totality.kindOf(tree, f.blocks, node).proof()) {
+            const count = try f.hypotheses(node);
+            for (tree.blockStatements(&buffer, body).?[0..count]) |statement| {
+                try pre.append(arena, .{ .tree = tree, .base = 0, .node = (try f.assertCondition(tree, statement)).?, .unit = unit });
+                try asserts.append(arena, statement);
+            }
+            return .{ .pre = pre.items, .post = post.items, .asserts = asserts.items };
+        }
         for (tree.blockStatements(&buffer, body).?) |statement| {
             if (!try f.ghostAsserts(arena, tree.firstToken(statement), &pre, &ghost)) break;
             const cond = try f.assertCondition(tree, statement) orelse break;
@@ -1213,6 +1263,50 @@ const File = struct {
             _ = try f.ghostAsserts(arena, tree.lastToken(body), &pre, &ghost);
         }
         return .{ .pre = pre.items, .post = post.items, .asserts = asserts.items, .ghost = ghost.items };
+    }
+
+    /// How many of the first statements of the law or lemma `node` are its
+    /// hypotheses: the asserts before any other statement or ghost code
+    /// and before the first whose condition calls a function that is no
+    /// spec, which is what the law is about. A law that has nothing else
+    /// claims its last assert. Provisional name.
+    fn hypotheses(f: File, node: Node.Index) Allocator.Error!usize {
+        const tree = f.tree;
+        const body = tree.nodeData(node).node_and_node[1];
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, body).?;
+        for (statements, 0..) |statement, i| {
+            for (f.blocks) |block| if (block.token == tree.firstToken(statement)) return i;
+            const cond = try f.assertCondition(tree, statement) orelse return i;
+            if (try f.callsCode(cond)) return i;
+        }
+        for (f.blocks) |block| if (block.token == tree.lastToken(body)) return statements.len;
+        return statements.len -| 1;
+    }
+
+    /// Whether the condition `node` calls a function that is neither a spec
+    /// nor one of the standard library. Provisional name.
+    fn callsCode(f: File, node: Node.Index) Allocator.Error!bool {
+        const tree = f.tree;
+        for (tree.firstToken(node) + 1..tree.lastToken(node) + 1) |i| {
+            const paren: Ast.TokenIndex = @intCast(i);
+            if (tree.tokenTag(paren) != .l_paren or tree.tokenTag(paren - 1) != .identifier) continue;
+            const token = paren - 1;
+            if (try f.stdCallee(f.arena, tree, token, &.{}) != null) continue;
+            const name = tree.tokenSlice(token);
+            const unit = f.unitAt(f.index);
+            if (tree.tokenTag(token - 1) != .period) {
+                const member = memberAt(tree, unit.containers, token, name) orelse return true;
+                if (totality.kindOf(tree, f.blocks, member.decl) != .spec) return true;
+                continue;
+            }
+            if (tree.tokenTag(token - 2) != .identifier or tree.tokenTag(token - 3) == .period) return true;
+            const import = f.importOf(tree.tokenSlice(token - 2)) orelse return true;
+            const u = import.unit orelse return true;
+            const decl = f.unitFunction(u, name) orelse return true;
+            if (totality.kindOf(f.unitAt(u).tree, f.unitAt(u).blocks, decl) != .spec) return true;
+        }
+        return false;
     }
 
     /// Appends to `pre` the conditions of the ghost blocks that annotate
@@ -1956,8 +2050,12 @@ const Value = struct {
     /// known, that variant's payload.
     payload: ?Operand = null,
     /// For a union, the active variant, if it is known. For an optional,
-    /// `none` if it is `null` itself.
+    /// `none` if it is `null` itself. For an error union that an unfolded
+    /// call returned, `ok` or `err`, and `payload` is what it holds.
     variant: ?[]const u8 = null,
+    /// Whether it is an integer that ghost code or a law computes exactly,
+    /// which may be out of the range of every type. Provisional name.
+    exact: bool = false,
     /// For the result of a call that is an optional or an error union, what
     /// the callee promises of its payload.
     promised: ?*const Promised = null,
@@ -1966,6 +2064,7 @@ const Value = struct {
     /// integer Zig knows at compile time, such as an array's length, by
     /// its value.
     fn coerces(v: Value, to: Type) bool {
+        if (v.exact and to == .int) return false;
         if (v.operand == .int and to == .int) return to.int.min <= v.operand.int and v.operand.int <= to.int.max;
         return v.ty.coerces(to);
     }
@@ -2164,14 +2263,21 @@ const Callee = struct {
     /// calls on the same arguments in the same memory may differ.
     /// Provisional name.
     reads: ?[]const Type,
-    /// The callee's index in `File.functions`.
-    function: ?u32,
-    /// For a function that zct does not check and that is not in
-    /// `File.functions`, the function.
-    unchecked: ?Unchecked,
-    /// Whether its precondition has an assert that zct cannot state, and so
-    /// does not check at the call. Provisional name.
-    unstated: bool,
+    kind: totality.Kind,
+    status: Status,
+    /// Whether zct checks the callee, or trusts it, so that its
+    /// postcondition holds. Provisional name.
+    held: bool,
+    /// Whether each call of it ends. Provisional name.
+    ends: bool,
+    /// Whether a call of it may unfold: zct checks it, it is total, and no
+    /// attempt to translate its body in place failed. Provisional name.
+    unfoldable: bool,
+    /// The conditions of its contract that are no propositions, as those
+    /// that call functions are, and so are evaluated where the callee is
+    /// called. Provisional names.
+    unstated_pre: []const Expr,
+    unstated_post: []const Ensures,
 
     /// How many arguments come before those of its parameters.
     fn leading(f: Callee) u32 {
@@ -2229,7 +2335,81 @@ const Named = union(enum) { std: []const u8, declared: Declared };
 const NamedType = struct { ty: Type, term: Term, members: ?[]const Type.Member = null };
 
 /// A statement, and the tree it comes from. Provisional name.
-const Statement = struct { node: Node.Index, source: *const Source };
+const Statement = struct {
+    node: Node.Index,
+    source: *const Source,
+    /// What the statement is: one of a body, or, where `node` is a
+    /// condition, a fact or a claim. Provisional name.
+    role: union(enum) { own, holds, claims: *const Claimed } = .own,
+};
+
+/// How a claim that is a statement is reported: at `token` of the code that
+/// makes it, which may call the function whose condition it is.
+/// Provisional name.
+const Claimed = struct {
+    token: Ast.TokenIndex,
+    claim: []const u8,
+    kind: []const u8,
+    /// The condition in the callee's contract.
+    origin: ?Expr = null,
+    callee: []const u8 = "",
+};
+
+/// The fields of a `Translation` that say which code it translates: those of
+/// the function being checked, or of one that it visits. Provisional name.
+const Context = struct {
+    file: File,
+    kind: totality.Kind,
+    index: u32,
+    node: Node.Index,
+    container: []const Node.Index,
+    start: usize,
+    end: usize,
+    fn_token: Ast.TokenIndex,
+    return_type: Type,
+    contract: Contract,
+    unstated_post: []const Ensures,
+    params: []const Local,
+    measure: ?Expr,
+    bindings: std.ArrayList(TypeBinding),
+    quiet: bool,
+    real: *const Source,
+    source: *const Source,
+    loops: u32,
+    step: Step,
+    base: usize,
+    visit: ?*const Visit,
+
+    fn of(t: *const Translation) Context {
+        var c: Context = undefined;
+        inline for (@typeInfo(Context).@"struct".field_names) |name| @field(c, name) = @field(t, name);
+        return c;
+    }
+
+    fn enter(c: Context, t: *Translation) void {
+        inline for (@typeInfo(Context).@"struct".field_names) |name| @field(t, name) = @field(c, name);
+    }
+};
+
+/// A stay in the code of a callee, as part of the code `from` that calls it:
+/// its body, which gives `call` its value, or conditions of its contract,
+/// after which the caller goes on with `k`. What the callee's own check
+/// proves is assumed here. `depth` counts the visits around it.
+/// Provisional name.
+const Visit = struct {
+    from: *const Context,
+    depth: u32,
+    to: union(enum) { k: *const K, call: *const Unfolding },
+};
+
+/// The call that the split `y` is at, `whole` its value as a term that calls
+/// the callee, and `versions` those of the memory that the callee reads,
+/// while a visit unfolds it. Provisional name.
+const Unfolding = struct { y: *const Yield, args: Arguments, versions: []const Operand, whole: Value };
+
+/// The value that unfolding gave an earlier call on this path, under the
+/// first `depth` binders. Provisional name.
+const Unfolded = struct { call: *const Unfolding, value: Value, depth: usize };
 
 /// Statements left to translate: those of a block, then those after it.
 /// A frame with `back` is the end of a loop's iteration: when its
@@ -2279,7 +2459,15 @@ const Memo = struct { node: Node.Index, value: Value, typed: bool, next: ?*const
 /// expects one, and `typed` says whether `expressionAs` evaluates it.
 /// `apart` keeps the paths of each `if` and `switch` in it apart, though
 /// they could join. Provisional name.
-const Split = struct { node: Node.Index, ty: ?Type, typed: bool, mode: Mode, apart: bool = false };
+const Split = struct {
+    node: Node.Index,
+    ty: ?Type,
+    typed: bool,
+    mode: Mode,
+    apart: bool = false,
+    /// The arguments of `node`, if it is a call.
+    call: ?*const Arguments = null,
+};
 
 /// Where the paths of the split `of` go on: each gives `of.node` its value
 /// in `step`, then goes on with `k`. Provisional name.
@@ -2408,6 +2596,23 @@ const K = union(enum) {
     /// Go on with code translated once for several paths (`shared`,
     /// `merged`).
     jump: Jump,
+    /// Go back from the conditions of a callee's contract to its caller.
+    back,
+    /// The path that denies a claim must be impossible: a hole, as for
+    /// `absurd`, in the code that makes the claim. Provisional name.
+    refuted: struct { claimed: *const Claimed, floor: u32 },
+    /// Go on with the call that the split is at, whose precondition holds.
+    /// Provisional name.
+    calling: *const Yield,
+    /// Go on after the unfolded call with the value its body returned.
+    /// Provisional names.
+    returned: struct { call: *const Unfolding, value: Value },
+    linked: struct { call: *const Unfolding, value: Value },
+    /// Return from a visited function with this bool, from the statement
+    /// before `rest`. Provisional name.
+    decided: struct { value: bool, token: Ast.TokenIndex, node: Node.Index, rest: *const Frame },
+    /// Leave the function, whose postcondition holds. Provisional name.
+    left: Exit,
 };
 
 /// Code translated once for several paths: the function at `level`, which
@@ -2422,6 +2627,10 @@ const std_import = "@import(\"std\")";
 /// before the paths of a function merge after an `if` or `switch`.
 /// Provisional name.
 const max_statements = 200;
+
+/// The same for a law or a visited function, and for unfolding another
+/// call. Provisional name.
+const max_unfolded = 2000;
 
 /// How many prongs of a `switch` go on with the same code before zct
 /// translates it once for all of them. Provisional name.
@@ -2610,6 +2819,21 @@ const Translation = struct {
     named_types: std.ArrayList(NamedType) = .empty,
     /// The statement being translated. Provisional name.
     step: Step = .{ .s = undefined, .rest = undefined },
+    kind: totality.Kind = .code,
+    /// The unit being checked, whatever unit a visit is in.
+    root: u32,
+    /// The locals from here up are those of the function being visited, but
+    /// for memory, which has no function. Provisional name.
+    base: usize = 0,
+    visit: ?*const Visit = null,
+    /// The lines of the function's own postcondition that are no
+    /// propositions. Provisional name.
+    unstated_post: []const Ensures = &.{},
+    /// How deep the code was that an `Unsupported` came from, if it came
+    /// from the code after a visit rather than from one. Provisional name.
+    failed: u32 = std.math.maxInt(u32),
+    /// The calls that this path unfolded. Provisional name.
+    unfoldings: std.ArrayList(Unfolded) = .empty,
     /// What `error.Split` splits the current statement at.
     split: Split = undefined,
 
@@ -2623,6 +2847,7 @@ const Translation = struct {
         const file_source = try t.c.arena.create(Source);
         file_source.* = .{ .tree = tree, .base = 0, .ghost = false, .unit = t.file.index };
         t.real = file_source;
+        try t.unit_sources.put(t.c.arena, t.file.index, file_source);
         t.source = file_source;
         const table_source = try t.c.arena.create(Source);
         table_source.* = .{ .tree = t.file.table.tree, .base = 0, .ghost = false, .unit = Table.std_unit };
@@ -2639,21 +2864,28 @@ const Translation = struct {
         try t.functionMeasure();
         // The body assumes the precondition. An `assert` whose condition
         // the translation cannot state is assumed where it runs instead.
+        var code: std.ArrayList(Statement) = .empty;
         for (t.contract.pre) |e| {
             const real = e.tree.source.ptr == tree.source.ptr;
             try t.fieldFacts(e, t.params, .lambda);
-            t.quiet = real;
+            t.quiet = true;
             const p = t.proposition(e, t.params, t.depth());
             t.quiet = false;
             _ = try t.bind(.lambda, .zero, "_", p catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Split => unreachable,
-                error.Unsupported => if (real) continue else return error.Unsupported,
+                error.Unsupported => {
+                    if (!real) try code.append(t.c.arena, .{ .node = e.node, .source = try t.conditionSource(e), .role = .holds });
+                    continue;
+                },
             });
         }
         t.return_type = try t.returnType(proto);
         t.return_motive = try t.coreType(t.return_type);
-        const term = try t.sequence(.{ .statements = try t.statements(body), .next = null });
+        const post = t.contract.post;
+        t.contract.post, t.unstated_post = try t.statedPost(post, t.return_type, t.params);
+        try code.appendSlice(t.c.arena, try t.statements(body));
+        const term = try t.sequence(.{ .statements = code.items, .next = null });
         try t.finish(term);
     }
 
@@ -2705,9 +2937,16 @@ const Translation = struct {
         }
     }
 
+    /// The integer constant called `name` that the code sees, if it is one of
+    /// those in scope of the function being checked.
     fn findConstant(t: *Translation, name: []const u8) ?Value {
         for (t.constants.items) |c| {
-            if (std.mem.eql(u8, c.name, name)) return c.value;
+            if (!std.mem.eql(u8, c.name, name)) continue;
+            if (t.visit != null) {
+                const d = t.declaredIn(t.file.index, name, t.start) orelse return null;
+                if (d.unit != t.root or d.decl != c.decl) continue;
+            }
+            return c.value;
         }
         return null;
     }
@@ -2812,7 +3051,6 @@ const Translation = struct {
     /// The tree of the unit `u`, or the std table's.
     fn sourceOf(t: *Translation, u: u32) Allocator.Error!*const Source {
         if (u == Table.std_unit) return t.table_source;
-        if (u == t.file.index) return t.real;
         const entry = try t.unit_sources.getOrPut(t.c.arena, u);
         if (!entry.found_existing) {
             const source = try t.c.arena.create(Source);
@@ -2828,7 +3066,7 @@ const Translation = struct {
     fn declaredAt(t: *Translation, token: Ast.TokenIndex) Allocator.Error!?Declared {
         const u = t.source.unit;
         if (u == Table.std_unit) return null;
-        var d = t.declaredIn(u, t.source.tree.tokenSlice(token), t.offset(token)) orelse return null;
+        var d = t.declaredIn(u, totality.plainName(t.source.tree.tokenSlice(token)), t.offset(token)) orelse return null;
         d.args = try t.outerTypes(t.containerAt(u, d.container));
         return d;
     }
@@ -3858,7 +4096,7 @@ const Translation = struct {
     /// names: one of `scope`, latest first, or a constant that `e` sees where it
     /// stands.
     fn lookupIn(t: *Translation, e: Expr, token: Ast.TokenIndex, scope: []const Local) Allocator.Error!?Value {
-        const name = e.tree.tokenSlice(token);
+        const name = totality.plainName(e.tree.tokenSlice(token));
         var i = scope.len;
         while (i > 0) {
             i -= 1;
@@ -3866,7 +4104,7 @@ const Translation = struct {
         }
         if (e.unit == Table.std_unit) return null;
         const d = t.declaredIn(e.unit, name, e.offset(token)) orelse return null;
-        if (e.unit == t.file.index) for (t.constants.items) |c| if (c.decl == d.decl) return c.value;
+        if (e.unit == t.root) for (t.constants.items) |c| if (c.decl == d.decl) return c.value;
         const x = try t.constantAt(d) orelse return null;
         return x.typed();
     }
@@ -3936,41 +4174,36 @@ const Translation = struct {
     }
 
     /// The function's result where the path `e` leaves it, once its
-    /// deferred code has run, which comes before the postcondition.
+    /// deferred code has run, which comes before the postcondition. A visit
+    /// goes on with the call instead.
     fn leave(t: *Translation, e: Exit) Error!Term {
         const source = t.source;
         defer t.source = source;
         t.source = t.real;
+        if (t.visit != null) return t.handBack(try t.exitValue(e));
         switch (e) {
-            .err => |operand| return if (t.return_type == .error_set) t.ref(operand) else t.okReturnOf("err", try t.ref(operand)),
+            .err => return t.finished(e),
             .value, .ok => |r| {
-                const result = r.result orelse {
-                    try t.postconditions(r.token, null);
-                    return if (e == .ok) t.okReturn(try t.unit()) else t.unit();
-                };
+                const result = r.result orelse return t.promise(e, r.token, null, "");
                 const shown = try operandText(t.file.arena, t.real.tree, result.node);
-                const optional = result.value.ty == .optional and t.contract.post.len > 0;
-                if (!optional) try t.postconditions(r.token, .{ .value = result.value, .text = shown });
-                if (!optional or result.value.variant != null) return t.returned(e, result.node, result.value);
+                const optional = result.value.ty == .optional and t.contract.post.len + t.unstated_post.len > 0;
+                if (!optional) return t.promise(e, r.token, result.value, shown);
+                if (result.value.variant != null) return t.finished(e);
                 const child = result.value.ty.optional.child.*;
                 const held = switch (t.real.tree.nodeTag(result.node)) {
                     .@"if", .if_simple, .@"switch", .switch_comma => true,
                     else => if (try t.staticType(result.node)) |ty| ty == .optional else result.value.payload == null,
                 };
                 const payload_text = if (held) try std.fmt.allocPrint(t.file.arena, "{s}.?", .{shown}) else shown;
-                if (result.value.payload) |payload| {
-                    try t.postconditions(r.token, .{ .value = .{ .operand = payload, .ty = child }, .text = payload_text });
-                    return t.returned(e, result.node, result.value);
-                }
+                if (result.value.payload) |payload| return t.promise(e, r.token, .{ .operand = payload, .ty = child }, payload_text);
                 _ = try t.bind(.branch, .many, "_", undefined);
-                const none = try t.returned(e, result.node, result.value);
+                const none = try t.finished(e);
                 t.pop();
                 const level = try t.bind(.branch, .many, payload_text, undefined);
                 const inner = t.binders.items.len;
                 var payload = try t.unpack(try t.ref(.{ .level = level }), child);
                 if (result.value.promised) |p| payload = try t.assumeEnsures(p.post, p.scope, payload, p.at);
-                try t.postconditions(r.token, .{ .value = payload, .text = payload_text });
-                const some = try t.close(inner, try t.returned(e, result.node, result.value));
+                const some = try t.close(inner, try t.promise(e, r.token, payload, payload_text));
                 t.pop();
                 const branches = try t.c.arena.dupe(core.Branch, &.{
                     .{ .name = "none", .binder = "_", .body = none },
@@ -3981,11 +4214,62 @@ const Translation = struct {
         }
     }
 
-    /// `value`, that of `node`, as what the function returns, for the exit
-    /// `e`.
-    fn returned(t: *Translation, e: Exit, node: Node.Index, value: Value) Error!Term {
-        if (e == .value) return t.ref(value.operand);
-        return t.okReturn(try t.refineValue(node, value, t.return_type.error_union.payload.*));
+    /// The function's result where the path `e` leaves it, whose
+    /// postcondition holds.
+    fn finished(t: *Translation, e: Exit) Error!Term {
+        switch (e) {
+            .err => |operand| return if (t.return_type == .error_set) t.ref(operand) else t.okReturnOf("err", try t.ref(operand)),
+            .value, .ok => |r| {
+                const result = r.result orelse return if (e == .ok) t.okReturn(try t.unit()) else t.unit();
+                if (e == .value) return t.ref(result.value.operand);
+                return t.okReturn(try t.refineValue(result.node, result.value, t.return_type.error_union.payload.*));
+            },
+        }
+    }
+
+    /// The path `e` at `token`, which leaves the function with `value`, that
+    /// `shown` spells, or the payload of what it returns: claims the
+    /// postcondition of it first.
+    fn promise(t: *Translation, e: Exit, token: Ast.TokenIndex, value: ?Value, shown: []const u8) Error!Term {
+        try t.postconditions(token, if (value) |v| .{ .value = v, .text = shown } else null);
+        if (t.unstated_post.len == 0) return t.finished(e);
+        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const code = try t.c.arena.alloc(Statement, t.unstated_post.len);
+        for (t.unstated_post, code) |post, *s| {
+            var claim = post.expr.text();
+            if (post.capture) |capture| if (value) |v| {
+                claim = try substitute(t.file.arena, post.expr, &.{capture}, &.{shown});
+                try t.locals.append(t.c.arena, .{ .name = capture, .value = v, .mutable = false, .ghost = true });
+            };
+            const claimed_ = try t.c.arena.create(Claimed);
+            claimed_.* = .{ .token = token, .claim = claim, .kind = "postcondition" };
+            s.* = .{ .node = post.expr.node, .source = try t.conditionSource(post.expr), .role = .{ .claims = claimed_ } };
+        }
+        const term = try t.sequence(.{ .statements = code, .next = null, .then = try t.kPointer(.{ .left = e }) });
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, locals);
+        return term;
+    }
+
+    /// The value that the visited function returns where the path `e` leaves
+    /// it.
+    fn exitValue(t: *Translation, e: Exit) Error!Value {
+        const ty = t.return_type;
+        const nothing: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .void };
+        const variant: []const u8, const held: Value, const term = switch (e) {
+            .value => |r| return if (r.result) |result| result.value else nothing,
+            .err => |operand| err: {
+                const value: Value = .{ .operand = operand, .ty = if (ty == .error_union) try t.errorSetOf(ty) else ty };
+                if (ty == .error_set) return value;
+                break :err .{ "err", value, try t.ref(operand) };
+            },
+            .ok => |r| ok: {
+                const result = r.result orelse break :ok .{ "ok", nothing, try t.unit() };
+                break :ok .{ "ok", result.value, try t.refineValue(result.node, result.value, ty.error_union.payload.*) };
+            },
+        };
+        const level = try t.bind(.let, .many, "_", try t.c.ann(try t.c.inject(variant, term), try t.coreType(ty)));
+        return .{ .operand = .{ .level = level }, .ty = ty, .variant = variant, .payload = held.operand };
     }
 
     /// The end of a function's body: the end of a `void` function returns.
@@ -3998,9 +4282,8 @@ const Translation = struct {
         // Zig rejects a `noreturn` function whose end a path may reach.
         if (never(t.return_type)) return t.absurdAt(t.fn_token, t.return_motive, "", "assumed", true, null);
         if (t.return_type != .void and !errors) return t.unsupportedAt(t.fn_token, "function without 'return'", .{});
-        try t.postconditions(t.file.tree.lastToken(t.node), null);
-        if (errors) return t.okReturn(try t.unit());
-        return t.unit();
+        const end: Returned = .{ .token = t.file.tree.lastToken(t.node) };
+        return t.leave(if (errors) .{ .ok = end } else .{ .value = end });
     }
 
     /// The `assert` statement `node` of condition `cond`, followed by
@@ -4068,6 +4351,14 @@ const Translation = struct {
         const ghost = s.source.ghost;
         const tree = t.source.tree;
         const tag = tree.nodeTag(node);
+        if (s.role != .own) {
+            const fails = try t.kPointer(switch (s.role) {
+                .own => unreachable,
+                .holds => .{ .absurd = .{ .token = tree.firstToken(node), .claim = "", .kind = "assumed", .assumed = true } },
+                .claims => |claimed_| .{ .refuted = .{ .claimed = claimed_, .floor = t.depth() } },
+            });
+            return try t.branch(.{ .expr = node }, try t.kPointer(.{ .frame = t.step.rest.* }), fails, t.return_motive);
+        }
         const branches = switch (tag) {
             .@"if", .if_simple, .@"switch", .switch_comma => true,
             else => false,
@@ -4090,6 +4381,13 @@ const Translation = struct {
                     if (t.return_type != .void) return t.unsupported(node);
                     return try t.exitAfter(rest, false, .{ .value = .{ .token = token } });
                 };
+                // The caller may branch on a test that a visited function
+                // returns.
+                if (t.visit != null and t.return_type == .bool and isTest(tree, operand)) {
+                    const yes = try t.kPointer(.{ .decided = .{ .value = true, .token = token, .node = operand, .rest = rest } });
+                    const no = try t.kPointer(.{ .decided = .{ .value = false, .token = token, .node = operand, .rest = rest } });
+                    return try t.branch(.{ .expr = operand }, yes, no, t.return_motive);
+                }
                 const value = try t.returnedValue(operand, t.return_type, .{ .@"return" = token });
                 return try t.exitAfter(rest, false, .{ .value = .{ .token = token, .result = .{ .node = operand, .value = value } } });
             },
@@ -4156,10 +4454,12 @@ const Translation = struct {
             .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_bit_and, .assign_bit_or, .assign_bit_xor, .assign_div, .assign_mod, .assign_shl, .assign_shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
                 if (try t.globalAssigned(lhs)) {
+                    try t.mayAssign(lhs);
                     try t.globalWrite(node, lhs, rhs, opOf(tag).?);
                     return null;
                 }
                 if (try t.writesMemory(lhs)) {
+                    try t.mayAssign(lhs);
                     if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
                     try t.memoryWrite(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
                     return null;
@@ -4278,8 +4578,12 @@ const Translation = struct {
             _ = try t.expression(rhs);
             return;
         }
-        if (try t.globalAssigned(lhs)) return t.globalWrite(node, lhs, rhs, null);
+        if (try t.globalAssigned(lhs)) {
+            try t.mayAssign(lhs);
+            return t.globalWrite(node, lhs, rhs, null);
+        }
         if (try t.writesMemory(lhs)) {
+            try t.mayAssign(lhs);
             if (t.source.ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
             return t.memoryWrite(node, lhs, rhs, null);
         }
@@ -4287,6 +4591,13 @@ const Translation = struct {
         const index = try t.assignee(lhs);
         const value = try t.expressionAs(rhs, t.locals.items[index].value.ty, .plain);
         try t.assignLocal(index, value);
+    }
+
+    /// Reports the assignment to `lhs`, which is no local, in a spec
+    /// function. Provisional name.
+    fn mayAssign(t: *Translation, lhs: Node.Index) Error!void {
+        if (t.kind != .spec or t.visit != null or t.source.ghost) return;
+        return t.failAt(t.source.tree.firstToken(lhs), "a spec function cannot assign '{s}'", .{t.text(lhs)});
     }
 
     fn assignLocal(t: *Translation, index: usize, value: Value) Allocator.Error!void {
@@ -4332,6 +4643,7 @@ const Translation = struct {
             if (tree.nodeTag(target) != .identifier) return t.unsupportedAt(tree.firstToken(target), "assignment of a part of a value to '{s}'", .{t.text(target)});
             if (std.mem.eql(u8, t.text(target), "_")) continue;
             if (try t.globalAssigned(target)) {
+                try t.mayAssign(target);
                 try t.written((try t.expression(target)).ty);
                 continue;
             }
@@ -4569,7 +4881,7 @@ const Translation = struct {
     /// if `ghost`.
     fn localSeen(t: *Translation, name: []const u8, ghost: bool) ?usize {
         var i = t.locals.items.len;
-        while (i > 0) {
+        while (i > t.base) {
             i -= 1;
             const local = t.locals.items[i];
             if (local.ghost and !ghost) continue;
@@ -5740,6 +6052,21 @@ const Translation = struct {
             },
             .given => |v| t.ref(v.operand),
             .jump => |jump| t.jumpWith(jump, null),
+            .back => t.handBack(null),
+            .refuted => |x| t.refuted(x.claimed, x.floor, motive),
+            .calling => |y| t.callMade(y),
+            .returned => |x| t.resumed(x.call, x.value),
+            .linked => |x| t.unfolded(x.call, x.value),
+            .decided => |d| {
+                const value: Value = .{ .operand = .{ .boolean = d.value }, .ty = .bool };
+                return t.exitAfter(d.rest, false, .{ .value = .{ .token = d.token, .result = .{ .node = d.node, .value = value } } });
+            },
+            .left => |e| {
+                const source = t.source;
+                defer t.source = source;
+                t.source = t.real;
+                return t.finished(e);
+            },
         };
     }
 
@@ -5755,7 +6082,7 @@ const Translation = struct {
 
     /// Whether the function has so many paths that they should merge.
     fn crowded(t: *const Translation) bool {
-        return t.translated > max_statements;
+        return t.translated > if (t.kind == .code and t.visit == null) @as(usize, max_statements) else max_unfolded;
     }
 
     /// `rest`, translated once for all the paths of a statement, whose
@@ -6018,6 +6345,7 @@ const Translation = struct {
         const node = y.of.node;
         switch (tree.nodeTag(node)) {
             .@"try", .@"catch", .@"orelse" => return t.unwrapPaths(y),
+            .call_one, .call_one_comma, .call, .call_comma => return t.callPaths(y),
             .@"return", .@"break", .@"continue", .@"if", .if_simple, .@"switch", .switch_comma, .block_two, .block_two_semicolon, .block, .block_semicolon => return t.splitArm(node, y),
             .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
                 const end = try t.framePointer(.{ .statements = &.{}, .next = t.step.rest, .then = try t.kPointer(.{ .ended = y }) });
@@ -6334,6 +6662,13 @@ const Translation = struct {
     /// Zig must coerce it to.
     fn coerced(t: *Translation, node: Node.Index, from: Value, ty: Type, mode: Mode) Error!Value {
         const value = if (ty == .slice) try t.arraySlice(node, from) orelse from else from;
+        if (value.exact and ty == .int) {
+            const kind = try std.fmt.allocPrint(t.file.arena, "{s} range", .{ty.name()});
+            const x = value.operand;
+            try t.obligation(node, try t.call(.le, &.{ try t.c.int(ty.int.min), try t.ref(x) }), "{d} <= {s}", .{ ty.int.min, t.text(node) }, kind);
+            try t.obligation(node, try t.call(.le, &.{ try t.ref(x), try t.c.int(ty.int.max) }), "{s} <= {d}", .{ t.text(node), ty.int.max }, kind);
+            return .{ .operand = x, .ty = ty };
+        }
         if (!value.coerces(ty)) {
             // Zig coerces it, or the file would not compile, but zct cannot
             // tell how.
@@ -6521,6 +6856,7 @@ const Translation = struct {
         const captured = try t.captureOf(capture, x);
         const narrow: Narrowing = .{ .place = try t.placeOf(x), .value = opt };
         if (opt.payload) |p| return t.close(mark, try t.withPayload(some, motive, .{ .operand = p, .ty = child }, null, captured));
+        if (opt.variant != null) return t.close(mark, try t.runK(none, motive));
         const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.?", .{try operandText(t.file.arena, tree, x)});
         const some_body = try t.armWith(some, motive, child, name, narrow, captured, opt.promised);
         const branches = try t.c.arena.dupe(core.Branch, &.{
@@ -6546,6 +6882,11 @@ const Translation = struct {
             return t.close(mark, try t.branchBool(test_, ok, failed, motive));
         }
         if (value.ty != .error_union) return t.unsupportedAt(error_token, "capture of '{s}'", .{value.ty.name()});
+        if (value.variant) |variant| {
+            const ok = std.mem.eql(u8, variant, "ok");
+            const payload: Value = .{ .operand = value.payload.?, .ty = if (ok) value.ty.error_union.payload.* else try t.errorSetOf(value.ty), .promised = if (ok) value.promised else null };
+            return t.close(mark, try t.withPayload(if (ok) yes else no, motive, payload, null, try t.captureOf(if (ok) capture else error_token, x)));
+        }
         const failed = try t.armWith(no, motive, try t.errorSetOf(value.ty), "_", null, try t.captureOf(error_token, x), null);
         const name = if (capture) |token| tree.tokenSlice(token) else "_";
         const succeeded = try t.armWith(yes, motive, value.ty.error_union.payload.*, name, null, try t.captureOf(capture, x), value.promised);
@@ -6590,6 +6931,7 @@ const Translation = struct {
         if (eu.ty == .unknown) return t.unreadDefault(node, lhs, eu, rhs, try t.captureOf(token, lhs));
         if (eu.ty != .error_union) return t.unsupportedAt(main, "'catch' on '{s}'", .{eu.ty.name()});
         const payload = eu.ty.error_union.payload.*;
+        if (eu.variant) |variant| if (std.mem.eql(u8, variant, "ok")) return .{ .operand = eu.payload.?, .ty = payload };
         const err = if (tree.nodeTag(rhs) == .unreachable_literal) err: {
             const claim = try std.fmt.allocPrint(t.file.arena, "{s} is not an error", .{try operandText(t.file.arena, tree, lhs)});
             break :err try t.kPointer(.{ .absurd = .{ .token = tree.nodeMainToken(rhs), .claim = claim, .kind = "unreachable", .assumed = false } });
@@ -6654,7 +6996,9 @@ const Translation = struct {
             whole.of.ty = ty;
             y = whole;
         };
-        if (tag == .@"orelse") if (value.payload) |p| return t.yielded(try t.yieldedAs(.{ .operand = p, .ty = payload_ty }, y), y);
+        const known: ?bool = if (tag == .@"orelse") (if (value.payload != null) true else null) else if (value.variant) |v| std.mem.eql(u8, v, "ok") else null;
+        if (known == true) return t.yielded(try t.yieldedAs(.{ .operand = value.payload.?, .ty = payload_ty, .promised = if (tag == .@"orelse") null else value.promised }, y), y);
+        if (known == false and tag == .@"try") return t.exitAfter(t.step.rest, true, .{ .err = value.payload.? });
         const failed = failed: switch (tag) {
             .@"try" => {
                 const level = try t.bind(.branch, .many, "_", undefined);
@@ -6670,6 +7014,7 @@ const Translation = struct {
                 const k = try t.kPointer(.{ .arm = .{ .node = tree.nodeData(e).node_and_node[1], .to = typed } });
                 if (tag == .@"orelse") break :failed try t.arm(k, t.return_motive);
                 const capture: ?Ast.TokenIndex = if (tree.tokenTag(main + 1) == .pipe) main + 2 else null;
+                if (known == false) return t.withPayload(k, t.return_motive, .{ .operand = value.payload.?, .ty = try t.errorSetOf(value.ty) }, null, try t.captureOf(capture, operand));
                 break :failed try t.armWith(k, t.return_motive, try t.errorSetOf(value.ty), "_", null, try t.captureOf(capture, operand), null);
             },
         };
@@ -6986,16 +7331,14 @@ const Translation = struct {
                 return .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.c.int(x.ty.int.max), try t.ref(x.operand) })) }, .ty = x.ty };
             },
             .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                const name = totality.plainName(tree.tokenSlice(tree.nodeMainToken(node)));
                 if (t.localIndex(name)) |index| return t.locals.items[index].value;
                 if (t.findConstant(name)) |value| return value;
                 if (std.mem.eql(u8, name, "true")) return .{ .operand = .{ .boolean = true }, .ty = .bool };
                 if (std.mem.eql(u8, name, "false")) return .{ .operand = .{ .boolean = false }, .ty = .bool };
                 if (std.mem.eql(u8, name, "null")) return t.unsupportedAt(tree.nodeMainToken(node), "'null' without an optional type", .{});
-                if (!t.source.ghost) {
-                    if (try t.declaredAt(tree.nodeMainToken(node))) |d| if (try t.globalValue(d, name)) |value| return value;
-                    if (try t.functionNamed(node) != null) return t.anyValue(t.untyped(), name);
-                }
+                if (try t.declaredAt(tree.nodeMainToken(node))) |d| if (try t.globalValue(d, name)) |value| return value;
+                if (try t.functionNamed(node) != null) return t.anyValue(t.untyped(), name);
                 return t.undeclared(node);
             },
             .field_access => {
@@ -7517,7 +7860,7 @@ const Translation = struct {
                     // Any value of its type will do.
                     const at = t.split;
                     // The value of a block takes the type of the others.
-                    const ty = at.ty orelse try t.splitType(at.node) orelse return null;
+                    const ty = at.ty orelse if (at.call) |args| args.callee.ret else try t.splitType(at.node) orelse return null;
                     try t.remember(at.node, try t.anyValue(ty, "_"), at.typed);
                     t.step.again = true;
                     continue;
@@ -7805,15 +8148,25 @@ const Translation = struct {
     /// its postcondition (contracts spec).
     fn callExpression(t: *Translation, node: Node.Index) Error!Value {
         if (try t.evaluated(node)) |n| return .{ .operand = .{ .int = n }, .ty = .comptime_int };
-        return switch (try t.callOf(node)) {
-            .value => |value| value,
-            .known => |args| value: {
-                try t.claims(node, args);
-                const value = try t.callResult(node, args, null);
-                try t.called(args.callee.params, args.addressed);
-                break :value value;
-            },
+        if (t.remembered(node, false)) |value| return value;
+        const args = switch (try t.callOf(node)) {
+            .value => |value| return value,
+            .known => |args| args,
         };
+        const f = args.callee;
+        try t.mayCall(node, f);
+        try t.claims(node, args);
+        const visits = t.visit == null and f.unstated_pre.len + f.unstated_post.len > 0;
+        if (t.joining == 0 and (visits or t.unfolds(args))) {
+            const call_ = try t.c.arena.create(Arguments);
+            call_.* = args;
+            t.split = .{ .node = node, .ty = null, .typed = false, .mode = .plain, .call = call_ };
+            return error.Split;
+        }
+        if (t.visit == null and f.unstated_pre.len > 0) try t.unclaimed(node, f);
+        const value = try t.callResult(node, args, null);
+        try t.called(f.params, args.addressed);
+        return value;
     }
 
     /// The value of the call `node`, of type `comptime_int`, if it calls a
@@ -7847,7 +8200,6 @@ const Translation = struct {
         const tree = t.source.tree;
         const expected = t.expected;
         t.expected = null;
-        if (t.source.ghost) return t.unsupportedAt(tree.firstToken(node), "call in ghost code", .{});
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, node).?;
         const fn_expr = full.ast.fn_expr;
@@ -7893,12 +8245,12 @@ const Translation = struct {
     fn claims(t: *Translation, node: Node.Index, args: Arguments) Error!void {
         const tree = t.source.tree;
         const f = args.callee;
-        if (f.function) |index| switch (t.file.functions[index].status) {
+        // The callee's own check does this for the calls it makes.
+        if (t.visit != null) return;
+        if (t.indexOf(f)) |index| switch (t.file.functions[index].status) {
             .unchecked, .malformed => try t.file.unchecked.put(t.file.arena, node, .{ .unit = t.file.index, .decl = t.file.functions[index].node }),
             .checked, .trusted => {},
-        };
-        if (f.unstated) try t.file.unresolved.put(t.file.arena, node, .precondition);
-        if (f.unchecked) |callee_| try t.file.unchecked.put(t.file.arena, node, callee_);
+        } else if (!f.held or f.status == .unchecked or f.status == .malformed) try t.file.unchecked.put(t.file.arena, node, .{ .unit = f.decl.unit, .decl = f.decl.decl });
         const scope = args.scope;
         const texts = args.texts;
         try t.recursionMeasure(node, f, scope, texts);
@@ -7906,15 +8258,344 @@ const Translation = struct {
             try t.fieldFacts(e, scope, .let);
             const goal = try t.proposition(e, scope, t.depth());
             const claim = try substitute(t.file.arena, e, f.names, texts);
-            const h = try t.holeAt(tree.firstToken(node), "{s}", .{claim}, "precondition");
-            const o = &t.obligations.items[t.obligations.items.len - 1];
-            // Each condition is the argument of `assert(`, two tokens
-            // before it.
-            o.origin = e.offset(e.tree.firstToken(e.node) - 2);
-            o.origin_unit = t.file.unitOf(e.unit);
-            o.callee = f.name;
+            const h = try t.holeAt(tree.firstToken(node), "{s}", .{claim}, preconditionKind(f));
+            t.originAt(e, preconditionKind(f), f.name);
             _ = try t.bind(.let, .zero, "_", try t.c.ann(h, goal));
         }
+    }
+
+    /// What the condition of the contract of `f` that a caller proves is.
+    fn preconditionKind(f: *const Callee) []const u8 {
+        return if (f.kind.proof()) "hypothesis" else "precondition";
+    }
+
+    /// Points the last obligation's note at the condition `e` of the
+    /// contract of the function called `name`.
+    fn originAt(t: *Translation, e: Expr, kind: []const u8, name: []const u8) void {
+        const o = &t.obligations.items[t.obligations.items.len - 1];
+        // Each condition is the argument of `assert(`, two tokens before it.
+        o.origin = e.offset(e.tree.firstToken(e.node) - 2);
+        o.origin_unit = t.file.unitOf(e.unit);
+        o.origin_kind = kind;
+        o.callee = name;
+    }
+
+    /// The index of `f` in the functions of the file being translated, if it
+    /// is one of them.
+    fn indexOf(t: *Translation, f: *const Callee) ?u32 {
+        return if (f.decl.unit == t.file.index) t.file.by_node.get(f.decl.decl) else null;
+    }
+
+    /// Reports the call `node` of `f` if it is in a specification, which
+    /// may call only what changes nothing, ends, and has a contract that
+    /// holds: its result is a value whether or not any code runs it.
+    /// Provisional name.
+    fn mayCall(t: *Translation, node: Node.Index, f: *const Callee) Error!void {
+        if (t.visit != null and t.step.s.role == .own) return;
+        if (!t.source.ghost and t.step.s.role == .own) return;
+        const first = t.source.tree.firstToken(node);
+        const std_ = f.decl.unit == Table.std_unit;
+        if (!std_ and (!f.held or f.status == .unchecked or f.status == .malformed)) return t.failAt(first, "ghost code cannot call '{s}': zct does not check it", .{f.name});
+        if (f.reads == null) return t.failAt(first, "ghost code cannot call '{s}': it may have side effects, or give two calls two results", .{f.name});
+        if (!std_ and !f.ends) if (t.indexOf(f)) |index| {
+            // `File.recursion` reports a recursive call with no measure.
+            const g = t.file.functions[index];
+            if (g.group == t.file.functions[t.index].group and g.measure == null) return error.Unsupported;
+        };
+        if (!std_ and !f.ends) return t.failAt(first, "ghost code cannot call '{s}': zct cannot prove that it ends", .{f.name});
+        if (never(f.ret)) return t.failAt(first, "ghost code cannot call '{s}': it does not return", .{f.name});
+    }
+
+    /// Whether the call with the arguments `args` unfolds here: a law or
+    /// lemma in ghost code, for its claims, and any total function in a law,
+    /// a lemma or a spec function, and in a condition or ghost code anywhere
+    /// (proofs spec, "Unfolding total callees in claims"). The calls in an
+    /// unfolded body stay as they are, so that unfolding ends.
+    fn unfolds(t: *Translation, args: Arguments) bool {
+        const f = args.callee;
+        const s = t.step.s;
+        if (f.kind.proof()) return t.visit == null and s.source.ghost;
+        if (!f.unfoldable or t.translated > max_unfolded) return false;
+        // The body would write a local of the caller.
+        for (args.addressed) |a| if (a) |address| if (t.locals.items[address.local].mutable) return false;
+        if (s.role != .own) return true;
+        if (t.visit != null) return false;
+        if (t.kind != .code) return true;
+        // An impure call gives another value than the code's own.
+        if (f.reads == null) return false;
+        return s.source.ghost or (t.file.assertCondition(s.source.tree, s.node) catch null) != null;
+    }
+
+    /// The precondition of `f` that the call `node` cannot claim: an
+    /// unchecked call, or an error in ghost code. Provisional name.
+    fn unclaimed(t: *Translation, node: Node.Index, f: *const Callee) Error!void {
+        for (f.unstated_pre) |e| if (t.source.ghost or e.base != 0) {
+            return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{f.name});
+        };
+        try t.file.unresolved.put(t.file.arena, node, .precondition);
+    }
+
+    /// The source of the condition `e` of a contract: its unit's, or the
+    /// ghost block it is in.
+    fn conditionSource(t: *Translation, e: Expr) Allocator.Error!*const Source {
+        const source = try t.sourceOf(e.unit);
+        if (e.tree.source.ptr == source.tree.source.ptr) return source;
+        const ghost = try t.c.arena.create(Source);
+        ghost.* = .{ .tree = e.tree, .base = e.base, .ghost = true, .unit = e.unit };
+        return ghost;
+    }
+
+    /// The paths of the split `y` at a call, whose arguments are known:
+    /// each condition of the callee's precondition that is no proposition
+    /// is claimed, and the call made. Provisional name.
+    fn callPaths(t: *Translation, y: *const Yield) Error!Term {
+        const args = y.of.call.?.*;
+        const f = args.callee;
+        if (t.visit == null and f.unstated_pre.len > 0) {
+            if (try t.visited(args, .{ .k = try t.kPointer(.{ .calling = y }) }, .{ .pre = y.of.node })) |term| return term;
+            try t.unclaimed(y.of.node, f);
+        }
+        return t.callMade(y);
+    }
+
+    /// The call that the split `y` is at, whose precondition holds: its
+    /// value is what the callee's body returns, if the call unfolds, or else
+    /// the callee on its arguments. Provisional name.
+    fn callMade(t: *Translation, y: *const Yield) Error!Term {
+        const node = y.of.node;
+        const args = y.of.call.?.*;
+        const f = args.callee;
+        const versions = try t.versionsOf(f);
+        if (f.reads != null) for (t.unfoldings.items) |u| {
+            if (sameCall(u.call, args, versions)) return t.yielded(u.value, y);
+        };
+        const whole = try t.callResult(node, args, versions);
+        const call_ = try t.c.arena.create(Unfolding);
+        call_.* = .{ .y = y, .args = args, .versions = versions, .whole = whole };
+        if (t.unfolds(args)) {
+            // What a pointer to a `const` points at is known.
+            for (args.addressed, args.scope) |a, local| if (a) |address| if (local.value.ty == .pointer and address.child.same(t.locals.items[address.local].value.ty)) {
+                const child = local.value.ty.pointer.child.*;
+                _ = try t.notePart(local.value.operand, .{ .load = try t.versionOf(child) }, t.locals.items[address.local].value);
+            };
+            if (try t.visited(args, .{ .call = call_ }, .body)) |term| return term;
+            if (f.kind.proof()) return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose claims zct cannot translate", .{f.name});
+            f.unfoldable = false;
+        }
+        try t.called(f.params, args.addressed);
+        return t.resumed(call_, whole);
+    }
+
+    /// Whether the call `call_` is of the callee of `args`, on the same
+    /// arguments, in the same memory.
+    fn sameCall(call_: *const Unfolding, args: Arguments, versions: []const Operand) bool {
+        if (call_.args.callee != args.callee) return false;
+        for (call_.versions, versions) |a, b| if (!std.meta.eql(a, b)) return false;
+        for (call_.args.scope, args.scope) |a, b| if (!std.meta.eql(a.value.operand, b.value.operand)) return false;
+        return true;
+    }
+
+    /// Goes on with the call `call_`, whose body returned `returned`: what
+    /// other calls on the same arguments give is the same value. Provisional
+    /// name.
+    fn unfolded(t: *Translation, call_: *const Unfolding, returned: Value) Error!Term {
+        const f = call_.args.callee;
+        const whole = call_.whole;
+        const at = t.offset(t.source.tree.firstToken(call_.y.of.node));
+        var value: Value = .{ .operand = returned.operand, .ty = f.ret, .payload = returned.payload, .variant = returned.variant, .promised = returned.promised };
+        switch (f.ret) {
+            .void => return t.resumed(call_, whole),
+            .int => {
+                try t.fact(at, try t.intEq(try t.ref(whole.operand), try t.ref(value.operand)));
+                return t.resumed(call_, value);
+            },
+            .slice => {
+                const a = (try t.length(whole)).?.operand;
+                const b = (try t.length(value)).?.operand;
+                try t.fact(at, try t.intEq(try t.ref(a), try t.ref(b)));
+            },
+            .bool, .enumeration => {
+                const active: ?[]const u8 = if (value.operand == .boolean) (if (value.operand.boolean) "true" else "false") else t.activeVariant(value.operand);
+                if (active) |name| {
+                    const k = try t.noting(try t.kPointer(.{ .returned = .{ .call = call_, .value = value } }), whole.operand, try t.c.arena.dupe([]const u8, &.{name}), true);
+                    const names: []const []const u8 = if (f.ret == .bool) &.{ "false", "true" } else names: {
+                        const members = try t.membersOf(f.ret);
+                        const names = try t.c.arena.alloc([]const u8, members.len);
+                        for (members, names) |m, *slot| slot.* = m.name;
+                        break :names names;
+                    };
+                    const branches = try t.c.arena.alloc(core.Branch, names.len);
+                    for (names, branches) |other, *b| b.* = .{
+                        .name = other,
+                        .binder = "_",
+                        .body = if (std.mem.eql(u8, other, name)) try t.arm(k, t.return_motive) else try t.excludedArm(t.return_motive),
+                    };
+                    return t.c.match(.many, try t.ref(whole.operand), "_", t.return_motive, branches);
+                }
+                if (f.ret == .bool) {
+                    const yes = try t.kPointer(.{ .linked = .{ .call = call_, .value = .{ .operand = .{ .boolean = true }, .ty = .bool } } });
+                    const no = try t.kPointer(.{ .linked = .{ .call = call_, .value = .{ .operand = .{ .boolean = false }, .ty = .bool } } });
+                    return t.branchBool(value, yes, no, t.return_motive);
+                }
+            },
+            else => {},
+        }
+        if (f.ret == .error_union) {
+            if (f.contract.post.len > 0) {
+                const promised = try t.c.arena.create(Promised);
+                promised.* = .{ .post = f.contract.post, .scope = call_.args.scope, .at = at };
+                value.promised = promised;
+            }
+        } else value = try t.assumeEnsures(f.contract.post, call_.args.scope, value, at);
+        return t.resumed(call_, value);
+    }
+
+    /// Goes on with the call `call_`, whose value is `value`: the lines of
+    /// the callee's postcondition that are no propositions hold of it.
+    /// Provisional name.
+    fn resumed(t: *Translation, call_: *const Unfolding, value: Value) Error!Term {
+        const f = call_.args.callee;
+        try t.unfoldings.append(t.c.arena, .{ .call = call_, .value = value, .depth = t.binders.items.len });
+        if (t.visit == null and f.unstated_post.len > 0 and f.held and f.ret != .optional and f.ret != .error_union) {
+            const k = try t.kPointer(.{ .yield = .{ .value = value, .to = call_.y } });
+            if (try t.visited(call_.args, .{ .k = k }, .{ .post = value })) |term| return term;
+        }
+        return t.yielded(value, call_.y);
+    }
+
+    /// The hole of the path that denies the claim `claimed_`, whose
+    /// condition a callee's contract holds or the code being translated.
+    fn refuted(t: *Translation, claimed_: *const Claimed, floor: u32, motive: Term) Error!Term {
+        const inside = Context.of(t);
+        defer inside.enter(t);
+        if (t.visit) |visit| visit.from.enter(t) else t.source = t.real;
+        const term = try t.absurdAt(claimed_.token, motive, claimed_.claim, claimed_.kind, false, floor);
+        if (claimed_.origin) |e| t.originAt(e, claimed_.kind, claimed_.callee);
+        return term;
+    }
+
+    /// Translates code of the callee of `args` as part of the caller's: its
+    /// body, or the conditions of its contract that are no propositions,
+    /// which the call `pre` claims or which hold of the result `post`. The
+    /// caller then goes on as `to` says. Null, with nothing changed, if zct
+    /// cannot translate the callee's code. Provisional name.
+    fn visited(t: *Translation, args: Arguments, to: @FieldType(Visit, "to"), what: union(enum) { body, pre: Node.Index, post: Value }) Error!?Term {
+        const f = args.callee;
+        const from = try t.c.arena.create(Context);
+        from.* = .of(t);
+        const visit = try t.c.arena.create(Visit);
+        visit.* = .{ .from = from, .depth = if (t.visit) |v| v.depth + 1 else 1, .to = to };
+        const mark = t.binders.items.len;
+        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const holes = t.obligations.items.len;
+        const joining = t.joining;
+        const writes = t.writes;
+        const called_at = t.called_at;
+        const escapes = t.escapes.items.len;
+        const term = t.visiting(f, visit, args, what);
+        from.enter(t);
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, locals);
+        return term catch |err| {
+            if (err != error.Unsupported or t.failed < visit.depth) return err;
+            t.failed = std.math.maxInt(u32);
+            t.unbind(mark);
+            t.obligations.shrinkRetainingCapacity(holes);
+            t.c.holes = @intCast(holes);
+            t.joining = joining;
+            t.writes = writes;
+            t.called_at = called_at;
+            t.escapes.shrinkRetainingCapacity(escapes);
+            t.expected = null;
+            return null;
+        };
+    }
+
+    /// `visited`, which puts back what this changes.
+    fn visiting(t: *Translation, f: *const Callee, visit: *const Visit, args: Arguments, what: anytype) Error!Term {
+        const unit_ = f.decl.unit;
+        const file = try t.file.visiting(unit_);
+        const source = try t.sourceOf(unit_);
+        const tree = source.tree;
+        const decl = f.decl.decl;
+        var buffer: [1]Node.Index = undefined;
+        const first = tree.firstToken(decl);
+        const last = tree.lastToken(decl);
+        t.file = file;
+        t.kind = f.kind;
+        t.index = file.by_node.get(decl) orelse 0;
+        t.node = decl;
+        t.container = try t.membersAround(.{ .tree = tree, .base = 0, .node = decl, .unit = unit_ });
+        t.start = tree.tokenStart(first);
+        t.end = tree.tokenStart(last) + tree.tokenSlice(last).len;
+        t.fn_token = tree.fullFnProto(&buffer, decl).?.ast.fn_token;
+        t.return_type = f.ret;
+        t.contract = try file.contract(t.c.arena, decl);
+        t.unstated_post = &.{};
+        t.params = args.scope;
+        t.measure = null;
+        t.bindings = .empty;
+        try t.bindings.appendSlice(t.c.arena, f.bindings);
+        t.quiet = true;
+        t.real = source;
+        t.source = source;
+        t.loops = 0;
+        t.base = t.locals.items.len;
+        t.visit = visit;
+        t.expected = null;
+        try t.locals.appendSlice(t.c.arena, args.scope);
+        var code: std.ArrayList(Statement) = .empty;
+        switch (what) {
+            .body => {
+                for (try t.statements(tree.nodeData(decl).node_and_node[1])) |s| {
+                    if (!s.source.ghost and std.mem.indexOfScalar(Node.Index, t.contract.asserts, s.node) != null) continue;
+                    // The proof of a law is its own.
+                    if (s.source.ghost and f.kind.proof()) continue;
+                    try code.append(t.c.arena, s);
+                }
+            },
+            .pre => |node| for (f.unstated_pre) |e| {
+                const claimed_ = try t.c.arena.create(Claimed);
+                claimed_.* = .{
+                    .token = visit.from.source.tree.firstToken(node),
+                    .claim = try substitute(file.arena, e, f.names, args.texts),
+                    .kind = preconditionKind(f),
+                    .origin = e,
+                    .callee = f.name,
+                };
+                try code.append(t.c.arena, .{ .node = e.node, .source = try t.conditionSource(e), .role = .{ .claims = claimed_ } });
+            },
+            .post => |value| for (f.unstated_post) |e| {
+                if (e.capture) |capture| try t.locals.append(t.c.arena, .{ .name = capture, .value = value, .mutable = false, .ghost = true });
+                try code.append(t.c.arena, .{ .node = e.expr.node, .source = try t.conditionSource(e.expr), .role = .holds });
+            },
+        }
+        return t.sequence(.{ .statements = code.items, .next = null, .then = if (visit.to == .k) try t.kPointer(.back) else null });
+    }
+
+    /// Goes on with the caller after a visit, whose body returned `value`:
+    /// the caller sees its own locals, and the memory as the callee leaves
+    /// it.
+    fn handBack(t: *Translation, value: ?Value) Error!Term {
+        const visit = t.visit.?;
+        const inside = Context.of(t);
+        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        t.locals.shrinkRetainingCapacity(t.base);
+        for (locals[t.base..]) |local| if (local.memory != null) try t.locals.append(t.c.arena, local);
+        visit.from.enter(t);
+        const mark = t.binders.items.len;
+        const term = switch (visit.to) {
+            .k => |k| t.guard(k),
+            .call => |c| t.unfolded(c, value.?),
+        } catch |err| {
+            if (err == error.Unsupported) t.failed = @min(t.failed, visit.depth - 1);
+            return err;
+        };
+        const closed = try t.close(mark, term);
+        inside.enter(t);
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, locals);
+        return closed;
     }
 
     /// The value of the call `node` with the arguments `args`, which meets
@@ -8058,16 +8739,16 @@ const Translation = struct {
         // another file, nor a function that another one declares in its
         // body, so their postconditions are not known to hold.
         const held = status == .trusted or index != null or (f.unit != t.file.index and key.items.len == 0 and !try t.inFunction(f));
-        var unstated = false;
-        const contract: Contract = if (table)
+        var contract: Contract = if (table)
             try t.file.table.contract(t.c.arena, f.decl)
         else switch (status) {
-            .checked, .trusted => contract: {
-                const c = try t.stated(first, name, scope.items, try (try decl_file.contract(t.c.arena, f.decl)).with(t.c.arena, own.items), &unstated);
-                break :contract if (held) c else .{ .pre = c.pre };
-            },
+            .checked, .trusted => try (try decl_file.contract(t.c.arena, f.decl)).with(t.c.arena, own.items),
             .unchecked, .malformed => .{},
         };
+        if (!held) contract.post = &.{};
+        contract.pre, const unstated_pre = try t.statedPre(contract.pre, scope.items);
+        contract.post, const unstated_post = try t.statedPost(contract.post, ret, scope.items);
+        const known_function: ?totality.Function = if (table or t.inLibrary(f)) null else if ((try t.file.units.classify())[f.unit].by_node.get(f.decl)) |i_| (try t.file.units.classify())[f.unit].functions[i_] else null;
         // Facts print a call as the source spells it.
         const spelled = if (receiver == null)
             t.text(tree.fullCall(&buffer, node).?.ast.fn_expr)
@@ -8078,7 +8759,6 @@ const Translation = struct {
                 return t.unsupportedAt(first, "call of '{s}', which would make more than {d} instances of it", .{ name, max_instances });
             }
         };
-        const unchecked: ?Unchecked = if (index != null or (held and (status == .checked or status == .trusted))) null else .{ .unit = f.unit, .decl = f.decl };
         const callee_ = try t.c.arena.create(Callee);
         callee_.* = .{
             .decl = f,
@@ -8091,9 +8771,13 @@ const Translation = struct {
             .ret = ret,
             .contract = contract,
             .reads = try t.readsOf(f, params.items),
-            .function = index,
-            .unchecked = unchecked,
-            .unstated = unstated,
+            .kind = if (known_function) |k| k.kind else .code,
+            .status = status,
+            .held = held,
+            .ends = if (known_function) |k| k.ends else false,
+            .unfoldable = if (known_function) |k| status == .checked and held and k.total and !k.returns_container else false,
+            .unstated_pre = unstated_pre,
+            .unstated_post = unstated_post,
         };
         const quiet = t.quiet;
         t.quiet = true;
@@ -8111,31 +8795,42 @@ const Translation = struct {
         return fresh;
     }
 
-    /// The contract `contract` of the function called `name`, which the call
-    /// at `first` calls on the arguments `scope`, without the real asserts
-    /// whose conditions the translation cannot state, which `unstated` then
-    /// says.
-    fn stated(t: *Translation, first: Ast.TokenIndex, name: []const u8, scope: []const Local, contract: Contract, unstated: *bool) Error!Contract {
-        var pre: std.ArrayList(Expr) = .empty;
-        for (contract.pre) |e| {
-            const quiet = t.quiet;
-            t.quiet = true;
-            const p = t.proposition(e, scope, t.depth());
-            t.quiet = quiet;
-            _ = p catch |err| switch (err) {
+    /// The conditions `pre` that are propositions on the arguments `scope`,
+    /// and those that are none, which a call evaluates. Provisional name.
+    fn statedPre(t: *Translation, pre: []const Expr, scope: []const Local) Allocator.Error!struct { []const Expr, []const Expr } {
+        var stated: std.ArrayList(Expr) = .empty;
+        var others: std.ArrayList(Expr) = .empty;
+        const quiet = t.quiet;
+        t.quiet = true;
+        defer t.quiet = quiet;
+        for (pre) |e| {
+            const list = if (t.proposition(e, scope, t.depth())) |_| &stated else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Split => unreachable,
-                // A ghost block's own tree starts further on.
-                error.Unsupported => if (e.base == 0) {
-                    unstated.* = true;
-                    continue;
-                } else return t.unsupportedAt(first, "call of '{s}', whose contract zct cannot translate", .{name}),
+                error.Unsupported => &others,
             };
-            try pre.append(t.c.arena, e);
+            try list.append(t.c.arena, e);
         }
-        var kept = contract;
-        kept.pre = pre.items;
-        return kept;
+        return .{ stated.items, others.items };
+    }
+
+    /// `statedPre` for the postcondition `post` of a function that returns a
+    /// `ret`.
+    fn statedPost(t: *Translation, post: []const Ensures, ret: Type, scope: []const Local) Allocator.Error!struct { []const Ensures, []const Ensures } {
+        var stated: std.ArrayList(Ensures) = .empty;
+        var others: std.ArrayList(Ensures) = .empty;
+        const quiet = t.quiet;
+        t.quiet = true;
+        defer t.quiet = quiet;
+        for (post) |e| {
+            const list = if (t.resultPredicate(ensuredType(ret), &.{e}, scope, t.depth())) |_| &stated else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Split => unreachable,
+                error.Unsupported => &others,
+            };
+            try list.append(t.c.arena, e);
+        }
+        return .{ stated.items, others.items };
     }
 
     /// The types of the memory that the result of a call of `f`, with
@@ -8207,7 +8902,6 @@ const Translation = struct {
     fn addressOf(t: *Translation, operand: Node.Index, node: Node.Index, ty: ?Type, address: *?Address) Error!Value {
         const tree = t.source.tree;
         address.* = null;
-        if (t.source.ghost) return t.unsupportedAt(tree.nodeMainToken(node), "'&' in ghost code", .{});
         const root = try t.localHolding(operand);
         // Its own claims, such as that an index is in bounds.
         const child = if (root != null and tree.nodeTag(operand) == .identifier) t.locals.items[root.?].value.ty else (try t.expression(operand)).ty;
@@ -8327,6 +9021,7 @@ const Translation = struct {
     /// functions"). The summary counts it. Provisional name.
     fn uncheckedCall(t: *Translation, node: Node.Index, gap: Gap, receiver: ?Receiver, f: ?Target.Function) Error!Value {
         var buffer: [1]Node.Index = undefined;
+        if (t.source.ghost or t.step.s.role != .own) return t.failAt(t.source.tree.firstToken(node), "ghost code cannot call '{s}': zct has no contract for it", .{t.text(t.source.tree.fullCall(&buffer, node).?.ast.fn_expr)});
         const args = t.source.tree.fullCall(&buffer, node).?.ast.params;
         const signature = if (f) |function| try t.signatureOf(function, receiver, args) else null;
         var params: std.ArrayList(Type) = .empty;
@@ -8491,7 +9186,7 @@ const Translation = struct {
     fn recursionMeasure(t: *Translation, node: Node.Index, f: *const Callee, scope: []const Local, texts: []const []const u8) Error!void {
         const m = t.measure orelse return;
         const functions = t.file.functions;
-        const g = functions[f.function orelse return];
+        const g = functions[t.indexOf(f) orelse return];
         if (g.group != functions[t.index].group) return;
         const block = (if (g.status == .checked) g.measure else null) orelse {
             var buffer: [1]Node.Index = undefined;
@@ -8546,6 +9241,12 @@ const Translation = struct {
         };
         const b = if (cast_ and op != .shl and op != .shr) try t.expressionAs(rhs, a.ty, .plain) else try t.expression(rhs);
         if (a.ty == .unknown or b.ty == .unknown) return t.unreadResult(node, if (a.ty == .unknown) a.ty else b.ty);
+        if (t.isExact(op, a, b)) return t.exactly(switch (op) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+            else => unreachable,
+        }, a, b);
         if (op == .shl or op == .shr) return t.shift(node, op, a, b, rhs);
         return switch (op) {
             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap => t.arithmetic(node, op, a, b, claim),
@@ -8553,6 +9254,21 @@ const Translation = struct {
             .div, .mod => t.division(node, op, lhs, rhs, a, b),
             .shl, .shr => unreachable,
         };
+    }
+
+    /// Whether `op` on `a` and `b` is arithmetic on integers in ghost code
+    /// or a law, which is exact: no one runs it, or, as for a law that a test
+    /// runs, a value out of its type's range panics (design D2). Provisional
+    /// name.
+    fn isExact(t: *Translation, op: Op, a: Value, b: Value) bool {
+        if (op != .add and op != .sub and op != .mul) return false;
+        if (!t.source.ghost and !t.kind.proof()) return false;
+        return (a.ty == .int or a.ty == .comptime_int) and (b.ty == .int or b.ty == .comptime_int);
+    }
+
+    fn exactly(t: *Translation, op: core.Builtin, a: Value, b: Value) Allocator.Error!Value {
+        const level = try t.bind(.let, .many, "_", try t.call(op, &.{ try t.ref(a.operand), try t.ref(b.operand) }));
+        return .{ .operand = .{ .level = level }, .ty = .comptime_int, .exact = true };
     }
 
     /// The result of the operator of `node` on a value of the opaque type
@@ -8667,8 +9383,10 @@ const Translation = struct {
     fn negate(t: *Translation, node: Node.Index) Error!Value {
         const x = try t.expression(t.source.tree.nodeData(node).node);
         if (x.ty == .unknown) return t.unreadResult(node, x.ty);
-        const signed = x.ty == .comptime_int or (x.ty == .int and x.ty.int.min < 0);
+        const signed = x.ty == .comptime_int or (x.ty == .int and (x.ty.int.min < 0 or t.source.ghost));
         if (!signed) return t.unsupportedAt(t.source.tree.nodeMainToken(node), "'-' on '{s}'", .{x.ty.name()});
+        const zero: Value = .{ .operand = .{ .int = 0 }, .ty = .comptime_int };
+        if (t.isExact(.sub, zero, x)) return t.exactly(.sub, zero, x);
         const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.c.int(0), try t.ref(x.operand) })) };
         if (x.ty == .int) try t.fits(node, r, x.ty.int, t.text(node), true, false);
         return .{ .operand = r, .ty = x.ty };
@@ -8758,7 +9476,7 @@ const Translation = struct {
         const p = try t.hole(node, "{s} >= 0", .{t.text(lhs)}, "negative dividend");
         const q = try t.hole(node, "{s} != 0", .{t.text(rhs)}, "division by zero");
         const k = try t.quotient(.div, x.operand, d.operand, &.{ p, q });
-        return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty };
+        return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty, .exact = x.exact or d.exact };
     }
 
     /// `x - k * d`, with the product as the type of the quotient `k` spells
@@ -8809,7 +9527,7 @@ const Translation = struct {
         const floor = std.mem.eql(u8, name, "@divFloor") or std.mem.eql(u8, name, "@mod");
         if (floor and d.operand == .int and d.operand.int > 0) {
             const k = try t.quotient(.floorDiv, x.operand, d.operand, &.{try t.hole(node, "{s} > 0", .{t.text(rhs)}, "internal")});
-            return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty };
+            return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty, .exact = x.exact or d.exact };
         }
         const a = try t.ref(x.operand);
         const b = try t.ref(d.operand);
@@ -9449,7 +10167,7 @@ const Translation = struct {
     fn absurdAt(t: *Translation, token: Ast.TokenIndex, motive: Term, claim: []const u8, kind: []const u8, assumed: bool, floor: ?u32) Allocator.Error!Term {
         const h = try t.holeAt(token, "{s}", .{claim}, kind);
         const o = &t.obligations.items[t.obligations.items.len - 1];
-        o.assumed = assumed;
+        o.assumed = assumed or t.visit != null;
         o.floor = floor;
         return t.call(.absurd, &.{ motive, h });
     }
@@ -9498,6 +10216,7 @@ const Translation = struct {
     /// to an integer type only if it fits; a value of an integer type known
     /// at compile time, such as an array's length, keeps its type.
     fn peer(t: *Translation, node: Node.Index, a: Value, b: Value) Error!Type {
+        if ((a.exact or b.exact) and (a.ty == .int or a.exact or a.ty == .comptime_int) and (b.ty == .int or b.exact or b.ty == .comptime_int)) return .comptime_int;
         const ty = if (peerCoerces(a, b.ty)) b.ty else if (peerCoerces(b, a.ty)) a.ty else return t.mismatch(node, a.ty, b.ty);
         return switch (ty) {
             .int, .comptime_int, .float => ty,
@@ -9543,6 +10262,8 @@ const Translation = struct {
     /// A hole for an obligation reported at the offset `at` of the file.
     /// Inside a loop, it keeps the names of the binders in scope.
     fn holeAtOffset(t: *Translation, at: usize, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
+        // The callee's own check proves it.
+        if (t.visit != null) return t.assumedHole(at);
         std.debug.assert(t.obligations.items.len == t.c.holes);
         const names = try t.c.arena.alloc([]const u8, t.binders.items.len);
         const stamps = try t.c.arena.alloc(?Number, t.binders.items.len);
@@ -9769,6 +10490,7 @@ const Translation = struct {
         t.binders.shrinkRetainingCapacity(mark);
         while (t.bound.items.len > 0 and t.bound.items[t.bound.items.len - 1].level.? >= mark) t.bound.pop().?.level = null;
         while (t.parts.items.len > 0 and t.parts.items[t.parts.items.len - 1].depth > mark) _ = t.parts.pop();
+        while (t.unfoldings.items.len > 0 and t.unfoldings.items[t.unfoldings.items.len - 1].depth > mark) _ = t.unfoldings.pop();
     }
 
     /// What was read of `of` as `how` says, if it was.

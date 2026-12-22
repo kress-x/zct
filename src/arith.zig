@@ -28,6 +28,11 @@
 //! outgrows `Number`, the procedure gives up, which is an error, never a
 //! proof.
 //!
+//! Equal arguments give equal results: where a solution gives two atoms the
+//! same arguments, such as `xs[i]` and `xs[0]` with `i` at 0, but not the
+//! same value, the procedure adds that the arguments differ or the atoms are
+//! equal, and tries again.
+//!
 //! When a case has a solution, going back through its elimination steps
 //! gives each atom an integer value, the one nearest 0 that the constraints
 //! allow. The values are a counterexample only if the facts and the negated
@@ -50,6 +55,9 @@ pub const Limits = struct {
     constraints: usize = 256,
     /// The most cases to try while splitting the disjunctions.
     cases: usize = 64,
+    /// The most pairs of atoms to relate because their arguments may be
+    /// equal.
+    congruences: usize = 8,
 };
 
 /// Provisional name.
@@ -106,9 +114,9 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
         };
         if (near) |outcome| if (outcome == .refuted) return .proven;
         try graph.connect(&parts);
-        const values = switch (try p.decide(parts.items, graph.related.items, limits)) {
+        const values = switch (try p.settle(&graph, &parts, limits)) {
             .refuted => return .proven,
-            .open => |values| values,
+            .open => |open| open.values,
         };
         // The verdict also lists the facts about the operands of a product
         // in the goal, which the decision does not need, since it treats
@@ -122,25 +130,30 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     // impossible, holds only when the facts contradict each other, and
     // facts that share no atom cannot. Each group of facts connected
     // through their atoms is tried alone, after the negated goal alone.
+    // Equal arguments may still bring in the facts of another group.
     var gave_up = false;
     var seed: usize = 0;
+    const tried = try p.arena.alloc(bool, facts.len);
+    @memset(tried, false);
     while (true) {
-        if (p.decide(parts.items, graph.related.items, limits)) |outcome| {
+        if (p.settle(&graph, &parts, limits)) |outcome| {
             if (outcome == .refuted) return .proven;
         } else |err| switch (err) {
             error.GaveUp => gave_up = true,
             else => |other| return other,
         }
-        while (seed < facts.len and graph.taken[seed]) seed += 1;
+        for (tried, graph.taken) |*t, taken| t.* = t.* or taken;
+        while (seed < facts.len and tried[seed]) seed += 1;
         if (seed == facts.len) break;
         graph.unmark();
+        @memset(graph.taken, false);
         parts.clearRetainingCapacity();
         try parts.append(p.arena, negated);
         try graph.take(seed, &parts);
         try graph.connect(&parts);
     }
     if (gave_up) return error.GaveUp;
-    return unproven(c, facts, graph.taken, null);
+    return unproven(c, facts, tried, null);
 }
 
 /// The facts of `facts` that share an atom with `goal`, or with the
@@ -196,9 +209,9 @@ pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
     var parts: std.ArrayList(Formula) = .empty;
     for (floor..facts.len) |i| if (!claims[i]) try graph.take(i, &parts);
     try graph.connect(&parts);
-    const values = if (p.decide(parts.items, graph.related.items, limits)) |outcome| switch (outcome) {
+    const values = if (p.settle(&graph, &parts, limits)) |outcome| switch (outcome) {
         .refuted => null,
-        .open => |values| values,
+        .open => |open| open.values,
     } else |err| switch (err) {
         error.GaveUp => null,
         error.OutOfMemory => return error.OutOfMemory,
@@ -300,8 +313,22 @@ const Graph = struct {
 const Fact = struct { formula: Formula, atoms: []const u32 };
 
 /// Whether some formulas have no solution, and if they have one, the values
-/// that satisfy them when the procedure finds them.
-const Outcome = union(enum) { refuted, open: ?[]const Assignment };
+/// that satisfy them when the procedure finds them. `model` holds those of
+/// the constraints alone, where each product is an atom of its own.
+const Outcome = union(enum) {
+    refuted,
+    open: struct { values: ?[]const Assignment = null, model: ?Model = null },
+};
+
+/// A value for each atom with a column. Provisional name.
+const Model = struct {
+    column: []const ?u32,
+    values: []const Number,
+
+    fn of(m: Model, atom: u32) Number {
+        return if (atom < m.column.len) m.values[m.column[atom] orelse return 0] else 0;
+    }
+};
 
 /// The verdict for a goal left unproven, with the `facts` that were `taken`.
 fn unproven(c: *Core, facts: []const *const Value, taken: []const bool, values: ?[]const Assignment) Allocator.Error!Verdict {
@@ -442,14 +469,14 @@ const Prover = struct {
         try sum.coefs.append(p.arena, .{ .atom = atom, .value = k });
     }
 
-    /// The linear form of `v`, if it is a sum, a difference or a product by
-    /// a number. It is kept for the function's other obligations: values
+    /// The linear form of `v`, if it is a sum, a difference, a product by a
+    /// number or the length of `s[a..b]`, which is `b - a`. It is kept for the function's other obligations: values
     /// share their parts, and `x` twice in each `y = x +% x` of a chain
     /// would take exponential time to read as a tree.
     fn form(p: *Prover, v: *const Value) Error!?*const Linear {
         if (v.* != .neutral or v.neutral.head != .builtin) return null;
         switch (v.neutral.head.builtin) {
-            .add, .sub, .mul => {},
+            .add, .sub, .mul, .len => {},
             else => return null,
         }
         if (p.c.linear.get(v)) |f| return @ptrCast(@alignCast(f));
@@ -461,9 +488,12 @@ const Prover = struct {
         } else if (builtinArgs(v, .sub, 2)) |a| {
             try kept.linear(&sum, a[0], 1);
             try kept.linear(&sum, a[1], -1);
-        } else if (builtinArgs(v, .mul, 2)) |a| {
-            const n, const x = if (a[0].* == .int) .{ a[0].int, a[1] } else if (a[1].* == .int) .{ a[1].int, a[0] } else return null;
-            try kept.linear(&sum, x, n);
+        } else if (scaled(v)) |a| {
+            try kept.linear(&sum, a.of, a.by);
+        } else if (builtinArgs(v, .len, 2)) |a| {
+            const s = slicing(a[1]) orelse return null;
+            try kept.linear(&sum, s[3], 1);
+            try kept.linear(&sum, s[2], -1);
         } else return null;
         const f = try p.c.arena.create(Linear);
         f.* = sum;
@@ -471,22 +501,83 @@ const Prover = struct {
         return f;
     }
 
+    /// `sameSums`.
+    fn same(p: *Prover, a: *const Value, b: *const Value) Error!?bool {
+        if (try p.form(a) != null or try p.form(b) != null) {
+            var sum: Linear = .{};
+            try p.linear(&sum, a, 1);
+            return try p.isSum(&sum, b);
+        }
+        if (slicing(a) != null or slicing(b) != null) return try p.sameSpan(a, b, null);
+        const x = builtinArgs(a, .at, 6) orelse return null;
+        const y = builtinArgs(b, .at, 6) orelse return null;
+        if (slicing(x[1]) == null and slicing(y[1]) == null) return null;
+        if (!try check.convertible(p.c, p.depth, x[2], y[2])) return false;
+        return try p.sameSpan(x[1], y[1], .{ x[3], y[3] });
+    }
+
+    /// Whether the elements `at` of `a` and `b` are the same, or if it is
+    /// null, whether `a` and `b` are.
+    fn sameSpan(p: *Prover, a: *const Value, b: *const Value, at: ?[2]*const Value) Error!bool {
+        var x: Span = try .of(p, a);
+        var y: Span = try .of(p, b);
+        if (!try check.convertible(p.c, p.depth, x.base, y.base)) return false;
+        if (at) |i| {
+            try p.linear(&x.start, i[0], 1);
+            try p.linear(&y.start, i[1], 1);
+        }
+        if (!try p.sameLinear(&x.start, y.start)) return false;
+        if (at != null) return true;
+        if (x.end == null and y.end == null) return true;
+        const elem = (slicing(a) orelse slicing(b).?)[0];
+        for ([_]*Span{ &x, &y }) |span| if (span.end == null) {
+            const len = try normalize.apply(p.c, try normalize.apply(p.c, try normalize.eval(p.c, null, try p.c.builtin(.len)), elem), span.base);
+            span.end = .{};
+            try p.linear(&span.end.?, len, 1);
+        };
+        return p.sameLinear(&x.end.?, y.end.?);
+    }
+
+    fn isSum(p: *Prover, sum: *Linear, v: *const Value) Error!bool {
+        try p.linear(sum, v, -1);
+        return p.sameLinear(sum, .{});
+    }
+
+    /// Whether `a` is `b`; changes `a`.
+    fn sameLinear(p: *Prover, a: *Linear, b: Linear) Error!bool {
+        for (b.coefs.items) |cf| try p.term(a, cf.atom, try mul(-1, cf.value));
+        for (a.coefs.items) |cf| if (cf.value != 0) return false;
+        return a.constant == b.constant;
+    }
+
     /// The number of the atom `v`, which convertible values share. Whether
     /// two values are convertible does not depend on the facts, so the
     /// numbers are kept for all the obligations of a function.
     fn number(p: *Prover, v: *const Value) Allocator.Error!u32 {
         if (p.c.numbered.get(v)) |n| return n;
-        const like = try p.c.like.getOrPutValue(p.c.arena, try shape(p.c, v), .empty);
-        const n = for (like.value_ptr.items) |n| {
-            if (try check.convertible(p.c, p.depth, p.value(n), v)) break n;
-        } else n: {
-            const n: u32 = @intCast(p.c.atoms.items.len);
-            try p.c.atoms.append(p.c.arena, v);
-            try like.value_ptr.append(p.c.arena, n);
-            break :n n;
-        };
-        try p.c.numbered.put(p.c.arena, v, n);
-        return n;
+        const key = try shape(p.c, v);
+        // Comparing two values may number others, their parts.
+        var i: usize = 0;
+        const n = while (p.c.like.get(key)) |like| : (i += 1) {
+            if (i == like.items.len) break null;
+            if (try check.convertible(p.c, p.depth, p.value(like.items[i]), v)) break like.items[i];
+        } else null;
+        if (n) |found| {
+            try p.c.numbered.put(p.c.arena, v, found);
+            return found;
+        }
+        const new: u32 = @intCast(p.c.atoms.items.len);
+        try p.c.atoms.append(p.c.arena, v);
+        const outline = try outlineOf(p.c, v, true);
+        try p.c.forms.append(p.c.arena, outline);
+        if (outline) |o| {
+            const alike = try p.c.alike.getOrPutValue(p.c.arena, o, .empty);
+            try alike.value_ptr.append(p.c.arena, new);
+        }
+        const like = try p.c.like.getOrPutValue(p.c.arena, key, .empty);
+        try like.value_ptr.append(p.c.arena, new);
+        try p.c.numbered.put(p.c.arena, v, new);
+        return new;
     }
 
     /// The first value met of the atom numbered `n`.
@@ -507,17 +598,155 @@ const Prover = struct {
         if (!try search.include(&case, .{ .all = parts })) return .refuted;
         const values = switch (try search.solve(case)) {
             .refuted => return .refuted,
-            .open => |values| values orelse return .{ .open = null },
+            .open => |values| values orelse return .{ .open = .{} },
         };
-        var e: Evaluation = .{ .p = p, .column = column, .values = values };
+        const model: Model = .{ .column = column, .values = values };
+        var e: Evaluation = .{ .p = p, .model = model };
         const holds = e.holds(.{ .all = parts }) catch |err| switch (err) {
             error.GaveUp => false,
             else => |other| return other,
         };
-        if (!holds) return .{ .open = null };
+        if (!holds) return .{ .open = .{ .model = model } };
         const out = try p.c.arena.alloc(Assignment, e.read.items.len);
-        for (e.read.items, out) |a, *o| o.* = .{ .atom = p.value(a), .value = e.free(a) };
-        return .{ .open = out };
+        for (e.read.items, out) |a, *o| o.* = .{ .atom = p.value(a), .value = model.of(a) };
+        return .{ .open = .{ .values = out, .model = model } };
+    }
+
+    /// `decide` on the facts related to the goal so far, which are `parts`,
+    /// with equal arguments giving equal results.
+    fn settle(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), limits: Limits) Error!Outcome {
+        var outcome = try p.decide(parts.items, graph.related.items, limits);
+        for (0..limits.congruences) |_| {
+            if (outcome == .refuted) return .refuted;
+            const model = outcome.open.model orelse return outcome;
+            const lemma = try p.congruence(graph, model) orelse return outcome;
+            try graph.mark(lemma);
+            try parts.append(p.arena, lemma);
+            try graph.connect(parts);
+            outcome = p.decide(parts.items, graph.related.items, limits) catch |err| switch (err) {
+                error.GaveUp => return .{ .open = .{} },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+        return if (outcome == .refuted) .refuted else .{ .open = .{} };
+    }
+
+    /// That two atoms are equal or an argument of theirs differs, for two
+    /// that break this in `model`: both related to the goal, or one that is
+    /// and one that a fact not taken yet mentions. Null if there are none.
+    fn congruence(p: *Prover, graph: *const Graph, model: Model) Error!?Formula {
+        for ([_]bool{ true, false }) |both| for (graph.related.items) |a| {
+            const like = p.c.alike.get(p.c.forms.items[a] orelse continue).?;
+            for (like.items) |b| {
+                const near = b < graph.marked.items.len and graph.marked.items[b];
+                if (near != both or near and (b >= a or model.of(a) == model.of(b))) continue;
+                // Only a fact not taken yet tells more about `a`.
+                if (!near and (b >= graph.heads.len or graph.heads[b] == null)) continue;
+                if (try p.congruent(a, b, model)) |lemma| return lemma;
+            }
+        };
+        return null;
+    }
+
+    /// That the atoms `a` and `b` are equal or an argument of theirs
+    /// differs, if `model` gives them the same arguments.
+    fn congruent(p: *Prover, a: u32, b: u32, model: Model) Error!?Formula {
+        var differences: std.ArrayList(Linear) = .empty;
+        if (!try p.differ(p.value(a), p.value(b), &differences, true)) return null;
+        const parts = try p.arena.alloc(Formula, 1 + 2 * differences.items.len);
+        for (differences.items, 0..) |*d, k| {
+            var sum: Number = d.constant;
+            for (d.coefs.items) |cf| sum = try add(sum, try mul(cf.value, model.of(cf.atom)));
+            if (sum != 0) return null;
+            const opposite = try p.arena.dupe(Coef, d.coefs.items);
+            for (opposite) |*cf| cf.value = try sub(0, cf.value);
+            parts[1 + 2 * k] = .{ .leaf = .{ .coefs = d.coefs.items, .bound = try sub(-1, d.constant) } };
+            parts[2 + 2 * k] = .{ .leaf = .{ .coefs = opposite, .bound = try add(-1, d.constant) } };
+        }
+        const both = try p.arena.alloc(Formula, 2);
+        for (both, [_]Number{ 1, -1 }) |*f, sign| {
+            f.* = .{ .leaf = .{ .coefs = try p.arena.dupe(Coef, &.{ .{ .atom = a, .value = sign }, .{ .atom = b, .value = -sign } }), .bound = 0 } };
+        }
+        parts[0] = .{ .all = both };
+        return .{ .any = parts };
+    }
+
+    /// Whether `a` and `b` are the same value once each of `differences`,
+    /// which this adds to, is 0. At the `top` they are atoms known to
+    /// differ.
+    fn differ(p: *Prover, a: *const Value, b: *const Value, differences: *std.ArrayList(Linear), top: bool) Error!bool {
+        if (!top) {
+            if (try p.isInt(a) or try p.isInt(b)) return p.difference(differences, .{}, a, .{}, b);
+            if (try check.convertible(p.c, p.depth, a, b)) return true;
+        }
+        if (a.* == .record and b.* == .record) return p.entriesDiffer(a.record, b.record, differences);
+        if (a.* == .inject and b.* == .inject) return std.mem.eql(u8, a.inject.name, b.inject.name) and try p.differ(a.inject.payload, b.inject.payload, differences, false);
+        if (a.* != .neutral or b.* != .neutral) return false;
+        if (builtinArgs(a, .at, 6)) |x| if (builtinArgs(b, .at, 6)) |y| {
+            const v: Span = try .of(p, x[1]);
+            const w: Span = try .of(p, y[1]);
+            return try p.differ(v.base, w.base, differences, false) and try check.convertible(p.c, p.depth, x[2], y[2]) and
+                try p.difference(differences, v.start, x[3], w.start, y[3]);
+        };
+        // Two versions of memory are never compared: nothing tells that they
+        // are the same.
+        if (builtinArgs(a, .load, 3)) |x| if (builtinArgs(b, .load, 3)) |y| {
+            return try check.convertible(p.c, p.depth, x[2], y[2]) and try p.differ(x[1], y[1], differences, false);
+        };
+        var skipped: usize = 0;
+        switch (a.neutral.head) {
+            .level => |l| if (b.neutral.head != .level or b.neutral.head.level != l) return false,
+            .builtin => |x| {
+                if (b.neutral.head != .builtin or check.untagged(b.neutral.head.builtin) != check.untagged(x)) return false;
+                skipped = check.proofs(x).count;
+            },
+            .field => |f| {
+                if (b.neutral.head != .field or !std.mem.eql(u8, f.name, b.neutral.head.field.name)) return false;
+                if (!try p.differ(f.record, b.neutral.head.field.record, differences, false)) return false;
+            },
+            .hole, .rec, .match => return false,
+        }
+        var x = a.neutral.spine;
+        var y = b.neutral.spine;
+        while (x != null and y != null) : ({
+            x = x.?.next;
+            y = y.?.next;
+        }) {
+            if (skipped > 0) skipped -= 1 else if (!try p.differ(x.?.value, y.?.value, differences, false)) return false;
+        }
+        return x == null and y == null;
+    }
+
+    fn entriesDiffer(p: *Prover, a: []const normalize.Entry, b: []const normalize.Entry, differences: *std.ArrayList(Linear)) Error!bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !try p.differ(x.value, y.value, differences, false)) return false;
+        return true;
+    }
+
+    /// Adds `a + x - (b + y)` to `differences`, unless it is 0. False if it
+    /// never is.
+    fn difference(p: *Prover, differences: *std.ArrayList(Linear), a: Linear, x: *const Value, b: Linear, y: *const Value) Error!bool {
+        var sum: Linear = .{ .constant = try sub(a.constant, b.constant) };
+        for (a.coefs.items) |cf| try p.term(&sum, cf.atom, cf.value);
+        for (b.coefs.items) |cf| try p.term(&sum, cf.atom, try sub(0, cf.value));
+        try p.linear(&sum, x, 1);
+        try p.linear(&sum, y, -1);
+        for (sum.coefs.items) |cf| {
+            if (cf.value != 0) break;
+        } else return sum.constant == 0;
+        try differences.append(p.arena, sum);
+        return true;
+    }
+
+    /// Whether `v` is known to be an `Int`: a number, a sum, or a value that
+    /// a fact or a goal compares. Provisional name.
+    fn isInt(p: *Prover, v: *const Value) Error!bool {
+        if (v.* == .int or p.c.numbered.contains(v) or try p.form(v) != null) return true;
+        if (v.* != .neutral) return false;
+        const like = p.c.like.get(try shape(p.c, v)) orelse return false;
+        const n = like.items.len;
+        for (0..n) |i| if (try check.convertible(p.c, p.depth, p.value(p.c.like.get(try shape(p.c, v)).?.items[i]), v)) return true;
+        return false;
     }
 
     /// Whether `leaves` have no solution, by Fourier-Motzkin elimination.
@@ -668,8 +897,7 @@ const Search = struct {
 /// columns for the free atoms, which are those that are not products.
 const Evaluation = struct {
     p: *Prover,
-    column: []const ?u32,
-    values: []const Number,
+    model: Model,
     /// The free atoms read so far, by index, each once.
     read: std.ArrayList(u32) = .empty,
 
@@ -696,15 +924,11 @@ const Evaluation = struct {
         if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .mul, 2)) |a| return mul(try e.term(a[0]), try e.term(a[1]));
+        if (builtinArgs(v, .len, 2)) |a| if (slicing(a[1])) |s| return sub(try e.term(s[3]), try e.term(s[2]));
         const i = try e.p.number(v);
         if (std.mem.indexOfScalar(u32, e.read.items, i) == null) try e.read.append(e.p.arena, i);
-        return e.free(i);
-    }
-
-    /// The value of free atom `i`: its column's, or 0 when it has none,
-    /// as for an atom met only inside a product.
-    fn free(e: *const Evaluation, i: u32) Number {
-        return if (i < e.column.len) e.values[e.column[i] orelse return 0] else 0;
+        // An atom met only inside a product may have no column.
+        return e.model.of(i);
     }
 };
 
@@ -741,18 +965,67 @@ fn backSubstitute(arena: Allocator, steps: []const Step, columns: u32) Allocator
     return values;
 }
 
+/// `s[a..b]` as a part of a value that is no such slice itself: from
+/// `start` to `end`, or all of `base` if `end` is null. Provisional name.
+const Span = struct {
+    base: *const Value,
+    start: Linear = .{},
+    end: ?Linear = null,
+
+    fn of(p: *Prover, v: *const Value) Error!Span {
+        const outer = slicing(v) orelse return .{ .base = v };
+        var span: Span = .{ .base = outer[1], .end = .{} };
+        try p.linear(&span.start, outer[2], 1);
+        try p.linear(&span.end.?, outer[3], 1);
+        while (slicing(span.base)) |a| : (span.base = a[1]) {
+            try p.linear(&span.start, a[2], 1);
+            try p.linear(&span.end.?, a[2], 1);
+        }
+        return span;
+    }
+};
+
+/// Whether `a` and `b` are the same value because sums are, however they are
+/// written: `1 + (i - 1)` is `i`, `xs[1..][i]` is `xs[1 + i]`, and
+/// `xs[1..][1..]` is `xs[2..]`. Null if neither is a sum, a slice of a slice
+/// or an element of one, which compare part by part, or if a number in them
+/// outgrows `Number`. Provisional name.
+pub fn sameSums(c: *Core, depth: u32, a: *const Value, b: *const Value) Allocator.Error!?bool {
+    var p: Prover = .{ .c = c, .arena = c.arena, .depth = depth };
+    return p.same(a, b) catch |err| switch (err) {
+        error.GaveUp => null,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// The arguments `T`, `s`, `a` and `b` of the slice `s[a..b]`, if `v` is
+/// one.
+fn slicing(v: *const Value) ?[4]*const Value {
+    const a = builtinArgs(v, .value, 3) orelse return null;
+    const s = builtinArgs(a[2], .slice, 7) orelse return null;
+    return s[0..4].*;
+}
+
+/// The factors of `v`, if it is a product by a number.
+fn scaled(v: *const Value) ?struct { by: Number, of: *const Value } {
+    const a = builtinArgs(v, .mul, 2) orelse return null;
+    if (a[0].* == .int) return .{ .by = a[0].int, .of = a[1] };
+    if (a[1].* == .int) return .{ .by = a[1].int, .of = a[0] };
+    return null;
+}
+
 fn junction(parts: []const Formula, conjunction: bool) Formula {
     return if (conjunction) .{ .all = parts } else .{ .any = parts };
 }
 
-/// The `n` arguments of `v` when it is built-in `b`, first argument first.
-/// Well-typed facts and `Int` terms apply `b` to all `n` of them.
 /// A number that is the same for values that are convertible, and seldom for
 /// others: what the value is a variable of, a field of or a call of. Most
 /// atoms differ there, and comparing them in full takes most of the time.
+/// The number of a sum is the sum of those of its terms, so that every way
+/// to write it has the same.
 fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
     switch (v.*) {
-        .int => |n| return std.hash.int(@as(u64, @truncate(@as(u256, @bitCast(n))))),
+        .int => |n| return literalShape(n),
         .neutral, .inject, .record => {},
         // A definition and what it stands for are convertible, and only
         // types have names.
@@ -765,7 +1038,47 @@ fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
     return n;
 }
 
+fn literalShape(n: Number) u64 {
+    return @as(u64, @truncate(@as(u256, @bitCast(n)))) *% 0xd6e8feb86659fd93;
+}
+
+/// The shape of the value that `Span.of(v)` is a part of, and how far into
+/// it that part starts, with what tells its end apart. Provisional name.
+fn spanShape(c: *Core, v: *const Value) Allocator.Error!struct { base: u64, start: u64, end: u64 } {
+    const outer = slicing(v) orelse return .{ .base = try shape(c, v), .start = 0, .end = 0 };
+    var base = outer[1];
+    var start = try shape(c, outer[2]);
+    var end = try shape(c, outer[3]);
+    while (slicing(base)) |a| : (base = a[1]) {
+        const more = try shape(c, a[2]);
+        start +%= more;
+        end +%= more;
+    }
+    const inner = try shape(c, base);
+    return .{ .base = inner, .start = start, .end = end -% builtinShape(.len, &.{ try shape(c, outer[0]), inner }) };
+}
+
+/// The shape of the built-in `b` applied to arguments with the shapes
+/// `args`, but for its proofs.
+fn builtinShape(b: core.Builtin, args: []const u64) u64 {
+    var sum: u64 = @backingInt(check.untagged(b));
+    for (args) |a| sum = sum *% 31 +% a;
+    return (sum *% 31 +% @backingInt(std.meta.Tag(normalize.Head).builtin)) *% 0x9e3779b97f4a7c15;
+}
+
 fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
+    if (builtinArgs(v, .add, 2)) |a| return try shape(c, a[0]) +% try shape(c, a[1]);
+    if (builtinArgs(v, .sub, 2)) |a| return try shape(c, a[0]) -% try shape(c, a[1]);
+    if (scaled(v)) |a| return @as(u64, @truncate(@as(u256, @bitCast(a.by)))) *% try shape(c, a.of);
+    if (builtinArgs(v, .len, 2)) |a| if (slicing(a[1])) |s| return try shape(c, s[3]) -% try shape(c, s[2]);
+    if (builtinArgs(v, .at, 6)) |a| {
+        const span = try spanShape(c, a[1]);
+        return builtinShape(.at, &.{ span.base, try shape(c, a[2]), span.start +% try shape(c, a[3]) });
+    }
+    if (slicing(v) != null) {
+        const span = try spanShape(c, v);
+        return span.base +% span.start *% 0x9fb21c651e98df25 +% span.end *% 0xe7037ed1a0b428db;
+    }
     switch (v.*) {
         .neutral => {},
         .inject => |n| return std.hash.Wyhash.hash(0, n.name) +% try shape(c, n.payload),
@@ -779,21 +1092,44 @@ fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
     const own: u64 = @backingInt(std.meta.activeTag(v.neutral.head));
     const inner: u64 = switch (v.neutral.head) {
         .level => |l| l,
-        .builtin => |b| builtin: {
-            var sum: u64 = @backingInt(check.untagged(b));
+        .builtin => |b| {
+            var args: std.ArrayList(u64) = .empty;
             var spine = v.neutral.spine;
             // The last arguments of some are proofs, which may differ.
             for (0..check.proofs(b).count) |_| {
                 spine = (spine orelse break).next;
             }
-            while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% try shape(c, cell.value);
-            break :builtin sum;
+            while (spine) |cell| : (spine = cell.next) try args.append(c.arena, try shape(c, cell.value));
+            std.mem.reverse(u64, args.items);
+            return builtinShape(b, args.items);
         },
         .field => |f| try shape(c, f.record) +% std.hash.Wyhash.hash(0, f.name),
         .match => |m| try shape(c, m.scrutinee),
         .hole, .rec => 0,
     };
     return (inner *% 31 +% own) *% 0x9e3779b97f4a7c15;
+}
+
+/// A number that two values share if they may be the same but for integers
+/// in them, such as `xs[i]` and `xs[j]` in one version of memory. Null for a
+/// variable at the `top`, and for a value that has no such parts.
+/// Provisional name.
+fn outlineOf(c: *Core, v: *const Value, top: bool) Allocator.Error!?u64 {
+    if (v.* != .neutral) return if (top) null else 0;
+    if (builtinArgs(v, .value, 3)) |a| if (slicing(v) == null) return outlineOf(c, a[2], top);
+    if (builtinArgs(v, .at, 6)) |a| {
+        var base = a[1];
+        while (slicing(base)) |s| base = s[1];
+        return builtinShape(.at, &.{ (try outlineOf(c, base, false)).?, try shape(c, a[2]) });
+    }
+    if (builtinArgs(v, .load, 3)) |a| return builtinShape(.load, &.{ (try outlineOf(c, a[1], false)).?, try shape(c, a[2]) });
+    if (builtinArgs(v, .atArray, 6)) |a| return builtinShape(.atArray, &.{(try outlineOf(c, a[2], false)).?});
+    return switch (v.neutral.head) {
+        .level => |l| if (top and v.neutral.spine == null) null else (@as(u64, l) *% 31 +% check.spineLength(v.neutral.spine)) *% 0x9e3779b97f4a7c15,
+        .builtin => |b| builtinShape(b, &.{}),
+        .field => |f| (try outlineOf(c, f.record, false)).? *% 31 +% std.hash.Wyhash.hash(0, f.name),
+        .hole, .rec, .match => if (top) null else 0,
+    };
 }
 
 /// The two integers that the product, quotient or shift `v` is computed

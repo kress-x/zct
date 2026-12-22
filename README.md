@@ -8,7 +8,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 16,000 lines in 2 seconds. Of its 695 functions there, 392 pass without any annotation, though they rest on about 1,500 calls and 390 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
 
-Laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until ownership lands, zct finds no leak, double free or use after free.
+It also proves laws: claims about whole functions, such as that `count(xs, v)` is never more than `xs.len`, written as Zig functions that a test can run. Ownership comes next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until it lands, zct finds no leak, double free or use after free.
 
 ## Example
 
@@ -43,7 +43,7 @@ test "pivot" {
 }
 ```
 
-This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code`, and exits with status 1.
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code`, and exits with status 1.
 
 - `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
 - `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
@@ -57,7 +57,7 @@ A function is checked when its file starts with `//@ check`, or when an annotati
 - `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. For a function that returns `E!T` or `?T`, `r` is the `T`, so `P` says nothing about an error or `null`. A function may have several `ensures` lines.
 - `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet, or an `extern fn`, which has no body. The summary line counts trusted functions.
 - `//@ decreases m`: the measure of a recursive function, an integer expression of its parameters. At each recursive call, including one through other functions that call back, `m` must be at least zero and the callee's measure must be smaller than `m`. A recursive function without one is still checked, but zct does not prove that it ends.
-- `law`, `lemma` and `spec` are reserved for laws and proofs. zct reports them as unsupported for now.
+- `//@ law`, `//@ lemma` and `//@ spec`: the function states or proves something about others. See [Laws](#laws).
 
 Before a `while` or `for` loop, `//@ invariant P` states what holds at the start of each iteration, and `//@ decreases m` gives the loop's measure. A `while` loop needs a `decreases` for zct to prove that it ends, and so does a `for` over an open range such as `0..`.
 
@@ -68,7 +68,41 @@ In a checked function:
 - A `comptime assert` is a fact, since the compiler checks it.
 - Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, `unreachable` and `@panic` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
 
-Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if` and `//@ switch`. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
+Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if`, `//@ switch` and calls. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. It may call a checked function that changes nothing and that zct proves to end. Its arithmetic is exact: `x + y` in ghost code never overflows. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
+
+## Laws
+
+A law is a function marked `//@ law` that says what is true of other functions, for every argument:
+
+```zig
+//@ ensures |n| n <= xs.len
+//@ decreases xs.len
+fn count(xs: []const u8, v: u8) usize {
+    if (xs.len == 0) return 0;
+    const rest = count(xs[1..], v);
+    return if (xs[0] == v) rest + 1 else rest;
+}
+
+/// No byte is counted for two values.
+//@ law
+//@ decreases xs.len
+fn countTwo(xs: []const u8, v: u8, w: u8) void {
+    assert(v != w);
+    //@ if (xs.len > 0) countTwo(xs[1..], v, w);
+    assert(count(xs, v) + count(xs, w) <= xs.len);
+}
+```
+
+- A law returns `void` and holds only `const` declarations, `assert` calls and ghost code. Its leading asserts are its hypotheses, up to the first one that calls code or the last one, and the other asserts are its claims. zct proves every claim for all arguments that meet the hypotheses, and the summary line counts the laws proven.
+- A claim that calls a function sees one level into its body, on each of its paths, if the function always ends: its `while` loops and its recursion have a `decreases`. Of any other function, zct knows only what its `ensures` says.
+- When a claim needs more, write the steps in ghost code. A ghost `assert` is a step on the way. A ghost call of another law proves its hypotheses and gives its claims. A ghost `if` or `switch` splits the proof into cases.
+- A law with a `decreases` may call itself in ghost code on smaller arguments, which is a proof by induction, as `countTwo` does above.
+- `//@ lemma` marks a law that only helps to prove others.
+- `//@ spec` marks a function that exists to state rules, such as `isSorted(xs)`. It must end and change nothing. An `ensures`, a ghost `assert` at the start of a body, and a claim may call it, and it unfolds there.
+- A law is still a Zig function, so call each one from a `test` block with a few arguments. A false claim then panics at its `assert`.
+- Ordinary code can use a law too: a ghost call such as `//@ countTwo(xs, 'a', 'b');` proves its hypotheses there and gives its claims.
+
+[`tests/cases/laws.zig`](tests/cases/laws.zig) and [`tests/cases/specs.zig`](tests/cases/specs.zig) show each form, and what zct says when a law is false.
 
 ## Running zct
 
@@ -84,7 +118,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked and trusted, the calls from checked code to functions zct does not check, and the calls that zct warns about.
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, and the calls that zct warns about.
 
 ## Checking a project
 
@@ -122,7 +156,7 @@ A passing run proves less than it seems in these cases:
 
 - zct does not see a read of `undefined` memory: such a value counts as any value of its type.
 - An operation on a value whose type zct cannot read, such as a field of an untagged union or arithmetic on a `c_long`, is assumed not to trap. The summary line counts these places as unchecked operations, and a note names each such type.
-- A leading `assert` that zct cannot state, such as `assert(isAscii(c))`, is no condition that callers must prove. The summary line counts each call of such a function as an unchecked call, and a note names the function. The same holds for the asserts inside the standard library's functions.
+- A leading `assert` that zct cannot state, such as one that calls a function zct does not check, is no condition that callers must prove. The summary line counts each call of such a function as an unchecked call, and a note names the function. The same holds for the asserts inside the standard library's functions.
 - zct assumes that `trusted` functions meet their contracts.
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()`, calls through an alias such as `const fetch = get;` and paths of more than two names such as `mod.Type.f(...)`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
@@ -144,10 +178,13 @@ A checked function that uses one of these gets an `unsupported construct` error:
 - a capture by pointer in a `switch`, `|*v|`, a capture of the tag, `|v, tag|`, and an assignment to a union's field
 - a `for` over unbounded ranges only, such as `for (0..) |i|`
 - an `@import` inside a function, a `noalias` parameter, and a struct literal of `std.ArrayList`
-- in ghost code: calls, loops and `defer`
+- in ghost code: `var`, loops and `defer`
 
 What to write instead when zct cannot prove something true:
 
+- **A law about a loop** knows of the loop's result only what the function's `ensures` says, since zct does not look into a loop's iterations. State the fact as an `invariant` and an `ensures`, or write the function with recursion.
+- **A law about a function that writes memory** can call it only in its claims, not as a statement of its own, and no ghost code can call it.
+- **The `ensures` of a function that returns `?T` or `E!T`**, when it calls a function, is proven but not known to callers.
 - **After a loop**, zct knows of a local that the loop assigns only its type's range, the loop's `invariant`s and that the loop's condition is false. An unsigned local that the loop only adds to is also at least what it was before. For anything more, write an `//@ invariant`.
 - **After a call of a standard library function**, zct knows only the result's type, unless its contract table, [`src/std_table.zig`](src/std_table.zig), has the function. The table holds `std.mem.eql`, `std.mem.indexOfScalar`, `std.math.maxInt`, `std.math.minInt`, and the usual methods of `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList`. It does not know that `append` makes a list longer. To say more, wrap the call in a `//@ trusted` function with an `ensures`.
 - **After a write to memory**, zct keeps what it knew only about values that the write cannot reach, as the paragraph above says. Copy a value into a `const` before the write to keep it.

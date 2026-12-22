@@ -409,4 +409,4 @@ fn clearedThrough(r: *Register) void {
 // expect: lib/geometry.zig:16:9: note: 'origin' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:34:9: note: 'reset' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:45:13: note: 'at' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 42 functions checked, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation
+// expect: zct: 42 functions checked, 0 laws proven, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation

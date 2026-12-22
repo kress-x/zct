@@ -16,6 +16,9 @@
 //! does not parse, ends in `.zig.invalid` instead, because `zig build test`
 //! compiles every `.zig` file under `tests/`.
 //!
+//! Each law of a case must be called in one of its `test` blocks, so that
+//! `zig build test` also runs it.
+//!
 //! usage: run_cases <zct> <cases directory>
 
 const std = @import("std");
@@ -49,6 +52,11 @@ pub fn main(init: std.process.Init) !u8 {
     for (cases.items) |path| {
         const text = try dir.readFileAlloc(io, path, arena, .unlimited);
         const expected = try expectations(arena, path, text);
+        if (uncalledLaw(text)) |name| {
+            failed += 1;
+            std.debug.print("case {s}: no test calls the law '{s}'\n", .{ path, name });
+            continue;
+        }
         const result = try std.process.run(arena, io, .{ .argv = &.{ zct, "check", path }, .cwd = .{ .dir = dir } });
         if (matches(expected, try relevant(arena, expected, result.stderr), result.term)) continue;
         failed += 1;
@@ -93,6 +101,26 @@ fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.
         try lines.append(arena, if (rest.len > 0 and std.ascii.isDigit(rest[0])) try std.mem.concat(arena, u8, &.{ path, ":", rest }) else rest);
     }
     return lines.items;
+}
+
+/// The name of the first law in `text` that no `test` block calls. Tests
+/// come last in a case, so any call after the first one counts.
+fn uncalledLaw(text: []const u8) ?[]const u8 {
+    const tests = text[std.mem.indexOf(u8, text, "\ntest ") orelse text.len ..];
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, "//@ law\n")) |at| {
+        rest = rest[at..];
+        const start = (std.mem.indexOf(u8, rest, "fn ") orelse return null) + "fn ".len;
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '(') orelse return null;
+        // With its parenthesis, and not as the end of another name.
+        const call = rest[start .. end + 1];
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, tests, from, call)) |i| : (from = i + 1) {
+            if (!std.ascii.isAlphanumeric(tests[i - 1]) and tests[i - 1] != '_') break;
+        } else return rest[start..end];
+        rest = rest[end..];
+    }
+    return null;
 }
 
 fn expectedStatus(expected: []const []const u8) u8 {
@@ -151,6 +179,16 @@ test "expectations are the expect comments in order, with the case's path" {
     try testing.expectEqualStrings("x.zig:3:5: note: b", lines[1]);
     try testing.expectEqualStrings("lib/y.zig:2:1: note: c", lines[2]);
     try testing.expectEqualStrings("zct: 1 function checked", lines[3]);
+}
+
+test "a law that no test calls is found" {
+    const law = "//@ law\n//@ decreases n\npub fn holds(n: u8) void {}\n";
+    try testing.expectEqual(null, uncalledLaw("fn f() void {}\n"));
+    try testing.expectEqualStrings("holds", uncalledLaw(law).?);
+    try testing.expectEqualStrings("holds", uncalledLaw(law ++ "fn f() void {\n    holds(1);\n}\n").?);
+    try testing.expectEqualStrings("holds", uncalledLaw(law ++ "\ntest \"t\" {\n    upholds(1);\n}\n").?);
+    try testing.expectEqual(null, uncalledLaw(law ++ "\ntest \"t\" {\n    upholds(1);\n    holds(1);\n}\n"));
+    try testing.expectEqualStrings("other", uncalledLaw(law ++ "//@ law\nfn other() void {}\n\ntest \"t\" {\n    holds(1);\n}\n").?);
 }
 
 test "a case is compared without notes or the summary unless it expects them" {

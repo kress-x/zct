@@ -134,6 +134,25 @@ test "a function into Empty is a negation, and a function into anything else tel
     try expectUnproven("(x: Int) -> (le(x, 0) -> Bool) -> le(1, x)");
 }
 
+test "equal arguments give equal results" {
+    try expectProven("(f: Int -> Int) -> (i: Int) -> (j: Int) -> Eq(Int, i, j) -> le(f(i), f(j))");
+    try expectProven("(f: Int -> Int -> Int) -> (i: Int) -> (j: Int) -> (k: Int) -> le(i, 0) -> le(0, i) -> Eq(Int, j, k) -> Eq(Int, f(i, k), f(0, j))");
+    try expectUnproven("(f: Int -> Int) -> (i: Int) -> (j: Int) -> le(i, j) -> le(f(i), f(j))");
+    try expectUnproven("(f: Int -> Int) -> (g: Int -> Int) -> (i: Int) -> (j: Int) -> Eq(Int, i, j) -> le(f(i), g(j))");
+    // Facts that share no atom contradict each other through one.
+    try expectProven("(f: Int -> Int) -> (i: Int) -> (j: Int) -> lt(f(i), f(j)) -> Eq(Int, i, j) -> Empty");
+    // The third value is one of the other two.
+    try expectProven("(f: Int -> Int) -> (i: Int) -> le(0, i) -> le(i, 1) -> le(f(0), 5) -> le(f(1), 5) -> le(f(i), 5)");
+    try expectUnproven("(f: Int -> Int) -> (i: Int) -> le(0, i) -> le(i, 2) -> le(f(0), 5) -> le(f(1), 5) -> le(f(i), 5)");
+}
+
+test "two elements in the same memory are equal when their indexes are, and not in two memories" {
+    const two = "(s: Slice(Int)) -> (m: Int) -> (n: Int) -> (i: Int) -> (j: Int) -> (a: le(0, i)) -> (b: lt(i, len(Int, s))) -> (c: le(0, j)) -> (d: lt(j, len(Int, s))) -> le(i, j) -> le(j, i) -> ";
+    try expectProven(two ++ "Eq(Int, at(Int, s, m, i, a, b), at(Int, s, m, j, c, d))");
+    try expectUnproven(two ++ "Eq(Int, at(Int, s, m, i, a, b), at(Int, s, n, j, c, d))");
+    try expectUnproven(two ++ "Eq(Int, m, n) -> Eq(Int, at(Int, s, m, i, a, b), at(Int, s, n, j, c, d))");
+}
+
 test "an equality at a type other than Int tells nothing" {
     try expectUnproven("(p: Bool) -> (q: Bool) -> Eq(Bool, p, q) -> Eq(Bool, q, p)");
 }

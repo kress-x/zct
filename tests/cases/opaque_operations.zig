@@ -129,4 +129,4 @@ test "each function runs on values that do not trap" {
     try expectEqual(4, replaced(.{ .bits = bits, .count = 1 }));
     try expectEqual(2, picked(&.{bits}, 0));
 }
-// expect: zct: 13 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 15 unchecked operations
+// expect: zct: 13 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 15 unchecked operations

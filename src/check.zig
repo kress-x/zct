@@ -494,7 +494,7 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return definition.* != .named and try convertible(c, depth, definition, b);
         },
         .sort => |s| return b.* == .sort and b.sort == s,
-        .int => |n| return b.* == .int and b.int == n,
+        .int => |n| return if (b.* == .int) b.int == n else try arith.sameSums(c, depth, a, b) orelse false,
         .pi => |p| {
             if (b.* != .pi or b.pi.multiplicity != p.multiplicity) return false;
             if (!try convertible(c, depth, p.domain, b.pi.domain)) return false;
@@ -515,6 +515,7 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
         .inject => |n| return b.* == .inject and std.mem.eql(u8, n.name, b.inject.name) and
             try convertible(c, depth, n.payload, b.inject.payload),
         .neutral => |n| {
+            if (try arith.sameSums(c, depth, a, b)) |same| return same;
             if (b.* != .neutral) return false;
             const same_head = switch (n.head) {
                 .level => |l| b.neutral.head == .level and b.neutral.head.level == l,
@@ -561,7 +562,7 @@ pub fn proofs(b: core.Builtin) struct { count: usize, of: usize } {
     };
 }
 
-fn spineLength(spine: normalize.Spine) usize {
+pub fn spineLength(spine: normalize.Spine) usize {
     var n: usize = 0;
     var s = spine;
     while (s) |cell| : (s = cell.next) n += 1;

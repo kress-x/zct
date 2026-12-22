@@ -69,4 +69,4 @@ test ranges {
     try std.testing.expectEqual(10, ranges(1, 2, 3, 4));
     try std.testing.expectEqual(6, rangesWrong(1, 2, 3));
 }
-// expect: zct: 6 functions checked, 1 trusted, 3 unchecked calls, 0 calls from unchecked code
+// expect: zct: 6 functions checked, 0 laws proven, 1 trusted, 3 unchecked calls, 0 calls from unchecked code

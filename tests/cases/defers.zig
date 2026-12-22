@@ -261,4 +261,4 @@ test "each function runs on values that do not trap" {
     _ = try passOn(3);
     _ = ghostDefer(3);
 }
-// expect: zct: 21 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+// expect: zct: 21 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
