@@ -46,6 +46,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // tests/readme.zig checks that the README shows its example case as it
+    // is; a file outside tests/ can only be embedded as a module.
+    const readme = b.createModule(.{ .root_source_file = b.path("README.md") });
 
     // `zig build bench` regenerates bench/generated.zig, then times zct,
     // built with ReleaseFast, checking it together with examples/.
@@ -112,7 +115,10 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path(path),
                     .target = target,
                     .optimize = optimize,
-                    .imports = &.{.{ .name = "zct", .module = lib }},
+                    .imports = &.{
+                        .{ .name = "zct", .module = lib },
+                        .{ .name = "readme", .module = readme },
+                    },
                 }),
             });
             test_step.dependOn(&b.addRunArtifact(file_test).step);

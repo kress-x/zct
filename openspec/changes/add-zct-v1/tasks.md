@@ -33,7 +33,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [x] 3.10 Add `examples/bugs/` pairs for overflow in an average, division by a value that can be zero, and slicing past the end; verify each buggy file fails at its seeded line, each twin passes, and both compile with `zig test`
 - [x] 3.11 Add the benchmark generator and `zig build bench` with ReleaseFast, per-phase timing and the one-second budget, with a `-Dbudget-ms` option for testing; verify it passes on klap1-mac and fails with `-Dbudget-ms=1`
 - [x] 3.12 Add the sample consumer project in `examples/consumer/` depending on zct by path, with `zig build check` and an install step that depends on it; verify `zig build check` and `zig build` fail with a seeded bug and pass without it
-- [ ] 3.13 Write the README: the syntax, `zct check`, the consumer setup and the soundness gaps known so far; verify its example is a `tests/cases/` file that passes
+- [x] 3.13 Write the README: the syntax, `zct check`, the consumer setup and the soundness gaps known so far; verify its example is a `tests/cases/` file that passes
 
 ## 4. M3: Loops, data, pointers and allocators
 

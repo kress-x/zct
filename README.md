@@ -1,0 +1,129 @@
+# zig-comment-types
+
+zct checks Zig code against rules written in Zig itself: the `assert` calls the code already has, and `//@` comments. It reads them as dependent types and proves that the code obeys them, or fails with a Zig-style `file:line:col` error. The rules are comments and plain asserts, so the Zig compiler builds the same program with or without zct.
+
+`zig-comment-types`, `zct` and most other names in this repository are provisional. This is a private project of kxress: keep the repository private.
+
+## Status
+
+zct checks straight-line Zig (milestone M2): integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts and ghost code. Loops, optionals, error unions, structs, pointers, allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
+
+## Example
+
+```zig
+const std = @import("std");
+const assert = std.debug.assert;
+
+//@ check
+//@ ensures |r| lo <= r and r <= hi
+fn middle(lo: usize, hi: usize) usize {
+    assert(lo <= hi);
+    return lo + (hi - lo) / 2;
+}
+
+//@ check
+fn pivot(xs: []const u8) u8 {
+    assert(xs.len > 0);
+    return xs[middle(0, xs.len - 1)];
+}
+
+//@ check
+fn pivotOf(line: []const u8) u8 {
+    // expect: 23:12: error: cannot prove line.len > 0 (precondition)
+    // expect: 23:12: note: known facts: line.len >= 0, line.len <= 18446744073709551615
+    // expect: 23:12: note: the facts allow line.len = 0
+    // expect: 13:5: note: precondition of 'pivot' declared here
+    return pivot(line);
+}
+
+test "pivot" {
+    try std.testing.expectEqual(4, pivotOf(&.{ 3, 1, 4, 1, 5 }));
+}
+```
+
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted`, and exits with status 1.
+
+- `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
+- `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
+- `pivotOf` is not: `line` may be empty, and `pivot` must not get an empty slice. To fix it, test `if (line.len == 0)` first, or start `pivotOf` with `assert(line.len > 0)`, which makes it a precondition that callers of `pivotOf` must prove in turn.
+
+## Writing rules
+
+A function is checked when its file starts with `//@ check`, or when an annotation other than `trusted` comes before it. An annotation is a `//@` line before the function that starts with one of these words:
+
+- `//@ check`: check this function. As the first line of a file, it checks every function in the file.
+- `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. A function may have several `ensures` lines.
+- `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet. The summary line counts trusted functions.
+- `invariant`, `decreases`, `law`, `lemma` and `spec` are reserved for loops, laws and proofs. zct reports them as unsupported for now.
+
+In a checked function:
+
+- The `assert` calls at the start of the body are the precondition. The body may rely on them, and every checked caller must prove them.
+- A later `assert` is a claim. zct proves it from what it knows at that point, and it is a fact after it.
+- A `comptime assert` is a fact, since the compiler checks it.
+- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, and `unreachable` must not be reached. A function without asserts must be safe for every value of its parameter types.
+
+Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if` and `//@ switch`. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
+
+## Running zct
+
+[`mise.toml`](mise.toml) pins Zig and the `openspec` CLI. Run `mise install` once, then:
+
+```sh
+zig build                         # builds zig-out/bin/zct
+zig-out/bin/zct check <paths...>  # or: zig build run -- check <paths...>
+zig build test                    # unit tests, cases and examples
+zig build bench                   # times zct, failing at one second
+mise run ci                       # every check CI runs
+```
+
+`zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
+
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. The last line counts the functions checked and trusted.
+
+## Checking a project
+
+[`examples/consumer/`](examples/consumer/) is a sample project that checks its code with zct. Its `build.zig.zon` depends on zct:
+
+```zig
+    .dependencies = .{
+        // A project outside this repository names a URL and hash instead.
+        .zct = .{ .path = "../.." },
+    },
+```
+
+Its `build.zig` adds a `check` step, and makes installing wait for it:
+
+```zig
+    const zct = b.dependency("zct", .{});
+    const check = b.addRunArtifact(zct.artifact("zct"));
+    check.addArg("check");
+    check.addDirectoryArg(b.path("src"));
+    const check_step = b.step("check", "Prove //@ annotations");
+    check_step.dependOn(&check.step);
+```
+
+```zig
+    const install = b.addInstallArtifact(exe, .{});
+    install.step.dependOn(check_step);
+    b.getInstallStep().dependOn(&install.step);
+```
+
+`zig build check` runs zct on `src/`, and plain `zig build` fails too when zct finds an error, so a program zct rejects is never installed. `mise run ci` builds this project.
+
+## Known gaps
+
+A passing run proves less than it seems in these cases:
+
+- zct assumes that `trusted` functions meet their contracts.
+- A call to a function zct does not check gives any value of its return type. The summary line does not count these calls yet (task 4.8).
+- Code zct does not check, such as a `test` block, may call a checked function without meeting its precondition. zct does not warn about these calls yet (task 4.10); the example's `test` block is one.
+- zct takes `usize` and `isize` as 64 bits wide.
+- `@memcpy` does not check that its source and destination do not overlap.
+- zct assumes one thread: it does not see another thread change memory.
+- Floats are opaque: zct proves nothing about them, and float literals are unsupported.
+- Neither the translation from Zig to zct's core nor the checker is verified.
+
+zct knows nothing yet about what a slice holds: each read of an element is any value of its type. Once it tracks contents (task 4.5), a write through a slice forgets the contents of every slice that may share its memory.
+
+These constructs are `unsupported construct` errors for now: loops, `defer`, optionals and `orelse`, error unions, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
