@@ -38,6 +38,9 @@ pub const Value = union(enum) {
     record: []const Entry,
     sum_type: []const Entry,
     inject: struct { name: []const u8, payload: *const Value },
+    /// A type with a name of its own, by index in `Core.definitions`; its
+    /// definition stays folded until `expose` needs it.
+    named: u32,
 };
 
 /// A field of a record or record type, or a variant of a sum type.
@@ -92,6 +95,7 @@ pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
         .hole => make(c, .{ .neutral = .{ .head = .{ .hole = t }, .spine = null } }),
         .rec => make(c, .{ .rec = .{ .env = env, .term = t } }),
         .int => |n| make(c, .{ .int = n }),
+        .named => |k| make(c, .{ .named = k }),
         .builtin => |b| if (try builtinDefinition(c, b)) |d|
             eval(c, null, d)
         else
@@ -174,7 +178,7 @@ pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*c
         else
             apply(c, try unfold(c, r), arg),
         // The checker rejects applying these.
-        .sort, .int, .pi, .record_type, .record, .sum_type, .inject => unreachable,
+        .sort, .int, .pi, .record_type, .record, .sum_type, .inject, .named => unreachable,
     };
 }
 
@@ -258,7 +262,15 @@ pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
         .record => |entries| c.record(try quoteEntries(c, depth, entries)),
         .sum_type => |entries| c.sumType(try quoteEntries(c, depth, entries)),
         .inject => |n| c.inject(n.name, try quote(c, depth, n.payload)),
+        .named => |k| c.add(.{ .named = k }),
     };
+}
+
+/// The definition of the type `v`, if it has a name of its own and a
+/// definition, and otherwise `v`. Provisional name.
+pub fn expose(c: *Core, v: *const Value) Allocator.Error!*const Value {
+    if (v.* != .named) return v;
+    return eval(c, null, c.definitions.items[v.named] orelse return v);
 }
 
 fn quoteEntries(c: *Core, depth: u32, entries: []const Entry) Allocator.Error![]const core.Field {

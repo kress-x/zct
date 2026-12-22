@@ -102,8 +102,22 @@ const Message = @import("source.zig").Message;
 pub const Unit = struct {
     tree: Ast,
     blocks: []const Block,
+    /// The containers of `tree`, as `containersOf` finds them.
+    containers: []const Node.Index,
     imports: []const Import = &.{},
 };
+
+/// The structs, enums, unions and opaques that `tree` declares, the file's
+/// own struct included, allocated from `arena`.
+pub fn containersOf(arena: Allocator, tree: Ast) Allocator.Error![]const Node.Index {
+    var containers: std.ArrayList(Node.Index) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, node) != null) try containers.append(arena, node);
+    }
+    return containers.items;
+}
 
 /// What an `@import` of a file names, other than `std`: the argument's
 /// value, such as `util` or `../lib/util.zig`, and the index of the unit
@@ -179,12 +193,35 @@ pub fn importArgument(tree: Ast, node: Node.Index) ?[]const u8 {
 fn memberAt(tree: Ast, containers: []const Node.Index, token: Ast.TokenIndex, name: []const u8) ?struct { decl: Node.Index, container: Node.Index } {
     for (containers) |container| {
         if (token < tree.firstToken(container) or token > tree.lastToken(container)) continue;
-        var buffer: [2]Node.Index = undefined;
-        for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
-            if (std.mem.eql(u8, memberName(tree, member) orelse continue, name)) return .{ .decl = member, .container = container };
-        }
+        if (memberIn(tree, container, name)) |member| return .{ .decl = member, .container = container };
     }
     return null;
+}
+
+/// The member of `container` of `tree` that declares `name`, if one does.
+fn memberIn(tree: Ast, container: Node.Index, name: []const u8) ?Node.Index {
+    var buffer: [2]Node.Index = undefined;
+    for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+        if (std.mem.eql(u8, memberName(tree, member) orelse continue, name)) return member;
+    }
+    return null;
+}
+
+/// Whether the byte `at` of the source of `tree` is in `container`.
+fn encloses(tree: Ast, container: Node.Index, at: usize) bool {
+    if (container == .root) return true;
+    return tree.tokenStart(tree.firstToken(container)) <= at and at <= tree.tokenStart(tree.lastToken(container));
+}
+
+/// Whether `container` of `tree` is declared in the body of a function.
+fn inFunction(tree: Ast, container: Node.Index) bool {
+    const token = tree.firstToken(container);
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) != .fn_decl) continue;
+        if (tree.firstToken(node) < token and token < tree.lastToken(node)) return true;
+    }
+    return false;
 }
 
 /// The name that the container member `member` of `tree` declares, if it
@@ -340,14 +377,14 @@ fn typeText(arena: Allocator, ty: Type) Allocator.Error![]const u8 {
 /// function whose translation found it.
 fn copyType(arena: Allocator, ty: Type) Allocator.Error!Type {
     return switch (ty) {
-        .int, .comptime_int, .bool, .float, .void, .error_set => ty,
+        .int, .comptime_int, .bool, .float, .void, .error_set, .unknown => ty,
         .slice => |s| .{ .slice = .{ .name = s.name, .elem = try copyPointer(arena, s.elem.*), .mutable = s.mutable } },
         .array => |a| .{ .array = .{ .name = a.name, .len = a.len, .elem = try copyPointer(arena, a.elem.*) } },
-        .enumeration => |e| .{ .enumeration = .{ .name = e.name, .node = e.node, .variants = try arena.dupe([]const u8, e.variants) } },
+        .enumeration => |e| .{ .enumeration = try copyContainer(arena, e) },
         .optional => |o| .{ .optional = .{ .name = o.name, .child = try copyPointer(arena, o.child.*) } },
         .error_union => |e| .{ .error_union = .{ .name = e.name, .payload = try copyPointer(arena, e.payload.*) } },
-        .structure => |s| .{ .structure = .{ .name = s.name, .node = s.node, .fields = try copyMembers(arena, s.fields), .table = s.table, .args = try copyBindings(arena, s.args) } },
-        .tagged_union => |u| .{ .tagged_union = .{ .name = u.name, .node = u.node, .variants = try copyMembers(arena, u.variants) } },
+        .structure => |s| .{ .structure = try copyContainer(arena, s) },
+        .tagged_union => |u| .{ .tagged_union = try copyContainer(arena, u) },
         .pointer => |p| .{ .pointer = .{ .name = p.name, .child = try copyPointer(arena, p.child.*), .mutable = p.mutable } },
     };
 }
@@ -364,10 +401,8 @@ fn copyBindings(arena: Allocator, bindings: []const TypeBinding) Allocator.Error
     return copy;
 }
 
-fn copyMembers(arena: Allocator, members: []const Type.Member) Allocator.Error![]const Type.Member {
-    const copy = try arena.alloc(Type.Member, members.len);
-    for (members, copy) |m, *slot| slot.* = .{ .name = m.name, .ty = try copyPointer(arena, m.ty.*), .default = m.default };
-    return copy;
+fn copyContainer(arena: Allocator, c: Type.Container) Allocator.Error!Type.Container {
+    return .{ .name = c.name, .unit = c.unit, .node = c.node, .args = try copyBindings(arena, c.args) };
 }
 
 /// The call in `tree` whose callee's name is the token `token`.
@@ -400,6 +435,10 @@ fn isType(tree: Ast, node: Node.Index) bool {
 const Table = struct {
     tree: Ast,
     blocks: []const Block,
+
+    /// The `unit` of what the table declares, and of the types under `std`
+    /// that it does not.
+    const std_unit = std.math.maxInt(u32);
 
     fn parse(arena: Allocator) Allocator.Error!Table {
         const tree = try Ast.parse(arena, @embedFile("std_table.zig"), .{});
@@ -646,15 +685,11 @@ const File = struct {
         // belongs to, by index in `scopes`, and the containers.
         const Scope = struct { node: Node.Index, in_test: bool };
         var scopes: std.ArrayList(Scope) = .empty;
-        var containers: std.ArrayList(Node.Index) = .empty;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (tree.nodeTag(node) == .fn_decl or tree.nodeTag(node) == .test_decl) {
                 try scopes.append(a, .{ .node = node, .in_test = false });
-                continue;
             }
-            var buffer: [2]Node.Index = undefined;
-            if (tree.fullContainerDecl(&buffer, node) != null) try containers.append(a, node);
         }
         std.mem.sort(Scope, scopes.items, tree, struct {
             fn less(t: Ast, x: Scope, y: Scope) bool {
@@ -684,7 +719,7 @@ const File = struct {
             if (s == none or scopes.items[s].in_test) continue;
             const caller = scopes.items[s].node;
             if (f.checks(caller)) continue;
-            const callee_ = f.calleeOf(containers.items, node) orelse continue;
+            const callee_ = f.calleeOf(f.units[f.index].containers, node) orelse continue;
             if (callee_.unit == f.index) {
                 if (!f.checks(callee_.decl)) continue;
             } else if (f.view(callee_.unit).status(callee_.decl) != .checked) continue;
@@ -1314,8 +1349,8 @@ const Type = union(enum) {
     /// `[n]T`, with `n` a literal.
     array: Array,
     void,
-    /// An exhaustive `enum` the file declares, as a sum of unit variants.
-    enumeration: Enum,
+    /// An exhaustive `enum`, as a sum of unit variants.
+    enumeration: Container,
     /// `?T`.
     optional: Optional,
     /// `E!T` or `!T`. The error set is opaque.
@@ -1323,38 +1358,55 @@ const Type = union(enum) {
     /// An error set, opaque: the type of `error.X` and of the capture of a
     /// `catch`.
     error_set: ErrorSet,
-    /// A plain `struct` the file or the std table declares, as a record of
-    /// its fields.
-    structure: Struct,
-    /// A `union(enum)` the file declares, as a sum of its fields.
-    tagged_union: Union,
+    /// A `struct`, as a record of its fields.
+    structure: Container,
+    /// A tagged union, as a sum of its fields.
+    tagged_union: Container,
     /// `*T` or `*const T`.
     pointer: Pointer,
+    /// A type zct cannot read, whose values it knows nothing about, such
+    /// as `[*]u8`. Provisional name.
+    unknown: Unknown,
 
     const Float = struct { name: []const u8, bits: u8 };
     const Slice = struct { name: []const u8, elem: *const Type, mutable: bool };
     const Array = struct { name: []const u8, len: u64, elem: *const Type };
-    /// `node` is the `enum` container, which tells enums apart.
-    const Enum = struct { name: []const u8, node: Node.Index, variants: []const []const u8 };
     const Optional = struct { name: []const u8, child: *const Type };
     const ErrorUnion = struct { name: []const u8, payload: *const Type };
     const ErrorSet = struct { name: []const u8 };
-    /// `node` is the container, in the std table's tree if `table`, and
-    /// `args` the type arguments of the function that returns it, as
-    /// `T = u32` for `std.ArrayList(u32)`: together they tell structs
-    /// apart.
-    const Struct = struct {
+    /// A struct, enum or union by its declaration: `node`, in the tree of
+    /// `unit` or of the std table, and the type arguments of the function
+    /// that returns it, as `T = u32` for `std.ArrayList(u32)`. Its fields
+    /// or variants are read when code looks inside it (`membersOf`), so a
+    /// container may contain itself. Provisional name.
+    const Container = struct {
         name: []const u8,
+        unit: u32,
         node: Node.Index,
-        fields: []const Member,
-        table: bool = false,
         args: []const TypeBinding = &.{},
 
-        fn same(a: Struct, b: Struct) bool {
-            return a.node == b.node and a.table == b.table and sameBindings(a.args, b.args);
+        fn same(a: Container, b: Container) bool {
+            return a.unit == b.unit and a.node == b.node and sameBindings(a.args, b.args);
+        }
+
+        fn table(c: Container) bool {
+            return c.unit == Table.std_unit;
         }
     };
-    const Union = struct { name: []const u8, node: Node.Index, variants: []const Member };
+    /// `name` is the source that names the type in the tree of `unit`, or
+    /// its path from `std` for one of the standard library. `node` is its
+    /// declaration, where zct found one.
+    const Unknown = struct {
+        name: []const u8,
+        unit: u32,
+        node: ?Node.Index = null,
+
+        fn same(a: Unknown, b: Unknown) bool {
+            if (a.unit != b.unit) return false;
+            if (a.node != null and b.node != null) return a.node.? == b.node.?;
+            return std.mem.eql(u8, a.name, b.name);
+        }
+    };
     const Pointer = struct { name: []const u8, child: *const Type, mutable: bool };
     /// A field of a struct, with its default value, or a variant of a
     /// union, with its payload type.
@@ -1372,12 +1424,13 @@ const Type = union(enum) {
             .slice => |a| to == .slice and (a.mutable or !to.slice.mutable) and a.elem.same(to.slice.elem.*),
             .array => |a| to == .array and a.len == to.array.len and a.elem.same(to.array.elem.*),
             .void => to == .void,
-            .enumeration => |a| to == .enumeration and a.node == to.enumeration.node,
+            .enumeration => |a| to == .enumeration and a.same(to.enumeration),
             .optional => |a| to == .optional and a.child.same(to.optional.child.*),
             .error_union => |a| to == .error_union and a.payload.same(to.error_union.payload.*),
             .error_set => to == .error_set,
             .structure => |a| to == .structure and a.same(to.structure),
-            .tagged_union => |a| to == .tagged_union and a.node == to.tagged_union.node,
+            .tagged_union => |a| to == .tagged_union and a.same(to.tagged_union),
+            .unknown => |a| to == .unknown and a.same(to.unknown),
             .pointer => |a| to == .pointer and (a.mutable or !to.pointer.mutable) and a.child.same(to.pointer.child.*),
         };
     }
@@ -1396,12 +1449,13 @@ const Type = union(enum) {
             .slice => |x| b == .slice and x.mutable == b.slice.mutable and x.elem.same(b.slice.elem.*),
             .array => |x| b == .array and x.len == b.array.len and x.elem.same(b.array.elem.*),
             .void => b == .void,
-            .enumeration => |x| b == .enumeration and x.node == b.enumeration.node,
+            .enumeration => |x| b == .enumeration and x.same(b.enumeration),
             .optional => |x| b == .optional and x.child.same(b.optional.child.*),
             .error_union => |x| b == .error_union and x.payload.same(b.error_union.payload.*),
             .error_set => b == .error_set,
             .structure => |x| b == .structure and x.same(b.structure),
-            .tagged_union => |x| b == .tagged_union and x.node == b.tagged_union.node,
+            .tagged_union => |x| b == .tagged_union and x.same(b.tagged_union),
+            .unknown => |x| b == .unknown and x.same(b.unknown),
             .pointer => |x| b == .pointer and x.mutable == b.pointer.mutable and x.child.same(b.pointer.child.*),
         };
     }
@@ -1412,7 +1466,7 @@ const Type = union(enum) {
             .comptime_int => "comptime_int",
             .bool => "bool",
             .void => "void",
-            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => |x| x.name,
+            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer, .unknown => |x| x.name,
         };
     }
 };
@@ -1421,6 +1475,32 @@ const Type = union(enum) {
 fn memberNamed(members: []const Type.Member, name: []const u8) ?Type.Member {
     for (members) |m| if (std.mem.eql(u8, m.name, name)) return m;
     return null;
+}
+
+/// Whether zct cannot read `ty` or the type of what it holds, points at or
+/// is a slice of.
+fn hasUnknown(ty: Type) bool {
+    return switch (ty) {
+        .unknown => true,
+        .slice => |s| hasUnknown(s.elem.*),
+        .array => |a| hasUnknown(a.elem.*),
+        .optional => |o| hasUnknown(o.child.*),
+        .error_union => |e| hasUnknown(e.payload.*),
+        .pointer => |p| hasUnknown(p.child.*),
+        else => false,
+    };
+}
+
+/// Whether `node`, the default of a field, is a literal that names nothing
+/// of its file.
+fn simpleDefault(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .number_literal, .char_literal, .enum_literal => true,
+        .identifier => for ([_][]const u8{ "true", "false", "null" }) |name| {
+            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name)) break true;
+        } else false,
+        else => false,
+    };
 }
 
 /// Whether values of types `a` and `b` share a memory: they are the same
@@ -1432,28 +1512,6 @@ fn alike(a: Type, b: Type) bool {
         .pointer => |x| b == .pointer and alike(x.child.*, b.pointer.child.*),
         else => a.same(b),
     };
-}
-
-/// Whether a write to a value of type `a` may change a value of type `b`:
-/// they share a memory, or one is part of the other.
-fn overlaps(a: Type, b: Type) bool {
-    return alike(a, b) or contains(a, b) or contains(b, a);
-}
-
-/// Whether a value of type `outer` holds a value of type `inner` as a
-/// part: a field, variant, payload or element, but not behind a slice or
-/// pointer.
-fn contains(outer: Type, inner: Type) bool {
-    const parts: []const Type.Member = switch (outer) {
-        .structure => |st| st.fields,
-        .tagged_union => |u| u.variants,
-        .optional => |o| return alike(o.child.*, inner) or contains(o.child.*, inner),
-        .error_union => |e| return alike(e.payload.*, inner) or contains(e.payload.*, inner),
-        .array => |a| return alike(a.elem.*, inner) or contains(a.elem.*, inner),
-        else => return false,
-    };
-    for (parts) |m| if (alike(m.ty.*, inner) or contains(m.ty.*, inner)) return true;
-    return false;
 }
 
 /// The element that `read` names, with the slice or array and the index.
@@ -1477,46 +1535,6 @@ const MemoryPlace = union(enum) {
 /// A local whose address `&x` is an argument of a call, and the number
 /// `k` of `addr(T, k)`, the address.
 const Address = struct { local: usize, k: i128 };
-
-/// Appends to `out` the types of the values that code given a value of
-/// type `ty` may write: what its mutable slices and pointers point at, and
-/// what theirs point at in turn, at any depth. `seen` holds the structs
-/// and unions already walked.
-fn writable(arena: Allocator, ty: Type, seen: *std.ArrayList(Type), out: *std.ArrayList(Type)) Allocator.Error!void {
-    const parts: []const Type.Member = switch (ty) {
-        .slice => |s| {
-            if (s.mutable) try out.append(arena, s.elem.*);
-            return writable(arena, s.elem.*, seen, out);
-        },
-        .pointer => |p| {
-            if (p.mutable) try out.append(arena, p.child.*);
-            return writable(arena, p.child.*, seen, out);
-        },
-        .optional => |o| return writable(arena, o.child.*, seen, out),
-        .error_union => |e| return writable(arena, e.payload.*, seen, out),
-        .array => |a| return writable(arena, a.elem.*, seen, out),
-        .structure => |st| parts: {
-            for (seen.items) |s| if (s.same(ty)) return;
-            try seen.append(arena, ty);
-            break :parts st.fields;
-        },
-        .tagged_union => |u| parts: {
-            for (seen.items) |s| if (s.same(ty)) return;
-            try seen.append(arena, ty);
-            break :parts u.variants;
-        },
-        else => return,
-    };
-    for (parts) |m| try writable(arena, m.ty.*, seen, out);
-}
-
-/// Whether code given a value of type `ty` may write to memory through it.
-fn mayWrite(arena: Allocator, ty: Type) Allocator.Error!bool {
-    var seen: std.ArrayList(Type) = .empty;
-    var out: std.ArrayList(Type) = .empty;
-    try writable(arena, ty, &seen, &out);
-    return out.items.len > 0;
-}
 
 /// A value the body computes: a literal, or the binder that holds it, by
 /// de Bruijn level, so that it can be named at any depth.
@@ -1687,7 +1705,7 @@ const Site = struct {
 /// The method that a call `x.f(...)` calls: its declaration in the std
 /// table's tree, the receiver `x`, a local, and the struct of the table
 /// that is `x`'s type or that `x` points at. Provisional name.
-const Method = struct { decl: Node.Index, receiver: Node.Index, ty: Type.Struct, pointer: bool };
+const Method = struct { decl: Node.Index, receiver: Node.Index, ty: Type.Container, pointer: bool };
 
 /// A call's callee, and its arguments: as the callee's parameters, as the
 /// source spells them, and the locals whose addresses they are.
@@ -1698,11 +1716,20 @@ const Atom = struct { term: Term, float: ?u8 = null };
 
 /// The tree that statements come from: the file's, or a ghost block's,
 /// whose byte `i` is byte `base + i` of the file. Provisional name.
-const Source = struct { tree: Ast, base: usize, ghost: bool };
+const Source = struct { tree: Ast, base: usize, ghost: bool, unit: u32 };
 
 /// A call's value, and for a callee that returns an error union, its
 /// postcondition and the arguments by the callee's names.
 const CallValue = struct { value: Value, post: []const Ensures = &.{}, scope: []const Local = &.{} };
+
+/// A declaration that a name refers to: the member `decl` of `container`,
+/// in the tree of `unit`. Provisional name.
+const Declared = struct { unit: u32, container: Node.Index, decl: Node.Index };
+
+/// A type with a name of its own in the core: a struct, an enum, a union or
+/// a type zct cannot read. `members` is null until code looks inside.
+/// Provisional name.
+const NamedType = struct { ty: Type, term: Term, members: ?[]const Type.Member = null };
 
 /// A statement, and the tree it comes from. Provisional name.
 const Statement = struct { node: Node.Index, source: *const Source };
@@ -1939,8 +1966,11 @@ const Translation = struct {
     unit_sources: []const Source = &.{},
     /// How many loops the code being translated is in.
     loops: u32 = 0,
-    /// The containers whose fields' types are being found, innermost last.
-    resolving: std.ArrayList(Node.Index) = .empty,
+    /// The declarations whose types are being found, innermost last.
+    resolving: std.ArrayList(Declared) = .empty,
+    /// The types with a name of their own in the core that the translation
+    /// has met.
+    named_types: std.ArrayList(NamedType) = .empty,
     /// The `try`, `catch` or `orelse` at the top of the statement being
     /// translated again in the prong where it yields `value`.
     unwrapped: ?struct { node: Node.Index, value: Value } = null,
@@ -1951,14 +1981,14 @@ const Translation = struct {
     fn run(t: *Translation) Error!void {
         const tree = t.file.tree;
         const file_source = try t.c.arena.create(Source);
-        file_source.* = .{ .tree = tree, .base = 0, .ghost = false };
+        file_source.* = .{ .tree = tree, .base = 0, .ghost = false, .unit = t.file.index };
         t.real = file_source;
         t.source = file_source;
         const table_source = try t.c.arena.create(Source);
-        table_source.* = .{ .tree = t.file.table.tree, .base = 0, .ghost = false };
+        table_source.* = .{ .tree = t.file.table.tree, .base = 0, .ghost = false, .unit = Table.std_unit };
         t.table_source = table_source;
         const unit_sources = try t.c.arena.alloc(Source, t.file.units.len);
-        for (unit_sources, t.file.units) |*unit_source, unit_| unit_source.* = .{ .tree = unit_.tree, .base = 0, .ghost = false };
+        for (unit_sources, t.file.units, 0..) |*unit_source, unit_, u| unit_source.* = .{ .tree = unit_.tree, .base = 0, .ghost = false, .unit = @intCast(u) };
         t.unit_sources = unit_sources;
         var proto_buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buffer, t.node).?;
@@ -2024,7 +2054,7 @@ const Translation = struct {
                 const init = decl.ast.init_node.unwrap() orelse continue;
                 const known = literalValue(tree, init);
                 const ty: Type = if (decl.ast.type_node.unwrap()) |type_node|
-                    try t.typeOf(type_node) orelse continue
+                    try t.typeOf(type_node)
                 else if (known != null) .comptime_int else continue;
                 if (known) |n| {
                     const value: Value = .{ .operand = .{ .int = n }, .ty = ty };
@@ -2126,15 +2156,14 @@ const Translation = struct {
                 if (comptimeType(tree, ret_node)) try t.unreadable.append(t.c.arena, .{ .name = name, .ret = ret_node });
                 return;
             }
-            const ty = try t.typeOf(param.type_expr orelse return) orelse return;
+            const ty = try t.typeOf(param.type_expr orelse return);
             const param_name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
             try names.append(t.c.arena, param_name);
             try params.append(t.c.arena, ty);
             try t.bindings.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return;
-        const ret = try t.inferredErrors(t.file.tree, ret_node, try t.typeOf(ret_node) orelse
-            return t.unreadable.append(t.c.arena, .{ .name = name, .ret = ret_node }));
+        const ret = try t.inferredErrors(t.file.tree, ret_node, try t.typeOf(ret_node));
         const contract: Contract = switch (t.file.status(decl)) {
             .checked, .trusted => try t.file.contract(t.c.arena, decl),
             .unchecked, .malformed => .{},
@@ -2244,105 +2273,171 @@ const Translation = struct {
         return null;
     }
 
-    /// The exhaustive enum, plain struct or `union(enum)` called `name` in
-    /// the function's container or at the top of the file, or the type
-    /// that a `const` called `name` there is an alias of, if the
-    /// translation supports it.
-    fn findContainer(t: *Translation, name: []const u8) Allocator.Error!?Type {
-        const tree = t.file.tree;
-        for ([_][]const Node.Index{ t.container, tree.rootDecls() }) |members| {
-            for (members) |member| {
-                const decl = tree.fullVarDecl(member) orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-                const init = decl.ast.init_node.unwrap() orelse return null;
-                var buffer: [2]Node.Index = undefined;
-                if (tree.fullContainerDecl(&buffer, init) != null) return t.containerType(name, init);
-                return t.aliasedType(t.real, decl, init);
-            }
+    /// The tree of the unit `u`, or the std table's.
+    fn sourceOf(t: *Translation, u: u32) *const Source {
+        if (u == Table.std_unit) return t.table_source;
+        return if (u == t.file.index) t.real else &t.unit_sources[u];
+    }
+
+    /// The declaration that the name `token` of the code being translated
+    /// refers to: a member of one of the containers around it. Zig rejects
+    /// a name that two of them declare, and a local that shadows one.
+    fn declaredAt(t: *Translation, token: Ast.TokenIndex) ?Declared {
+        const u = t.source.unit;
+        if (u == Table.std_unit) return null;
+        const name = t.source.tree.tokenSlice(token);
+        const at = t.offset(token);
+        const tree = t.file.units[u].tree;
+        for (t.file.units[u].containers) |container| {
+            if (!encloses(tree, container, at)) continue;
+            return .{ .unit = u, .container = container, .decl = memberIn(tree, container, name) orelse continue };
         }
         return null;
     }
 
-    /// The type that the `const` declaration `decl` of the tree of
-    /// `source`, whose value is `init`, is an alias of, as `u32` for `const
-    /// Index = u32;` or the table's `std.mem.Allocator` for `const
-    /// Allocator = std.mem.Allocator;`. The nodes in `resolving` are all of
-    /// one tree, since an alias of a file names no type of another.
-    fn aliasedType(t: *Translation, source: *const Source, decl: Ast.full.VarDecl, init: Node.Index) Allocator.Error!?Type {
-        if (source.tree.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.type_node != .none) return null;
-        for (t.resolving.items) |n| if (n == init) return null;
-        try t.resolving.append(t.c.arena, init);
+    /// The type that `@This()` at `token` of the code being translated
+    /// names: the innermost container around it.
+    fn thisType(t: *Translation, token: Ast.TokenIndex) Allocator.Error!?Type {
+        const u = t.source.unit;
+        if (u == Table.std_unit) return null;
+        const at = t.offset(token);
+        const tree = t.file.units[u].tree;
+        var innermost: Node.Index = .root;
+        for (t.file.units[u].containers) |container| {
+            if (encloses(tree, container, at) and (innermost == .root or tree.firstToken(container) > tree.firstToken(innermost))) innermost = container;
+        }
+        return t.containerType("@This()", innermost);
+    }
+
+    /// The type that the member `d` of a container, a `const` whose value
+    /// is a type, stands for: the container it declares, or the type it is
+    /// an alias of. One that zct cannot read is unknown by its declaration.
+    fn declaredType(t: *Translation, d: Declared) Allocator.Error!?Type {
+        const source = t.sourceOf(d.unit);
+        const tree = source.tree;
+        const decl = tree.fullVarDecl(d.decl) orelse return null;
+        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+        const init = decl.ast.init_node.unwrap() orelse return null;
+        for (t.resolving.items) |r| if (r.unit == d.unit and r.decl == d.decl) return null;
+        try t.resolving.append(t.c.arena, d);
         defer _ = t.resolving.pop();
-        // The value is the file's, and sees no generic parameter.
         const saved_source = t.source;
         const saved_bindings = t.bindings;
-        t.source = source;
-        t.bindings = .empty;
         defer {
             t.source = saved_source;
             t.bindings = saved_bindings;
         }
-        return t.typeOf(init);
+        t.source = source;
+        // Only a container in the body of a generic function sees its
+        // parameters.
+        if (d.container == .root or !inFunction(tree, d.container)) t.bindings = .empty;
+        const name = tree.tokenSlice(decl.ast.mut_token + 1);
+        var buffer: [2]Node.Index = undefined;
+        const ty = if (tree.fullContainerDecl(&buffer, init) != null) try t.containerType(name, init) else try t.readType(init);
+        return ty orelse .{ .unknown = .{ .name = name, .unit = d.unit, .node = d.decl } };
     }
 
-    /// Whether the code being translated is the std table's, as the types
-    /// of its functions are.
-    fn inTable(t: *Translation) bool {
-        return t.source.tree.source.ptr == t.table_source.tree.source.ptr;
-    }
-
-    /// The unit whose tree the code being translated is in, as the types
-    /// of a function of another file are, if it is not the file being
-    /// checked. Provisional name.
-    fn foreignUnit(t: *Translation) ?u32 {
-        const ptr = t.source.tree.source.ptr;
-        if (ptr == t.real.tree.source.ptr) return null;
-        for (t.unit_sources, 0..) |unit_source, u| {
-            if (u != t.file.index and unit_source.tree.source.ptr == ptr) return @intCast(u);
+    /// The type that the container `init` of the code being translated,
+    /// declared as `name`, stands for. Null for an untagged, packed or
+    /// extern union, an enum with a `_` variant, a tuple and an opaque.
+    fn containerType(t: *Translation, name: []const u8, init: Node.Index) Allocator.Error!?Type {
+        const tree = t.source.tree;
+        var args: []const TypeBinding = &.{};
+        if (t.bindings.items.len > 0 and init != .root and inFunction(tree, init)) {
+            var own: std.ArrayList(TypeBinding) = .empty;
+            for (t.bindings.items) |b| if (b.kind == .type) try own.append(t.c.arena, b);
+            args = own.items;
         }
-        return null;
-    }
-
-    /// The type that `name` names at the top of the unit `u`, another file
-    /// than the one being checked: an alias such as `const Index = u32;`.
-    /// A struct, enum or union of another file has no type zct supports
-    /// yet. Provisional name.
-    fn foreignType(t: *Translation, u: u32, name: []const u8) Allocator.Error!?Type {
-        const tree = t.file.units[u].tree;
-        for (tree.rootDecls()) |member| {
-            const decl = tree.fullVarDecl(member) orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-            const init = decl.ast.init_node.unwrap() orelse return null;
-            var buffer: [2]Node.Index = undefined;
-            if (tree.fullContainerDecl(&buffer, init) != null) return null;
-            return t.aliasedType(&t.unit_sources[u], decl, init);
+        const c: Type.Container = .{ .name = name, .unit = t.source.unit, .node = init, .args = args };
+        var buffer: [2]Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, init) orelse return null;
+        const keyword = if (init == .root) .keyword_struct else tree.tokenTag(container.ast.main_token);
+        for (container.ast.members) |m| {
+            const field = tree.fullContainerField(m) orelse continue;
+            if (keyword == .keyword_struct and field.ast.tuple_like) return null;
+            if (keyword == .keyword_enum and std.mem.eql(u8, tree.tokenSlice(field.ast.main_token), "_")) return null;
         }
-        return null;
+        return switch (keyword) {
+            .keyword_struct => .{ .structure = c },
+            .keyword_enum => .{ .enumeration = c },
+            .keyword_union => if (container.layout_token != null or (container.ast.enum_token == null and container.ast.arg == .none)) null else .{ .tagged_union = c },
+            else => null,
+        };
     }
 
-    /// The path under `std` that the dotted `names` of the code being
-    /// translated spell, as `stdPath` finds it in its file.
-    fn stdPathOf(t: *Translation, names: []const []const u8) Allocator.Error!?[]const []const u8 {
-        if (t.inTable()) return names;
-        if (t.foreignUnit()) |u| return t.file.view(u).stdPath(t.c.arena, names, &.{});
-        return t.file.stdPath(t.c.arena, names, t.container);
-    }
-
-    /// The struct of the std table at `path` under `std`, such as
-    /// `mem.Allocator`, if the table has one.
-    fn tableType(t: *Translation, path: []const []const u8) Allocator.Error!?Type {
+    /// The type at `path`, such as `std.mem.Allocator`: the std table's, if
+    /// it has one, and otherwise one zct cannot read.
+    fn stdType(t: *Translation, path: []const u8) Allocator.Error!Type {
+        const unknown: Type = .{ .unknown = .{ .name = path, .unit = Table.std_unit } };
         const table = t.file.table;
-        const decl = table.tree.fullVarDecl(table.declaration(path) orelse return null) orelse return null;
-        return t.tableStruct(path, &.{}, decl.ast.init_node.unwrap() orelse return null);
+        const decl = table.tree.fullVarDecl(table.declaration(try t.namesUnderStd(path)) orelse return unknown) orelse return unknown;
+        return try t.tableStruct(path, &.{}, decl.ast.init_node.unwrap() orelse return unknown) orelse unknown;
     }
 
-    /// The struct that the function of the std table at `path` under `std`
-    /// returns for the type arguments `args`, such as `ArrayList(u32)`, if
-    /// the table has one: each of the function's parameters is `comptime
-    /// T: type`, and its body is `return struct { ... };`.
-    fn tableGeneric(t: *Translation, path: []const []const u8, args: []const Node.Index) Allocator.Error!?Type {
+    /// The names of `path` after `std`.
+    fn namesUnderStd(t: *Translation, path: []const u8) Allocator.Error![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, path, '.');
+        _ = it.next();
+        while (it.next()) |name| try names.append(t.c.arena, name);
+        return names.items;
+    }
+
+    /// The struct `init` of the std table, called `name`, where `args` binds
+    /// the type parameters of the function that returns it.
+    fn tableStruct(t: *Translation, name: []const u8, args: []const TypeBinding, init: Node.Index) Allocator.Error!?Type {
         const tree = t.file.table.tree;
-        const decl = t.file.table.declaration(path) orelse return null;
+        var buffer: [2]Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, init) orelse return null;
+        if (tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
+        return .{ .structure = .{ .name = name, .unit = Table.std_unit, .node = init, .args = args } };
+    }
+
+    /// The function that `node` names in a call that makes a type, such as
+    /// `std.ArrayList` or `List`, through aliases: its path from `std`, or
+    /// its declaration. Provisional name.
+    fn typeFunction(t: *Translation, node: Node.Index) Allocator.Error!?union(enum) { std: []const u8, declared: Declared } {
+        const tree = t.source.tree;
+        if (t.source.unit == Table.std_unit) return .{ .std = try std.fmt.allocPrint(t.file.arena, "std.{s}", .{t.text(node)}) };
+        const found: Declared = switch (tree.nodeTag(node)) {
+            .identifier => t.declaredAt(tree.nodeMainToken(node)) orelse return null,
+            .field_access => found: {
+                const lhs, const token = tree.nodeData(node).node_and_token;
+                const name = tree.tokenSlice(token);
+                switch (try t.readType(lhs) orelse return null) {
+                    .structure, .enumeration, .tagged_union => |c| break :found t.memberOf(c, name) orelse return null,
+                    .unknown => |u| return if (u.unit == Table.std_unit) .{ .std = try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ u.name, name }) } else null,
+                    else => return null,
+                }
+            },
+            else => return null,
+        };
+        const source = t.sourceOf(found.unit);
+        if (source.tree.nodeTag(found.decl) == .fn_decl) return .{ .declared = found };
+        const decl = source.tree.fullVarDecl(found.decl) orelse return null;
+        const init = decl.ast.init_node.unwrap() orelse return null;
+        for (t.resolving.items) |r| if (r.unit == found.unit and r.decl == found.decl) return null;
+        try t.resolving.append(t.c.arena, found);
+        defer _ = t.resolving.pop();
+        const saved = t.source;
+        t.source = source;
+        defer t.source = saved;
+        return t.typeFunction(init);
+    }
+
+    /// The member called `name` of the container `c`.
+    fn memberOf(t: *Translation, c: Type.Container, name: []const u8) ?Declared {
+        const decl = memberIn(t.sourceOf(c.unit).tree, c.node, name) orelse return null;
+        return .{ .unit = c.unit, .container = c.node, .decl = decl };
+    }
+
+    /// The struct, enum or union that the function `decl`, in the tree of
+    /// `source`, returns for the type arguments `args`, such as
+    /// `ArrayList(u32)`: each of the function's parameters is `comptime T:
+    /// type`, and its body is `return struct { ... };`. Null for any other
+    /// function.
+    fn returnedType(t: *Translation, source: *const Source, decl: Node.Index, base: []const u8, args: []const Node.Index) Allocator.Error!?Type {
+        const tree = source.tree;
         if (tree.nodeTag(decl) != .fn_decl) return null;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, decl).?;
@@ -2351,97 +2446,262 @@ const Translation = struct {
         var it = proto.iterate(&tree);
         while (it.next()) |param| {
             if (!typeParameter(tree, param) or bindings.items.len == args.len) return null;
-            const ty = try t.typeOf(args[bindings.items.len]) orelse return null;
-            try bindings.append(t.c.arena, .{ .name = tree.tokenSlice(param.name_token.?), .ty = ty, .kind = .type });
+            try bindings.append(t.c.arena, .{ .name = tree.tokenSlice(param.name_token.?), .ty = try t.typeOf(args[bindings.items.len]), .kind = .type });
         }
         if (bindings.items.len != args.len) return null;
         var block_buffer: [2]Node.Index = undefined;
         const body = tree.blockStatements(&block_buffer, tree.nodeData(decl).node_and_node[1]) orelse return null;
         if (body.len != 1 or tree.nodeTag(body[0]) != .@"return") return null;
-        return t.tableStruct(path, bindings.items, tree.nodeData(body[0]).opt_node.unwrap() orelse return null);
+        const init = tree.nodeData(body[0]).opt_node.unwrap() orelse return null;
+        const name = try t.callText(base, args);
+        if (source.unit == Table.std_unit) return t.tableStruct(name, bindings.items, init);
+        const saved_source = t.source;
+        const saved_bindings = t.bindings;
+        defer {
+            t.source = saved_source;
+            t.bindings = saved_bindings;
+        }
+        t.source = source;
+        t.bindings = bindings;
+        return t.containerType(name, init);
     }
 
-    /// The struct `init` of the std table, at `path` under `std`, where
-    /// `args` binds the type parameters of the function that returns it:
-    /// its fields, which take no defaults, since code may not build one.
-    fn tableStruct(t: *Translation, path: []const []const u8, args: []const TypeBinding, init: Node.Index) Allocator.Error!?Type {
-        const tree = t.file.table.tree;
-        var buffer: [2]Node.Index = undefined;
-        const container = tree.fullContainerDecl(&buffer, init) orelse return null;
-        if (tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
-        var own: std.ArrayList(TypeBinding) = .empty;
-        try own.appendSlice(t.c.arena, args);
-        var members: std.ArrayList(Type.Member) = .empty;
-        for (container.ast.members) |m| {
-            const field = tree.fullContainerField(m) orelse continue;
-            const ty = try t.declType(t.table_source, &own, field.ast.type_expr.unwrap() orelse return null) orelse return null;
-            try members.append(t.c.arena, .{ .name = tree.tokenSlice(field.ast.main_token), .ty = try t.typePointer(ty) });
-        }
-        var name: std.ArrayList(u8) = .empty;
-        try name.appendSlice(t.file.arena, "std");
-        for (path) |p| {
-            try name.append(t.file.arena, '.');
-            try name.appendSlice(t.file.arena, p);
-        }
-        for (args, 0..) |b, i| {
-            try name.appendSlice(t.file.arena, if (i == 0) "(" else ", ");
-            try name.appendSlice(t.file.arena, try typeText(t.file.arena, b.ty));
-        }
-        if (args.len > 0) try name.append(t.file.arena, ')');
-        return .{ .structure = .{ .name = name.items, .node = init, .fields = members.items, .table = true, .args = args } };
+    /// How Zig spells the call of `base` with the type arguments `args`.
+    fn callText(t: *Translation, base: []const u8, args: []const Node.Index) Allocator.Error![]const u8 {
+        const texts = try t.c.arena.alloc([]const u8, args.len);
+        for (args, texts) |arg, *text_| text_.* = try typeText(t.file.arena, try t.typeOf(arg));
+        return std.fmt.allocPrint(t.file.arena, "{s}({s})", .{ base, try std.mem.join(t.c.arena, ", ", texts) });
     }
 
-    /// The type that the container `init`, declared as `name`, stands for.
-    /// Null for a packed or extern one, a union with no tag or with an
-    /// explicit one, a struct field with no type, a type it does not
-    /// support, and a container that contains itself.
-    fn containerType(t: *Translation, name: []const u8, init: Node.Index) Allocator.Error!?Type {
-        const tree = t.file.tree;
+    /// The type that the type expression `node` names. One zct cannot read
+    /// is unknown by its source.
+    fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!Type {
+        return try t.readType(node) orelse
+            .{ .unknown = .{ .name = try collapsed(t.file.arena, t.text(node)), .unit = t.source.unit } };
+    }
+
+    /// The type that the type expression `node` names, or null if zct
+    /// cannot read it. The parts of a type it can read may be unknown.
+    fn readType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
+        const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                if (t.binding(name, .type)) |ty| return ty;
+                if (Int.named(name)) |int| return .{ .int = int };
+                if (std.mem.eql(u8, name, "bool")) return .bool;
+                if (std.mem.eql(u8, name, "void")) return .void;
+                if (std.mem.eql(u8, name, "f32")) return .{ .float = .{ .name = name, .bits = 32 } };
+                if (std.mem.eql(u8, name, "f64")) return .{ .float = .{ .name = name, .bits = 64 } };
+                if (std.mem.eql(u8, name, "anyerror")) return .{ .error_set = .{ .name = name } };
+                if (t.source.unit == Table.std_unit) return try t.stdType(try std.fmt.allocPrint(t.file.arena, "std.{s}", .{name}));
+                return t.declaredType(t.declaredAt(tree.nodeMainToken(node)) orelse return null);
+            },
+            // A type of a container, such as `core.Value` or
+            // `std.mem.Allocator`, which the table itself calls
+            // `mem.Allocator`.
+            .field_access => {
+                if (t.source.unit == Table.std_unit) return try t.stdType(try std.fmt.allocPrint(t.file.arena, "std.{s}", .{t.text(node)}));
+                const lhs, const token = tree.nodeData(node).node_and_token;
+                const name = tree.tokenSlice(token);
+                return switch (try t.readType(lhs) orelse return null) {
+                    .structure, .enumeration, .tagged_union => |c| {
+                        const saved = t.bindings;
+                        defer t.bindings = saved;
+                        t.bindings = .empty;
+                        try t.bindings.appendSlice(t.c.arena, c.args);
+                        return t.declaredType(t.memberOf(c, name) orelse return null);
+                    },
+                    .unknown => |u| if (u.unit == Table.std_unit) try t.stdType(try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ u.name, name })) else null,
+                    else => null,
+                };
+            },
+            // `std.ArrayList(u32)`, a struct that a function returns.
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const full = tree.fullCall(&buffer, node).?;
+                switch (try t.typeFunction(full.ast.fn_expr) orelse return null) {
+                    .std => |path| {
+                        if (t.file.table.declaration(try t.namesUnderStd(path))) |decl| {
+                            if (try t.returnedType(t.table_source, decl, path, full.ast.params)) |ty| return ty;
+                        }
+                        return .{ .unknown = .{ .name = try t.callText(path, full.ast.params), .unit = Table.std_unit } };
+                    },
+                    .declared => |d| return t.returnedType(t.sourceOf(d.unit), d.decl, t.text(full.ast.fn_expr), full.ast.params),
+                }
+            },
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                const ptr = tree.fullPtrType(node).?;
+                if (ptr.ast.bit_range_start != .none or ptr.ast.addrspace_node != .none or
+                    ptr.allowzero_token != null or ptr.volatile_token != null) return null;
+                if (ptr.size != .slice and ptr.size != .one) return null;
+                const elem = try t.typePointer(try t.typeOf(ptr.ast.child_type));
+                const mutable = ptr.const_token == null;
+                return if (ptr.size == .slice)
+                    .{ .slice = .{ .name = t.text(node), .elem = elem, .mutable = mutable } }
+                else
+                    .{ .pointer = .{ .name = t.text(node), .child = elem, .mutable = mutable } };
+            },
+            .array_type, .array_type_sentinel => {
+                const array = tree.fullArrayType(node).?;
+                const len = std.math.cast(u64, t.constantInteger(array.ast.elem_count) orelse return null) orelse return null;
+                return .{ .array = .{ .name = t.text(node), .len = len, .elem = try t.typePointer(try t.typeOf(array.ast.elem_type)) } };
+            },
+            .optional_type => return .{ .optional = .{ .name = t.text(node), .child = try t.typePointer(try t.typeOf(tree.nodeData(node).node)) } },
+            .error_union => return .{ .error_union = .{ .name = t.text(node), .payload = try t.typePointer(try t.typeOf(tree.nodeData(node).node_and_node[1])) } },
+            .error_set_decl, .merge_error_sets => return .{ .error_set = .{ .name = t.text(node) } },
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (isThis(tree, node)) return t.thisType(tree.nodeMainToken(node));
+                if (importArgument(tree, node)) |import_name| {
+                    if (std.mem.eql(u8, import_name, "std")) return .{ .unknown = .{ .name = "std", .unit = Table.std_unit } };
+                    if (t.source.unit == Table.std_unit) return null;
+                    for (t.file.units[t.source.unit].imports) |import| {
+                        if (!std.mem.eql(u8, import.name, import_name)) continue;
+                        return .{ .structure = .{ .name = std.fs.path.stem(import_name), .unit = import.unit orelse return null, .node = .root } };
+                    }
+                    return null;
+                }
+                // `@TypeOf(x)`, for a parameter `x`.
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@TypeOf")) return null;
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len != 1 or tree.nodeTag(params[0]) != .identifier) return null;
+                return t.binding(tree.tokenSlice(tree.nodeMainToken(params[0])), .value);
+            },
+            else => {
+                var buffer: [2]Node.Index = undefined;
+                if (tree.fullContainerDecl(&buffer, node) == null) return null;
+                return t.containerType(try collapsed(t.file.arena, t.text(node)), node);
+            },
+        }
+    }
+
+    /// The value of the integer literal `node`, or of the constant it
+    /// names, if that is one.
+    fn constantInteger(t: *Translation, node: Node.Index) ?i128 {
+        const tree = t.source.tree;
+        if (tree.nodeTag(node) != .identifier) return literalValue(tree, node);
+        const d = t.declaredAt(tree.nodeMainToken(node)) orelse return null;
+        const declaring = t.sourceOf(d.unit).tree;
+        const decl = declaring.fullVarDecl(d.decl) orelse return null;
+        if (declaring.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+        return literalValue(declaring, decl.ast.init_node.unwrap() orelse return null);
+    }
+
+    /// The entry of `named_types` for `ty`, a type with a name of its own
+    /// in the core, by index.
+    fn namedType(t: *Translation, ty: Type) Allocator.Error!usize {
+        for (t.named_types.items, 0..) |n, i| if (n.ty.same(ty)) return i;
+        try t.named_types.append(t.c.arena, .{ .ty = ty, .term = try t.c.newName() });
+        return t.named_types.items.len - 1;
+    }
+
+    /// The fields of the struct, or the variants of the enum or union, `ty`,
+    /// read from its declaration the first time, which also gives its type
+    /// in the core its definition.
+    fn membersOf(t: *Translation, ty: Type) Allocator.Error![]const Type.Member {
+        const index = try t.namedType(ty);
+        if (t.named_types.items[index].members) |members| return members;
+        const c = switch (ty) {
+            .structure, .enumeration, .tagged_union => |c| c,
+            else => unreachable,
+        };
+        const saved_source = t.source;
+        const saved_bindings = t.bindings;
+        defer {
+            t.source = saved_source;
+            t.bindings = saved_bindings;
+        }
+        t.source = t.sourceOf(c.unit);
+        t.bindings = .empty;
+        try t.bindings.appendSlice(t.c.arena, c.args);
+        const tree = t.source.tree;
         var buffer: [2]Node.Index = undefined;
-        const container = tree.fullContainerDecl(&buffer, init) orelse return null;
-        const keyword = tree.tokenTag(container.ast.main_token);
-        if (keyword == .keyword_enum) {
-            var variants: std.ArrayList([]const u8) = .empty;
-            for (container.ast.members) |m| {
-                const field = tree.fullContainerField(m) orelse continue;
-                const variant = tree.tokenSlice(field.ast.main_token);
-                if (std.mem.eql(u8, variant, "_")) return null;
-                try variants.append(t.c.arena, variant);
-            }
-            return .{ .enumeration = .{ .name = name, .node = init, .variants = variants.items } };
-        }
-        if (container.layout_token != null) return null;
-        switch (keyword) {
-            .keyword_struct => {},
-            .keyword_union => if (container.ast.enum_token == null or container.ast.arg != .none) return null,
-            else => return null,
-        }
-        for (t.resolving.items) |n| if (n == init) return null;
-        try t.resolving.append(t.c.arena, init);
-        defer _ = t.resolving.pop();
-        // The fields' types are the file's, even in ghost code.
-        const saved = t.source;
-        t.source = t.real;
-        defer t.source = saved;
         var members: std.ArrayList(Type.Member) = .empty;
-        for (container.ast.members) |m| {
+        for (tree.fullContainerDecl(&buffer, c.node).?.ast.members) |m| {
             var field = tree.fullContainerField(m) orelse continue;
             // A union's `a` alone is a variant with no payload, not a
             // field of type `a`.
-            if (keyword == .keyword_union) field.convertToNonTupleLike(&tree);
-            if (field.comptime_token != null or field.ast.align_expr != .none or field.ast.tuple_like) return null;
-            const ty: Type = if (field.ast.type_expr.unwrap()) |type_expr|
-                try t.typeOf(type_expr) orelse return null
-            else if (keyword == .keyword_union) .void else return null;
-            if (keyword == .keyword_union and field.ast.value_expr != .none) return null;
+            if (ty != .structure) field.convertToNonTupleLike(&tree);
+            const member_ty: Type = if (field.ast.type_expr.unwrap()) |type_expr| try t.typeOf(type_expr) else .void;
             try members.append(t.c.arena, .{
                 .name = tree.tokenSlice(field.ast.main_token),
-                .ty = try t.typePointer(ty),
-                .default = field.ast.value_expr.unwrap(),
+                .ty = try t.typePointer(member_ty),
+                // The value of an enum's or union's variant is its tag's.
+                .default = if (ty == .structure) field.ast.value_expr.unwrap() else null,
             });
         }
-        if (keyword == .keyword_struct) return .{ .structure = .{ .name = name, .node = init, .fields = members.items } };
-        return .{ .tagged_union = .{ .name = name, .node = init, .variants = members.items } };
+        const types = try t.memberTypes(members.items);
+        const named = &t.named_types.items[index];
+        named.members = members.items;
+        t.c.definitions.items[t.c.get(named.term).named] = if (ty == .structure) try t.c.recordType(types) else try t.c.sumType(types);
+        return members.items;
+    }
+
+    /// Whether a write to a value of type `a` may change a value of type
+    /// `b`: they share a memory, one is part of the other, or zct cannot
+    /// read one of them.
+    fn overlaps(t: *Translation, a: Type, b: Type) Allocator.Error!bool {
+        return alike(a, b) or try t.contains(a, b, 0) or try t.contains(b, a, 0);
+    }
+
+    /// Whether a value of type `outer`, `nested` levels inside another, may
+    /// hold a value of type `inner` as a part: a field, variant, payload or
+    /// element, but not behind a slice or pointer.
+    fn contains(t: *Translation, outer: Type, inner: Type, nested: u32) Allocator.Error!bool {
+        // Only a type that Zig rejects nests without end.
+        if (nested == 64) return true;
+        const parts: []const Type.Member = switch (outer) {
+            .structure, .tagged_union => try t.membersOf(outer),
+            .optional => |o| &.{.{ .name = "", .ty = o.child }},
+            .error_union => |e| &.{.{ .name = "", .ty = e.payload }},
+            .array => |a| &.{.{ .name = "", .ty = a.elem }},
+            .unknown => return true,
+            else => return false,
+        };
+        for (parts) |m| if (alike(m.ty.*, inner) or try t.contains(m.ty.*, inner, nested + 1)) return true;
+        return false;
+    }
+
+    /// Appends to `out` the types of the values that code given a value of
+    /// type `ty` may write: what its mutable slices and pointers point at,
+    /// and what theirs point at in turn, at any depth, and anything at all
+    /// through a value of a type zct cannot read. `seen` holds the structs
+    /// and unions already walked.
+    fn writable(t: *Translation, ty: Type, seen: *std.ArrayList(Type), out: *std.ArrayList(Type)) Allocator.Error!void {
+        switch (ty) {
+            .slice => |s| {
+                if (s.mutable) try out.append(t.c.arena, s.elem.*);
+                return t.writable(s.elem.*, seen, out);
+            },
+            .pointer => |p| {
+                if (p.mutable) try out.append(t.c.arena, p.child.*);
+                return t.writable(p.child.*, seen, out);
+            },
+            .optional => |o| return t.writable(o.child.*, seen, out),
+            .error_union => |e| return t.writable(e.payload.*, seen, out),
+            .array => |a| return t.writable(a.elem.*, seen, out),
+            .structure, .tagged_union => {
+                for (seen.items) |s| if (s.same(ty)) return;
+                try seen.append(t.c.arena, ty);
+                for (try t.membersOf(ty)) |m| {
+                    // A write to anything covers what the rest may write.
+                    if (out.items.len > 0 and out.items[out.items.len - 1] == .unknown) return;
+                    try t.writable(m.ty.*, seen, out);
+                }
+            },
+            .unknown => try out.append(t.c.arena, ty),
+            else => {},
+        }
+    }
+
+    /// Whether code given a value of type `ty` may write to memory through
+    /// it.
+    fn mayWrite(t: *Translation, ty: Type) Allocator.Error!bool {
+        var seen: std.ArrayList(Type) = .empty;
+        var out: std.ArrayList(Type) = .empty;
+        try t.writable(ty, &seen, &out);
+        return out.items.len > 0;
     }
 
     /// Binds a parameter, followed by two erased ones whose types are the
@@ -2458,7 +2718,7 @@ const Translation = struct {
         } else ty: {
             if (param.comptime_noalias) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
             const type_expr = param.type_expr.?;
-            const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
+            const ty = try t.typeOf(type_expr);
             try t.bindings.append(t.c.arena, .{ .name = name, .ty = ty, .kind = .value });
             break :ty ty;
         };
@@ -2491,7 +2751,7 @@ const Translation = struct {
 
     fn returnType(t: *Translation, proto: Ast.full.FnProto) Error!Type {
         const node = proto.ast.return_type.unwrap().?;
-        return t.inferredErrors(t.file.tree, node, try t.typeOf(node) orelse return t.unsupportedType(node));
+        return t.inferredErrors(t.file.tree, node, try t.typeOf(node));
     }
 
     /// The return type `ty` of the return type expression `node` of `tree`, or `!ty`
@@ -2514,80 +2774,6 @@ const Translation = struct {
         return null;
     }
 
-    /// The type the type expression `node` names, if the translation
-    /// supports it.
-    fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!?Type {
-        const tree = t.source.tree;
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
-                if (t.binding(name, .type)) |ty| return ty;
-                if (Int.named(name)) |int| return .{ .int = int };
-                if (std.mem.eql(u8, name, "bool")) return .bool;
-                if (std.mem.eql(u8, name, "void")) return .void;
-                if (std.mem.eql(u8, name, "f32")) return .{ .float = .{ .name = name, .bits = 32 } };
-                if (std.mem.eql(u8, name, "f64")) return .{ .float = .{ .name = name, .bits = 64 } };
-                if (t.inTable()) return t.tableType(&.{name});
-                if (t.foreignUnit()) |u| return t.foreignType(u, name);
-                return t.findContainer(name);
-            },
-            // A type of the std table, such as `std.mem.Allocator`, which
-            // the table itself calls `mem.Allocator`.
-            .field_access => {
-                const names = try dottedNames(t.c.arena, tree, tree.firstToken(node), tree.lastToken(node)) orelse return null;
-                return t.tableType(try t.stdPathOf(names) orelse return null);
-            },
-            // `std.ArrayList(u32)`, a struct that a function of the std
-            // table returns.
-            .call_one, .call_one_comma, .call, .call_comma => {
-                var buffer: [1]Node.Index = undefined;
-                const full = tree.fullCall(&buffer, node).?;
-                const fn_expr = full.ast.fn_expr;
-                const names = try dottedNames(t.c.arena, tree, tree.firstToken(fn_expr), tree.lastToken(fn_expr)) orelse return null;
-                return t.tableGeneric(try t.stdPathOf(names) orelse return null, full.ast.params);
-            },
-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-                const ptr = tree.fullPtrType(node).?;
-                if (ptr.ast.sentinel != .none or ptr.ast.align_node != .none or
-                    ptr.ast.addrspace_node != .none or ptr.allowzero_token != null or ptr.volatile_token != null) return null;
-                const elem = try t.typeOf(ptr.ast.child_type) orelse return null;
-                const mutable = ptr.const_token == null;
-                return switch (ptr.size) {
-                    .slice => .{ .slice = .{ .name = t.text(node), .elem = try t.typePointer(elem), .mutable = mutable } },
-                    .one => .{ .pointer = .{ .name = t.text(node), .child = try t.typePointer(elem), .mutable = mutable } },
-                    .many, .c => null,
-                };
-            },
-            .array_type, .array_type_sentinel => {
-                const array = tree.fullArrayType(node).?;
-                if (array.ast.sentinel != .none or tree.nodeTag(array.ast.elem_count) != .number_literal) return null;
-                const len = switch (std.zig.parseNumberLiteral(tree.tokenSlice(tree.nodeMainToken(array.ast.elem_count)))) {
-                    .int => |n| n,
-                    else => return null,
-                };
-                const elem = try t.typeOf(array.ast.elem_type) orelse return null;
-                return .{ .array = .{ .name = t.text(node), .len = len, .elem = try t.typePointer(elem) } };
-            },
-            .optional_type => {
-                const child = try t.typeOf(tree.nodeData(node).node) orelse return null;
-                return .{ .optional = .{ .name = t.text(node), .child = try t.typePointer(child) } };
-            },
-            .error_union => {
-                const payload = try t.typeOf(tree.nodeData(node).node_and_node[1]) orelse return null;
-                return .{ .error_union = .{ .name = t.text(node), .payload = try t.typePointer(payload) } };
-            },
-            .builtin_call_two, .builtin_call_two_comma => {
-                // `@TypeOf(x)`, for a parameter `x`.
-                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@TypeOf")) return null;
-                var buffer: [2]Node.Index = undefined;
-                const params = tree.builtinCallParams(&buffer, node).?;
-                if (params.len != 1 or tree.nodeTag(params[0]) != .identifier) return null;
-                return t.binding(tree.tokenSlice(tree.nodeMainToken(params[0])), .value);
-            },
-            else => return null,
-        }
-    }
-
     fn typePointer(t: *Translation, ty: Type) Allocator.Error!*const Type {
         const p = try t.c.arena.create(Type);
         p.* = ty;
@@ -2603,16 +2789,10 @@ const Translation = struct {
             .slice => |slice| t.call(if (slice.mutable) .Slice else .SliceConst, &.{try t.refined(slice.elem.*)}),
             .array => |array| t.call(.Array, &.{ try t.c.int(array.len), try t.refined(array.elem.*) }),
             .void => t.c.recordType(&.{}),
-            .enumeration => |e| {
-                const variants = try t.c.arena.alloc(core.Field, e.variants.len);
-                for (e.variants, variants) |name, *v| v.* = .{ .name = name, .term = try t.c.recordType(&.{}) };
-                return t.c.sumType(variants);
-            },
             .optional => |o| t.call(.Option, &.{try t.refined(o.child.*)}),
             .error_union => |e| t.call(.Result, &.{ try t.c.recordType(&.{}), try t.refined(e.payload.*) }),
             .error_set => t.c.recordType(&.{}),
-            .structure => |st| t.c.recordType(try t.memberTypes(st.fields)),
-            .tagged_union => |u| t.c.sumType(try t.memberTypes(u.variants)),
+            .structure, .enumeration, .tagged_union, .unknown => t.named_types.items[try t.namedType(ty)].term,
             .pointer => |ptr| t.call(if (ptr.mutable) .Ptr else .PtrConst, &.{try t.refined(ptr.child.*)}),
         };
     }
@@ -3057,7 +3237,7 @@ const Translation = struct {
                 const mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var;
                 const before = t.calls;
                 const value = if (decl.ast.type_node.unwrap()) |type_node| value: {
-                    const ty = try t.typeOf(type_node) orelse return t.unsupportedType(type_node);
+                    const ty = try t.typeOf(type_node);
                     break :value try t.expressionAs(init, ty, .plain);
                 } else try t.expression(init);
                 if (mutable and value.ty == .comptime_int) return t.unsupportedAt(decl.ast.mut_token, "'var' of type 'comptime_int'", .{});
@@ -3081,7 +3261,7 @@ const Translation = struct {
                     _ = try t.expression(rhs);
                     return null;
                 }
-                if (t.writesMemory(lhs)) {
+                if (try t.writesMemory(lhs)) {
                     if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
                     try t.memoryWrite(node, lhs, rhs, null);
                     return null;
@@ -3094,12 +3274,12 @@ const Translation = struct {
                 const value = try t.expressionAs(rhs, t.locals.items[index].value.ty, .plain);
                 t.locals.items[index].value = value;
                 t.locals.items[index].narrowed = &.{};
-                t.localWritten(index);
+                try t.localWritten(index);
                 return null;
             },
             .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_div, .assign_mod, .assign_shl, .assign_shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
-                if (t.writesMemory(lhs)) {
+                if (try t.writesMemory(lhs)) {
                     if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
                     try t.memoryWrite(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
                     return null;
@@ -3115,7 +3295,7 @@ const Translation = struct {
                 const result = try t.operation(node, opOf(tree.nodeTag(node)).?, lhs, rhs, claim);
                 if (!result.coerces(old.ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), old.ty.name() });
                 t.locals.items[index].value = .{ .operand = result.operand, .ty = old.ty };
-                t.localWritten(index);
+                try t.localWritten(index);
                 return null;
             },
             .if_simple, .@"if" => {
@@ -3202,12 +3382,12 @@ const Translation = struct {
         std.mem.reverse(Ast.TokenIndex, fields.items);
         const index = try t.assignee(root);
         const old = t.locals.items[index].value;
-        const structs = try t.c.arena.alloc(Type.Struct, names.items.len);
+        const structs = try t.c.arena.alloc(Type.Container, names.items.len);
         var ty = old.ty;
         for (names.items, fields.items, structs) |name, field, *st| {
             if (ty != .structure) return t.unsupportedAt(field, "assignment to a field of '{s}'", .{ty.name()});
             st.* = ty.structure;
-            ty = (memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
+            ty = (memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
         }
         const value = if (op) |o| value: {
             const operator = tree.tokenSlice(tree.nodeMainToken(node));
@@ -3232,15 +3412,16 @@ const Translation = struct {
         }
         if (value.payload != null or value.variant != null) try kept.append(t.c.arena, .{ .path = path, .value = value });
         local.narrowed = kept.items;
-        t.localWritten(index);
+        try t.localWritten(index);
     }
 
     /// The record `old`, a value of `structs[0]`, with the field at the
     /// path `names` replaced by `leaf`: the struct of each field on the
     /// path follows in `structs`.
-    fn rebuilt(t: *Translation, old: Term, structs: []const Type.Struct, names: []const []const u8, leaf: Term) Allocator.Error!Term {
-        const fields = try t.c.arena.alloc(core.Field, structs[0].fields.len);
-        for (structs[0].fields, fields) |f, *field| {
+    fn rebuilt(t: *Translation, old: Term, structs: []const Type.Container, names: []const []const u8, leaf: Term) Allocator.Error!Term {
+        const members = try t.membersOf(.{ .structure = structs[0] });
+        const fields = try t.c.arena.alloc(core.Field, members.len);
+        for (members, fields) |f, *field| {
             const kept = try t.c.field(old, f.name);
             field.* = .{ .name = f.name, .term = if (!std.mem.eql(u8, f.name, names[0]))
                 kept
@@ -3601,7 +3782,7 @@ const Translation = struct {
                     } else if (tree.tokenTag(token - 1) != .period) {
                         if (t.findCallee(tree.tokenSlice(token))) |f| {
                             for (f.params) |ty| {
-                                if (try mayWrite(t.c.arena, ty)) writes = true;
+                                if (try t.mayWrite(ty)) writes = true;
                             }
                         }
                     } else if (!t.source.ghost and t.unresolvedImportAt(tree, token) != null) {
@@ -3631,7 +3812,7 @@ const Translation = struct {
     fn siteMayWrite(t: *Translation, site: *const Site) Allocator.Error!bool {
         if (site.callee) |f| {
             for (f.params) |ty| {
-                if (try mayWrite(t.c.arena, ty)) return true;
+                if (try t.mayWrite(ty)) return true;
             }
             return false;
         }
@@ -3658,13 +3839,13 @@ const Translation = struct {
             if (i == args.len) return true;
             const param_name = if (param.name_token) |token| decl_tree.tokenSlice(token) else "_";
             if (typeParameter(decl_tree, param)) {
-                const ty = try t.typeOf(args[i]) orelse return true;
+                const ty = try t.typeOf(args[i]);
                 try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .type });
                 continue;
             }
             const type_expr = param.type_expr orelse return true;
-            const ty = try t.declType(decl_source, &own, type_expr) orelse return true;
-            if (try mayWrite(t.c.arena, ty)) return true;
+            const ty = try t.declType(decl_source, &own, type_expr);
+            if (try t.mayWrite(ty)) return true;
             try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
         }
         return false;
@@ -3935,8 +4116,16 @@ const Translation = struct {
             if (a.operand == .boolean and b.operand == .boolean) return .{ .known = (a.operand.boolean == b.operand.boolean) != unequal };
             return .{ .boolean = .{ .value = try t.sumEquality(a, b, &.{ "false", "true" }), .negate = unequal } };
         }
-        if (a.ty == .enumeration and a.ty.coerces(b.ty))
-            return .{ .boolean = .{ .value = try t.sumEquality(a, b, a.ty.enumeration.variants), .negate = unequal } };
+        if (a.ty == .enumeration and a.ty.coerces(b.ty)) {
+            const members = try t.membersOf(a.ty);
+            if (lhs_literal or rhs_literal) {
+                const name = tree.tokenSlice(tree.nodeMainToken(if (lhs_literal) lhs else rhs));
+                return .{ .boolean = .{ .value = try t.isVariant(if (lhs_literal) b else a, members, name), .negate = unequal } };
+            }
+            const variants = try t.c.arena.alloc([]const u8, members.len);
+            for (members, variants) |m, *v| v.* = m.name;
+            return .{ .boolean = .{ .value = try t.sumEquality(a, b, variants), .negate = unequal } };
+        }
         return t.mismatch(node, a.ty, b.ty);
     }
 
@@ -3949,7 +4138,7 @@ const Translation = struct {
         const token = tree.nodeMainToken(tag_literal);
         const name = tree.tokenSlice(token);
         const u = value.ty.tagged_union;
-        _ = memberNamed(u.variants, name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
+        _ = memberNamed(try t.membersOf(value.ty), name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
         return .{ .variant = .{ .value = value, .node = operand, .name = name, .negate = tag == .bang_equal } };
     }
 
@@ -3958,17 +4147,26 @@ const Translation = struct {
     fn branchVariant(t: *Translation, v: VariantTest, yes: *const K, no: *const K, motive: Term) Error!Term {
         const holds, const fails = if (v.negate) .{ no, yes } else .{ yes, no };
         if (v.value.variant) |active| return t.runK(if (std.mem.eql(u8, active, v.name)) holds else fails, motive);
-        const u = v.value.ty.tagged_union;
         const place = try t.placeOf(v.node);
         const scrutinee = try operandText(t.file.arena, t.source.tree, v.node);
-        const branches = try t.c.arena.alloc(core.Branch, u.variants.len);
-        for (u.variants, branches) |variant, *b| {
+        const variants = try t.membersOf(v.value.ty);
+        const branches = try t.c.arena.alloc(core.Branch, variants.len);
+        for (variants, branches) |variant, *b| {
             const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = v.value, .variant = variant.name } else null;
             const k = if (std.mem.eql(u8, variant.name, v.name)) holds else fails;
             const name = try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ scrutinee, variant.name });
             b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, null, null) };
         }
         return t.c.match(.many, try t.ref(v.value.operand), "_", motive, branches);
+    }
+
+    /// Whether the variant of `a`, of a sum type with unit variants
+    /// `members`, is `name`, as a bound bool.
+    fn isVariant(t: *Translation, a: Value, members: []const Type.Member, name: []const u8) Allocator.Error!Value {
+        const branches = try t.c.arena.alloc(core.Branch, members.len);
+        for (members, branches) |m, *b| b.* = .{ .name = m.name, .binder = "_", .body = try t.ref(.{ .boolean = std.mem.eql(u8, m.name, name) }) };
+        const level = try t.bind(.let, .many, "_", try t.c.match(.many, try t.ref(a.operand), "_", try t.c.builtin(.Bool), branches));
+        return .{ .operand = .{ .level = level }, .ty = .bool };
     }
 
     /// Whether `a` and `b`, of a sum type with unit variants `variants`, are
@@ -4121,15 +4319,18 @@ const Translation = struct {
         if (ty == .error_union) return t.errorUnionAs(node, ty, mode);
         switch (tree.nodeTag(node)) {
             .enum_literal => {
+                if (ty == .unknown) return t.anyValue(ty, t.text(node));
                 if (ty == .tagged_union) return t.unionValue(ty.tagged_union, tree.nodeMainToken(node), null);
-                if (ty == .structure and ty.structure.table) return t.tableConstant(node, ty.structure);
+                if (ty == .structure and ty.structure.table()) return t.tableConstant(node, ty.structure);
                 if (ty != .enumeration) return t.unsupported(node);
                 return t.enumValue(node, ty.enumeration, tree.tokenSlice(tree.nodeMainToken(node)));
             },
             .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => switch (ty) {
                 .structure, .tagged_union => return t.initValue(node, ty),
+                .unknown => return t.unknownLiteral(node, ty),
                 else => {},
             },
+            .identifier => if (ty == .unknown and isNull(tree, node)) return t.anyValue(ty, "null"),
             .builtin_call_two, .builtin_call_two_comma => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
                 var buffer: [2]Node.Index = undefined;
@@ -4142,10 +4343,28 @@ const Translation = struct {
         return t.coerced(node, try t.expression(node), ty, mode);
     }
 
+    /// The struct literal `node`, with no type of its own, as a value of
+    /// `ty`, a type zct cannot read: its fields are computed, and nothing
+    /// is known of the value.
+    fn unknownLiteral(t: *Translation, node: Node.Index, ty: Type) Error!Value {
+        const tree = t.source.tree;
+        var buffer: [2]Node.Index = undefined;
+        for (tree.fullStructInit(&buffer, node).?.ast.fields) |init| {
+            const field: Type = .{ .unknown = .{ .name = "?", .unit = t.source.unit } };
+            _ = try t.expressionAs(init, field, .plain);
+        }
+        return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+    }
+
     /// `value`, of the expression `node`, as a value of type `ty`, which
     /// Zig must coerce it to.
     fn coerced(t: *Translation, node: Node.Index, value: Value, ty: Type, mode: Mode) Error!Value {
-        if (!value.coerces(ty)) return t.mismatchAs(node, value.ty, ty, mode);
+        if (!value.coerces(ty)) {
+            // Zig coerces it, or the file would not compile, but zct cannot
+            // tell how.
+            if (hasUnknown(value.ty) or hasUnknown(ty)) return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+            return t.mismatchAs(node, value.ty, ty, mode);
+        }
         return .{ .operand = value.operand, .ty = ty, .payload = value.payload, .variant = value.variant };
     }
 
@@ -4171,7 +4390,7 @@ const Translation = struct {
             else => payload: {
                 const value = try t.expression(node);
                 if (value.ty == .optional) return t.coerced(node, value, ty, mode);
-                if (!value.coerces(child)) return t.mismatchAs(node, value.ty, ty, mode);
+                if (!value.coerces(child)) return t.coerced(node, value, ty, mode);
                 break :payload Value{ .operand = value.operand, .ty = child };
             },
         };
@@ -4481,17 +4700,18 @@ const Translation = struct {
 
     /// The payload of the variant of `u`, a value of the union `un`, that
     /// `node` reads: if another variant is active, the path is impossible.
-    fn variantOf(t: *Translation, node: Node.Index, u: Value, un: Type.Union) Error!Value {
+    fn variantOf(t: *Translation, node: Node.Index, u: Value, un: Type.Container) Error!Value {
         const tree = t.source.tree;
         const lhs, const field = tree.nodeData(node).node_and_token;
         const name = tree.tokenSlice(field);
-        const m = memberNamed(un.variants, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, un.name });
+        const variants = try t.membersOf(u.ty);
+        const m = memberNamed(variants, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, un.name });
         if (u.variant) |active| if (std.mem.eql(u8, active, name)) return .{ .operand = u.payload.?, .ty = m.ty.* };
         const motive = try t.refined(m.ty.*);
         const claim = try std.fmt.allocPrint(t.file.arena, "{s} == .{s}", .{ try operandText(t.file.arena, tree, lhs), name });
         const inactive = try t.kPointer(.{ .absurd = .{ .token = field, .claim = claim, .kind = "inactive union field", .assumed = false } });
-        const branches = try t.c.arena.alloc(core.Branch, un.variants.len);
-        for (un.variants, branches) |v, *b| b.* = .{
+        const branches = try t.c.arena.alloc(core.Branch, variants.len);
+        for (variants, branches) |v, *b| b.* = .{
             .name = v.name,
             .binder = "_",
             .body = if (std.mem.eql(u8, v.name, name)) try t.c.variable(0) else try t.arm(inactive, motive),
@@ -4528,7 +4748,7 @@ const Translation = struct {
                 const inner = try t.placeOf(lhs) orelse return null;
                 // A field through a pointer is memory, which writes change
                 // without naming the local.
-                if (t.placeType(lhs)) |ty| if (ty == .pointer) return null;
+                if (try t.placeType(lhs)) |ty| if (ty == .pointer) return null;
                 return .{ .local = inner.local, .path = try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ inner.path, tree.tokenSlice(field) }) };
             },
             else => return null,
@@ -4537,7 +4757,7 @@ const Translation = struct {
 
     /// The type of the local, or of the field of a struct or variant of a
     /// union that is part of one, that `node` names, if it names one.
-    fn placeType(t: *Translation, node: Node.Index) ?Type {
+    fn placeType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
         const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .identifier => {
@@ -4546,11 +4766,9 @@ const Translation = struct {
             },
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
-                const members = switch (t.placeType(lhs) orelse return null) {
-                    .structure => |st| st.fields,
-                    .tagged_union => |u| u.variants,
-                    else => return null,
-                };
+                const outer = try t.placeType(lhs) orelse return null;
+                if (outer != .structure and outer != .tagged_union) return null;
+                const members = try t.membersOf(outer);
                 return (memberNamed(members, tree.tokenSlice(field)) orelse return null).ty.*;
             },
             else => return null,
@@ -4600,20 +4818,13 @@ const Translation = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const name = tree.tokenSlice(field);
                 if (try t.placeOf(node)) |place| if (t.narrowedAt(place)) |v| return v;
-                if (tree.nodeTag(lhs) == .identifier) {
-                    const container = tree.tokenSlice(tree.nodeMainToken(lhs));
-                    if (t.localIndex(container) == null and t.findConstant(container) == null) {
-                        const ty = try t.findContainer(container) orelse return t.unsupported(node);
-                        if (ty != .enumeration) return t.unsupported(node);
-                        return t.enumValue(node, ty.enumeration, name);
-                    }
-                }
+                if (try t.namedContainer(lhs)) |ty| return t.declaredValue(node, ty, name);
                 var target = try t.expression(lhs);
                 // Zig reads a field through a pointer as through `p.*`.
                 if (target.ty == .pointer) target = try t.pointee(target);
                 switch (target.ty) {
                     .structure => |st| {
-                        const m = memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
+                        const m = memberNamed(try t.membersOf(target.ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
                         return t.unpack(try t.c.field(try t.ref(target.operand), name), m.ty.*);
                     },
                     .tagged_union => |u| return t.variantOf(node, target, u),
@@ -4660,7 +4871,7 @@ const Translation = struct {
             .struct_init_one, .struct_init_one_comma, .struct_init, .struct_init_comma => {
                 var buffer: [2]Node.Index = undefined;
                 const type_expr = tree.fullStructInit(&buffer, node).?.ast.type_expr.unwrap().?;
-                const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
+                const ty = try t.typeOf(type_expr);
                 if (ty != .structure and ty != .tagged_union) return t.unsupported(node);
                 return t.initValue(node, ty);
             },
@@ -4672,6 +4883,52 @@ const Translation = struct {
             },
             else => return t.unsupported(node),
         }
+    }
+
+    /// The type that `node` names where code reads a member of it, as
+    /// `Kind` of `Kind.a` or `core.Kind` of `core.Kind.a`: not a value, whose
+    /// name starts with a local or a constant.
+    fn namedContainer(t: *Translation, node: Node.Index) Allocator.Error!?Type {
+        const tree = t.source.tree;
+        var root = node;
+        while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+        if (tree.nodeTag(root) != .identifier) return null;
+        const name = tree.tokenSlice(tree.nodeMainToken(root));
+        if (t.localIndex(name) != null or t.findConstant(name) != null) return null;
+        const ty = try t.readType(node) orelse return null;
+        return switch (ty) {
+            .structure, .enumeration, .tagged_union, .unknown => ty,
+            else => null,
+        };
+    }
+
+    /// The value of `T.name` (`node`), where `T` names the type `ty`: a
+    /// variant of an enum, a variant of a union with no payload, or a
+    /// `const` of the type, whose value zct knows only if it is an integer
+    /// literal.
+    fn declaredValue(t: *Translation, node: Node.Index, ty: Type, name: []const u8) Error!Value {
+        const field = t.source.tree.nodeData(node).node_and_token[1];
+        const c = switch (ty) {
+            .enumeration, .structure, .tagged_union => |c| c,
+            else => return t.unsupported(node),
+        };
+        if (ty != .structure and memberNamed(try t.membersOf(ty), name) != null)
+            return if (ty == .enumeration) t.enumValue(node, c, name) else t.unionValue(c, field, null);
+        const d = t.memberOf(c, name) orelse return t.unsupported(node);
+        const source = t.sourceOf(d.unit);
+        const decl = source.tree.fullVarDecl(d.decl) orelse return t.unsupported(node);
+        if (source.tree.tokenTag(decl.ast.mut_token) != .keyword_const) return t.unsupported(node);
+        var own: std.ArrayList(TypeBinding) = .empty;
+        try own.appendSlice(t.c.arena, c.args);
+        const known = literalValue(source.tree, decl.ast.init_node.unwrap() orelse return t.unsupported(node));
+        const value_ty: Type = if (decl.ast.type_node.unwrap()) |type_node|
+            try t.declType(source, &own, type_node)
+        else if (known != null) .comptime_int else return t.unsupported(node);
+        if (known) |n| {
+            const value: Value = .{ .operand = .{ .int = n }, .ty = value_ty };
+            if (value_ty == .comptime_int or (value_ty == .int and value.coerces(value_ty))) return value;
+        }
+        return t.anyValue(value_ty, t.text(node));
     }
 
     /// The integer literal `node`: a number, a char, or a negated one.
@@ -4696,7 +4953,7 @@ const Translation = struct {
     /// `.name`, the constant `pub const name: S = ...` of `st`, a struct of
     /// the std table, such as `ArrayList(T).empty`: a value of `st` that
     /// zct knows nothing about but its type, as if loaded from memory.
-    fn tableConstant(t: *Translation, node: Node.Index, st: Type.Struct) Error!Value {
+    fn tableConstant(t: *Translation, node: Node.Index, st: Type.Container) Error!Value {
         const name = t.source.tree.tokenSlice(t.source.tree.nodeMainToken(node));
         const table = t.file.table;
         var buffer: [2]Node.Index = undefined;
@@ -4705,13 +4962,10 @@ const Translation = struct {
         const type_node = var_decl.ast.type_node.unwrap() orelse return t.unsupported(node);
         var own: std.ArrayList(TypeBinding) = .empty;
         try own.appendSlice(t.c.arena, st.args);
-        const decl_ty = try t.declType(t.table_source, &own, type_node) orelse return t.unsupported(node);
+        const decl_ty = try t.declType(t.table_source, &own, type_node);
         if (decl_ty != .structure or !decl_ty.structure.same(st)) return t.unsupported(node);
         const ty: Type = .{ .structure = st };
-        const k = t.newVersion();
-        try t.addresses.put(t.c.arena, k, try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ st.name, name }));
-        const p = try t.call(.addr, &.{ try t.refined(ty), try t.c.int(k) });
-        return t.unpack(try t.call(.load, &.{ try t.refined(ty), p, try t.c.int(t.newVersion()) }), ty);
+        return t.anyValue(ty, try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ st.name, name }));
     }
 
     /// The struct or union literal `node`, such as `.{ .a = 1 }` or
@@ -4731,8 +4985,9 @@ const Translation = struct {
             },
             else => unreachable,
         };
-        if (st.table) return t.unsupportedAt(tree.firstToken(node), "'{s}' literal", .{st.name});
-        const n = st.fields.len;
+        if (st.table()) return t.unsupportedAt(tree.firstToken(node), "'{s}' literal", .{st.name});
+        const members = try t.membersOf(ty);
+        const n = members.len;
         const values = try t.c.arena.alloc(?Value, n);
         @memset(values, null);
         const nodes = try t.c.arena.alloc(Node.Index, n);
@@ -4740,28 +4995,35 @@ const Translation = struct {
         for (full.ast.fields) |init| {
             const token = tree.firstToken(init) - 2;
             const name = tree.tokenSlice(token);
-            const i = for (st.fields, 0..) |f, i| {
+            const i = for (members, 0..) |f, i| {
                 if (std.mem.eql(u8, f.name, name)) break i;
             } else return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, st.name });
             if (values[i] != null) return t.unsupportedAt(token, "second value of field '{s}'", .{name});
-            values[i] = try t.expressionAs(init, st.fields[i].ty.*, .plain);
+            values[i] = try t.expressionAs(init, members[i].ty.*, .plain);
             nodes[i] = init;
             sources[i] = t.source;
         }
         const source = t.source;
         defer t.source = source;
-        for (st.fields, values, nodes, sources) |f, *v, *init, *from| {
+        for (members, values, nodes, sources) |f, *v, *init, *from| {
             if (v.* != null) continue;
             const default = f.default orelse return t.unsupportedAt(tree.firstToken(node), "'{s}' literal without field '{s}'", .{ st.name, f.name });
-            // A default is an expression of the file, even in ghost code.
-            t.source = t.real;
-            v.* = try t.expressionAs(default, f.ty.*, .plain);
+            // A default is an expression of the struct's file, even in
+            // ghost code. Of the names of another file, zct reads only
+            // those of integers.
+            t.source = t.sourceOf(st.unit);
+            v.* = if (st.unit != t.file.index and t.constantInteger(default) != null)
+                try t.coerced(default, .{ .operand = .{ .int = t.constantInteger(default).? }, .ty = .comptime_int }, f.ty.*, .plain)
+            else if (st.unit == t.file.index or simpleDefault(t.source.tree, default))
+                try t.expressionAs(default, f.ty.*, .plain)
+            else
+                try t.anyValue(f.ty.*, t.text(default));
             t.source = source;
             init.* = default;
-            from.* = t.real;
+            from.* = t.sourceOf(st.unit);
         }
         const fields = try t.c.arena.alloc(core.Field, n);
-        for (st.fields, values, nodes, sources, fields) |f, v, init, from, *field| {
+        for (members, values, nodes, sources, fields) |f, v, init, from, *field| {
             t.source = from;
             field.* = .{ .name = f.name, .term = try t.refineValue(init, v.?, f.ty.*) };
         }
@@ -4772,10 +5034,11 @@ const Translation = struct {
     /// The union literal that makes the variant at `token` of `u` active,
     /// with the payload `init`, or with none if `init` is null, as `.a`
     /// does.
-    fn unionValue(t: *Translation, u: Type.Union, token: Ast.TokenIndex, init: ?Node.Index) Error!Value {
+    fn unionValue(t: *Translation, u: Type.Container, token: Ast.TokenIndex, init: ?Node.Index) Error!Value {
         const tree = t.source.tree;
         const name = tree.tokenSlice(token);
-        const m = memberNamed(u.variants, name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
+        const ty: Type = .{ .tagged_union = u };
+        const m = memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
         const payload, const term = if (init) |n| payload: {
             const v = try t.expressionAs(n, m.ty.*, .plain);
             break :payload .{ v, try t.refineValue(n, v, m.ty.*) };
@@ -4784,16 +5047,13 @@ const Translation = struct {
             const v: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .void };
             break :payload .{ v, try t.ref(v.operand) };
         };
-        const ty: Type = .{ .tagged_union = u };
         const level = try t.bind(.let, .many, "_", try t.c.ann(try t.c.inject(name, term), try t.coreType(ty)));
         return .{ .operand = .{ .level = level }, .ty = ty, .payload = payload.operand, .variant = name };
     }
 
-    fn enumValue(t: *Translation, node: Node.Index, e: Type.Enum, variant: []const u8) Error!Value {
-        for (e.variants) |v| {
-            if (std.mem.eql(u8, v, variant)) break;
-        } else return t.unsupported(node);
+    fn enumValue(t: *Translation, node: Node.Index, e: Type.Container, variant: []const u8) Error!Value {
         const ty: Type = .{ .enumeration = e };
+        _ = memberNamed(try t.membersOf(ty), variant) orelse return t.unsupported(node);
         const injected = try t.c.ann(try t.c.inject(variant, try t.c.record(&.{})), try t.coreType(ty));
         return .{ .operand = .{ .level = try t.bind(.let, .many, "_", injected) }, .ty = ty };
     }
@@ -4879,11 +5139,13 @@ const Translation = struct {
             if (case.payload_token) |token| return t.unsupportedAt(token, "capture", .{});
         };
         const term = switch (scrutinee.ty) {
-            .tagged_union => |u| try t.switchUnion(full, scrutinee, u, cases, default, arm_mode, motive),
-            .enumeration => |e| term: {
-                const branches = try t.c.arena.alloc(core.Branch, e.variants.len);
-                for (e.variants, branches) |variant, *b| {
-                    const case = try t.prongFor(cases, e.name, variant);
+            .tagged_union => try t.switchUnion(full, scrutinee, cases, default, arm_mode, motive),
+            .enumeration => term: {
+                const variants = try t.membersOf(scrutinee.ty);
+                const branches = try t.c.arena.alloc(core.Branch, variants.len);
+                for (variants, branches) |v, *b| {
+                    const variant = v.name;
+                    const case = try t.prongFor(cases, variant);
                     const target = if (case) |c| c.ast.target_expr else default orelse
                         return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant});
                     b.* = .{ .name = variant, .binder = "_", .body = try t.arm(try t.prongK(target, arm_mode), motive) };
@@ -4905,7 +5167,7 @@ const Translation = struct {
     /// the prong that names it, or with `else`, where the scrutinee's place,
     /// if it has one, is known to hold that variant, and the capture, if
     /// any, names its payload. A known variant goes on with its prong only.
-    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, u: Type.Union, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
+    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
         const tree = t.source.tree;
         for (cases) |case| if (case.payload_token) |token| {
             if (case.ast.values.len == 0) return t.unsupportedAt(token, "capture on 'else'", .{});
@@ -4914,10 +5176,11 @@ const Translation = struct {
         };
         const place = try t.placeOf(full.ast.condition);
         const source = try operandText(t.file.arena, tree, full.ast.condition);
-        const branches = try t.c.arena.alloc(core.Branch, u.variants.len);
-        for (u.variants, branches) |variant, *b| {
+        const variants = try t.membersOf(scrutinee.ty);
+        const branches = try t.c.arena.alloc(core.Branch, variants.len);
+        for (variants, branches) |variant, *b| {
             if (scrutinee.variant) |active| if (!std.mem.eql(u8, active, variant.name)) continue;
-            const case = try t.prongFor(cases, u.name, variant.name);
+            const case = try t.prongFor(cases, variant.name);
             const target = if (case) |c| c.ast.target_expr else default orelse
                 return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant.name});
             const capture = if (case) |c| c.payload_token else null;
@@ -4975,17 +5238,16 @@ const Translation = struct {
         return .{ .operand = .{ .int = try t.literalInt(node) }, .ty = .comptime_int };
     }
 
-    /// The prong that names `variant` of the enum or union `container`.
-    fn prongFor(t: *Translation, cases: []const Ast.full.SwitchCase, container: []const u8, variant: []const u8) Error!?Ast.full.SwitchCase {
+    /// The prong that names `variant` of the enum or union switched on.
+    fn prongFor(t: *Translation, cases: []const Ast.full.SwitchCase, variant: []const u8) Error!?Ast.full.SwitchCase {
         const tree = t.source.tree;
         for (cases) |case| {
             for (case.ast.values) |item| {
                 const name = switch (tree.nodeTag(item)) {
                     .enum_literal => tree.tokenSlice(tree.nodeMainToken(item)),
                     .field_access => name: {
-                        const lhs, const field = tree.nodeData(item).node_and_token;
-                        if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), container)) return t.unsupported(item);
-                        break :name tree.tokenSlice(field);
+                        // Zig checks that what comes before names the type.
+                        break :name tree.tokenSlice(tree.nodeData(item).node_and_token[1]);
                     },
                     else => return t.unsupported(item),
                 };
@@ -5044,7 +5306,7 @@ const Translation = struct {
         if (!t.file.table.evaluated(decl)) return null;
         if (full.ast.params.len != 1) return t.unsupported(node);
         const arg = full.ast.params[0];
-        const ty = try t.typeOf(arg) orelse return t.unsupportedType(arg);
+        const ty = try t.typeOf(arg);
         if (ty != .int) return t.unsupportedType(arg);
         return t.file.table.bound(decl, ty.int);
     }
@@ -5132,7 +5394,7 @@ const Translation = struct {
             .pointer => |p| if (p.child.* == .structure) p.child.structure else return null,
             else => return null,
         };
-        if (!st.table) return null;
+        if (!st.table()) return null;
         const table = t.file.table;
         var buffer: [2]Node.Index = undefined;
         const decl = table.member(table.tree.fullContainerDecl(&buffer, st.node).?.ast.members, name) orelse return null;
@@ -5227,7 +5489,7 @@ const Translation = struct {
                 return t.unsupportedAt(first, "call of '{s}.{s}', a generic function of another file", .{ tree.tokenSlice(site.token - 2), name });
             }
             if (typeParameter(decl_tree, param)) {
-                const ty = try t.typeOf(arg) orelse return t.unsupportedType(arg);
+                const ty = try t.typeOf(arg);
                 const b: TypeBinding = .{ .name = param_name, .ty = ty, .kind = .type };
                 try own.append(t.c.arena, b);
                 try key.append(t.c.arena, b);
@@ -5245,8 +5507,7 @@ const Translation = struct {
             } else {
                 if (param.comptime_noalias) |token| return t.unsupportedAt(first, "call of '{s}', which has a '{s}' parameter", .{ name, decl_tree.tokenSlice(token) });
                 const type_expr = param.type_expr.?;
-                const found = t.declType(decl_source, &own, type_expr);
-                ty = try found orelse return t.unsupportedAt(first, "call of '{s}', whose parameter '{s}' has type '{s}'", .{ name, param_name, nodeText(decl_tree, type_expr) });
+                ty = try t.declType(decl_source, &own, type_expr);
                 value = if (method != null and i == 0) try t.receiverArgument(method.?, name, ty, &address) else try t.argument(arg, ty, &address);
             }
             try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
@@ -5266,7 +5527,7 @@ const Translation = struct {
         }
         // The return type and the contract are the callee's.
         const ret_node = proto.ast.return_type.unwrap() orelse return t.unsupported(node);
-        const ret_ty = try t.declType(decl_source, &own, ret_node) orelse return t.returnTypeError(first, name, decl_tree, ret_node);
+        const ret_ty = try t.declType(decl_source, &own, ret_node);
         const saved = t.bindings;
         t.bindings = own;
         defer t.bindings = saved;
@@ -5310,7 +5571,7 @@ const Translation = struct {
 
     /// The type that `node`, a type in the tree of `source`, names, with
     /// the bindings `own` of a callee's generic parameters, which may grow.
-    fn declType(t: *Translation, source: *const Source, own: *std.ArrayList(TypeBinding), node: Node.Index) Allocator.Error!?Type {
+    fn declType(t: *Translation, source: *const Source, own: *std.ArrayList(TypeBinding), node: Node.Index) Allocator.Error!Type {
         const saved_bindings = t.bindings;
         const saved_source = t.source;
         t.bindings = own.*;
@@ -5428,12 +5689,16 @@ const Translation = struct {
         try t.called(params, addressed);
         try t.file.unresolved.put(t.file.arena, node, import);
         const result = ty orelse return .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .void };
-        // The result is a read through an address that facts print as the
-        // call.
+        return t.anyValue(result, t.text(node));
+    }
+
+    /// Some value of type `ty`, which zct knows nothing else about and the
+    /// notes print as `source`: a read through a new address.
+    fn anyValue(t: *Translation, ty: Type, source: []const u8) Allocator.Error!Value {
         const k = t.newVersion();
-        try t.addresses.put(t.c.arena, k, t.text(node));
-        const p = try t.call(.addr, &.{ try t.refined(result), try t.c.int(k) });
-        return t.unpack(try t.call(.load, &.{ try t.refined(result), p, try t.c.int(t.newVersion()) }), result);
+        try t.addresses.put(t.c.arena, k, source);
+        const p = try t.call(.addr, &.{ try t.refined(ty), try t.c.int(k) });
+        return t.unpack(try t.call(.load, &.{ try t.refined(ty), p, try t.c.int(t.newVersion()) }), ty);
     }
 
     /// After a call whose parameters have types `params`, and whose
@@ -5446,7 +5711,7 @@ const Translation = struct {
         var seen: std.ArrayList(Type) = .empty;
         var types: std.ArrayList(Type) = .empty;
         // What a pointer to a local points at is that local, not memory.
-        for (params, addressed) |ty, a| try writable(t.c.arena, if (a != null) ty.pointer.child.* else ty, &seen, &types);
+        for (params, addressed) |ty, a| try t.writable(if (a != null) ty.pointer.child.* else ty, &seen, &types);
         for (types.items) |ty| try t.written(ty);
         for (params, addressed) |ty, a| {
             const address = a orelse continue;
@@ -5454,7 +5719,7 @@ const Translation = struct {
             if (!local.mutable) continue;
             // A pointer that an earlier call kept may read what this one
             // writes.
-            if (ty.pointer.mutable and local.address != null) t.localWritten(address.local);
+            if (ty.pointer.mutable and local.address != null) try t.localWritten(address.local);
             if (local.address == null) local.address = address.k;
             if (ty.pointer.mutable) try t.forget(address.local, address.k);
         }
@@ -5560,7 +5825,7 @@ const Translation = struct {
         const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(builtin, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
         switch (ty) {
             .comptime_int => {},
-            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => unreachable,
+            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer, .unknown => unreachable,
             .int => |int| {
                 if (wrapping) return t.wrap(node, r, int);
                 // An unsigned sum or product cannot go below 0, nor an
@@ -6016,9 +6281,9 @@ const Translation = struct {
         t.writes += 1;
         for (t.locals.items, 0..) |*local, index| {
             if (local.memory) |m| {
-                if (overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
+                if (try t.overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
             } else if (local.address) |k| {
-                if (overlaps(local.value.ty, ty)) try t.forget(index, k);
+                if (try t.overlaps(local.value.ty, ty)) try t.forget(index, k);
             }
         }
     }
@@ -6028,12 +6293,12 @@ const Translation = struct {
     /// pointer that a callee kept may read it. Other locals never alias it.
     /// No arm of a join assigns a local, so `writes` stays. Provisional
     /// name.
-    fn localWritten(t: *Translation, index: usize) void {
+    fn localWritten(t: *Translation, index: usize) Allocator.Error!void {
         if (t.locals.items[index].address == null) return;
         const ty = t.locals.items[index].value.ty;
         for (t.locals.items) |*local| {
             const m = local.memory orelse continue;
-            if (overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
+            if (try t.overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
         }
     }
 
@@ -6068,13 +6333,13 @@ const Translation = struct {
     /// Whether the assignment to `lhs` writes to memory rather than to a
     /// local: `lhs` is an element of a slice, `p.*`, or a field of one of
     /// them or of what the pointer `p` points at, as `p.a` is.
-    fn writesMemory(t: *Translation, lhs: Node.Index) bool {
+    fn writesMemory(t: *Translation, lhs: Node.Index) Allocator.Error!bool {
         const tree = t.source.tree;
         var root = lhs;
         while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
         return switch (tree.nodeTag(root)) {
             .array_access, .deref => true,
-            .identifier => root != lhs and if (t.placeType(root)) |ty| ty == .pointer else false,
+            .identifier => root != lhs and if (try t.placeType(root)) |ty| ty == .pointer else false,
             else => false,
         };
     }
@@ -6120,16 +6385,16 @@ const Translation = struct {
             },
         }
         const root_ty = place.ty();
-        const structs = try t.c.arena.alloc(Type.Struct, names.items.len);
+        const structs = try t.c.arena.alloc(Type.Container, names.items.len);
         var ty = root_ty;
         for (names.items, fields.items, structs) |name, field, *st| {
             if (ty != .structure) return t.unsupportedAt(field, "assignment to a field of '{s}'", .{ty.name()});
             st.* = ty.structure;
-            ty = (memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
+            ty = (memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
         }
         const value = if (op) |o| value: {
             var leaf = try t.unpack(old, root_ty);
-            for (names.items, structs) |name, st| leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(st.fields, name).?.ty.*);
+            for (names.items, structs) |name, st| leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
             const operator = tree.tokenSlice(tree.nodeMainToken(node));
             const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
             const result = try t.operationOn(node, o, leaf, lhs, rhs, claim);
@@ -6146,13 +6411,13 @@ const Translation = struct {
         try t.written(ty);
         var after = try t.unpack(try t.placeRead(place, at), root_ty);
         for (names.items, structs, 0..) |name, st, k| {
-            for (st.fields) |f| {
+            for (try t.membersOf(.{ .structure = st })) |f| {
                 if (std.mem.eql(u8, f.name, name) or f.ty.* != .int) continue;
                 const a = try t.unpack(try t.c.field(try t.ref(after.operand), f.name), f.ty.*);
                 const b = try t.unpack(try t.c.field(try t.ref(before.operand), f.name), f.ty.*);
                 try t.fact(at, try t.intEq(try t.ref(a.operand), try t.ref(b.operand)));
             }
-            const next = memberNamed(st.fields, name).?.ty.*;
+            const next = memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*;
             after = try t.unpack(try t.c.field(try t.ref(after.operand), name), next);
             if (k + 1 < names.items.len) before = try t.unpack(try t.c.field(try t.ref(before.operand), name), next);
         }
@@ -6263,7 +6528,7 @@ const Translation = struct {
         const ty = if (peerCoerces(a, b.ty)) b.ty else if (peerCoerces(b, a.ty)) a.ty else return t.mismatch(node, a.ty, b.ty);
         return switch (ty) {
             .int, .comptime_int, .float => ty,
-            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => t.mismatch(node, a.ty, b.ty),
+            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer, .unknown => t.mismatch(node, a.ty, b.ty),
         };
     }
 
@@ -6331,7 +6596,10 @@ const Translation = struct {
             ty = try t.c.pi(b.multiplicity, b.name, b.term, ty);
         }
         var unfilled: std.ArrayList(check.Unfilled) = .empty;
-        _ = check.infer(t.c, .{ .unfilled = &unfilled }, try t.c.ann(term, ty)) catch |err| switch (err) {
+        _ = checked: {
+            check.checkDefinitions(t.c) catch |err| break :checked err;
+            break :checked check.infer(t.c, .{ .unfilled = &unfilled }, try t.c.ann(term, ty));
+        } catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return t.file.fail(t.file.tree.tokenStart(t.file.tree.nodeMainToken(t.node)), "internal error: the translation does not check: {s}", .{@errorName(err)}),
         };
@@ -6596,7 +6864,7 @@ const Translation = struct {
             if (std.mem.indexOfScalar(usize, t.contract.ghost, i) != null) continue;
             const ghost = block.text orelse continue;
             const source = try t.c.arena.create(Source);
-            source.* = .{ .tree = ghost.tree, .base = ghost.base, .ghost = true };
+            source.* = .{ .tree = ghost.tree, .base = ghost.base, .ghost = true, .unit = t.file.index };
             var buffer: [2]Node.Index = undefined;
             for (ghost.tree.blockStatements(&buffer, ghost.node).?) |statement_node| {
                 try list.append(t.c.arena, .{ .node = statement_node, .source = source });

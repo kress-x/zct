@@ -14,7 +14,7 @@ zct SHALL translate these constructs in checked functions: `const` and `var`, as
 - **THEN** zct checks it without an unsupported-construct error
 
 ### Requirement: Unsupported code is an error
-A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include async, threads, inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a `packed` or `extern` type, SHALL be opaque.
+A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include async, threads, inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a union with no tag, SHALL be opaque.
 
 #### Scenario: Inline assembly in a checked function
 - **WHEN** a checked function contains `asm volatile`

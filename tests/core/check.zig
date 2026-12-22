@@ -247,3 +247,29 @@ test "a function and its application are not convertible" {
     try std.testing.expect(!try zct.check.convertible(&c, 2, f_of_a, f));
     try std.testing.expect(try zct.check.convertible(&c, 2, f_of_a, f_of_a));
 }
+
+test "a type with a name of its own is itself and its definition, and no other name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // Node and Twin are both struct { next: Ptr(Node) }, and Handle is opaque.
+    const node = try c.newName();
+    const twin = try c.newName();
+    const handle = try c.newName();
+    const pointer = try c.app(try c.builtin(.Ptr), node);
+    const record = try c.recordType(&.{.{ .name = "next", .term = pointer }});
+    c.definitions.items[0] = record;
+    c.definitions.items[1] = record;
+    try zct.check.checkDefinitions(&c);
+
+    // |p| .{ .next = p } is a Node, whose field is read at its definition.
+    const p = try c.variable(0);
+    const made = try c.ann(try c.record(&.{.{ .name = "next", .term = p }}), node);
+    const next = try c.ann(try c.lambda("p", try c.field(made, "next")), try c.pi(.many, "p", pointer, pointer));
+    try expectType(&c, next, "Ptr(Named0) -> Ptr(Named0)");
+    const opened = try c.ann(try c.lambda("n", p), try c.pi(.many, "n", node, record));
+    try expectType(&c, opened, "Named0 -> struct { next: Ptr(Named0) }");
+    try expectRejected(&c, try c.ann(try c.lambda("n", p), try c.pi(.many, "n", node, twin)), error.TypeMismatch);
+    try expectRejected(&c, try c.ann(try c.lambda("n", p), try c.pi(.many, "n", node, handle)), error.TypeMismatch);
+    try expectRejected(&c, try c.ann(try c.lambda("h", try c.field(p, "next")), try c.pi(.many, "h", handle, pointer)), error.NoSuchField);
+}

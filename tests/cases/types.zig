@@ -64,9 +64,9 @@ fn sum32(a: f32, b: f32) f32 {
     return a + b;
 }
 
-/// Many-item pointers are outside the subset zct checks.
+/// A many-item pointer is opaque: zct cannot tell how many items it has.
 fn first(p: [*]const u8) u8 {
-    // expect: 68:13: error: unsupported construct: type '[*]const u8'
+    // expect: 70:13: error: unsupported construct: indexing
     return p[0];
 }
 

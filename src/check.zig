@@ -68,6 +68,7 @@ const Term = core.Term;
 const Multiplicity = core.Multiplicity;
 const Value = normalize.Value;
 const eval = normalize.eval;
+const expose = normalize.expose;
 const instantiate = normalize.instantiate;
 const variable = normalize.variable;
 const push = normalize.push;
@@ -219,6 +220,7 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             return ty;
         },
         .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
+        .named => return make(c, .{ .sort = .type0 }),
         .builtin => |b| return eval(c, null, try builtinType(c, b)),
         // A record or sum type lives in the largest sort of its members.
         .record_type, .sum_type => |fields| {
@@ -229,13 +231,13 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             return make(c, .{ .sort = larger });
         },
         .field => |n| {
-            const ty = try infer(c, ctx.scaled(.many), n.record);
+            const ty = try expose(c, try infer(c, ctx.scaled(.many), n.record));
             if (ty.* != .record_type) return error.NoSuchField;
             return normalize.find(ty.record_type, n.name) orelse error.NoSuchField;
         },
         .match => |n| {
             if (n.multiplicity == .zero and !ctx.erased and n.branches.len > 0) return error.MultiplicityMismatch;
-            const ty = try infer(c, ctx.scaled(n.multiplicity), n.scrutinee);
+            const ty = try expose(c, try infer(c, ctx.scaled(n.multiplicity), n.scrutinee));
             if (ty.* != .sum_type) return error.TypeMismatch;
             const variants = ty.sum_type;
             _ = try sortOf(c, try ctx.assume(c, ty), n.motive);
@@ -316,6 +318,14 @@ fn typeSource(b: core.Builtin) []const u8 {
     };
 }
 
+/// Checks that each definition of a type with a name of its own is a type
+/// of the smallest sort, as the types it stands for are.
+pub fn checkDefinitions(c: *Core) Error!void {
+    for (c.definitions.items) |definition| {
+        if (try sortOf(c, .empty, definition orelse continue) != .type0) return error.NotAType;
+    }
+}
+
 pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
     switch (c.get(t)) {
         .lambda => |n| {
@@ -355,15 +365,17 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .why = why });
         },
         .record => |fields| {
-            if (ty.* != .record_type or ty.record_type.len != fields.len) return error.TypeMismatch;
-            for (fields, ty.record_type) |f, e| {
+            const record = try expose(c, ty);
+            if (record.* != .record_type or record.record_type.len != fields.len) return error.TypeMismatch;
+            for (fields, record.record_type) |f, e| {
                 if (!std.mem.eql(u8, f.name, e.name)) return error.TypeMismatch;
                 try check(c, ctx, f.term, e.value);
             }
         },
         .inject => |n| {
-            if (ty.* != .sum_type) return error.TypeMismatch;
-            const payload_ty = normalize.find(ty.sum_type, n.name) orelse return error.TypeMismatch;
+            const sum = try expose(c, ty);
+            if (sum.* != .sum_type) return error.TypeMismatch;
+            const payload_ty = normalize.find(sum.sum_type, n.name) orelse return error.TypeMismatch;
             try check(c, ctx, n.payload, payload_ty);
         },
         else => {
@@ -394,9 +406,20 @@ fn sortOf(c: *Core, ctx: Context, t: Term) Error!core.Sort {
     };
 }
 
-/// Whether `a` and `b` have the same normal form, under `depth` binders.
+/// Whether `a` and `b` have the same normal form, under `depth` binders. A
+/// type with a name of its own is the same as itself and as its definition,
+/// not as another name's, as in Zig, so comparing never unfolds without end.
 pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Allocator.Error!bool {
+    if (a.* == .named and b.* == .named) return a.named == b.named;
+    if (b.* == .named) {
+        const definition = try expose(c, b);
+        return definition.* != .named and try convertible(c, depth, a, definition);
+    }
     switch (a.*) {
+        .named => {
+            const definition = try expose(c, a);
+            return definition.* != .named and try convertible(c, depth, definition, b);
+        },
         .sort => |s| return b.* == .sort and b.sort == s,
         .int => |n| return b.* == .int and b.int == n,
         .pi => |p| {

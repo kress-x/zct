@@ -127,7 +127,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         }
         const blocks = try annotations.scan(arena, loaded.tree, &loaded.messages);
         loaded.unit = @intCast(units.items.len);
-        try units.append(arena, .{ .tree = loaded.tree, .blocks = blocks });
+        try units.append(arena, .{ .tree = loaded.tree, .blocks = blocks, .containers = try translate.containersOf(arena, loaded.tree) });
         try unit_files.append(arena, file);
         const tree = loaded.tree;
         for (0..tree.tokens.len -| 3) |t_| {
@@ -512,7 +512,7 @@ test "facts about a call of another file's function name it by its import" {
     );
 }
 
-test "a struct type or a generic function of another file is unsupported" {
+test "a struct of another file is read there, and a generic function of one is unsupported" {
     try expectFiles(&.{
         .{
             "lib/types.zig",
@@ -539,7 +539,6 @@ test "a struct type or a generic function of another file is unsupported" {
             \\
         },
     }, .errors, &.{ "check", "src" },
-        \\src/main.zig:4:9: error: unsupported construct: type 'types.Pair'
         \\src/main.zig:10:12: error: unsupported construct: call of 'types.same', a generic function of another file
         \\zct: 2 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
         \\

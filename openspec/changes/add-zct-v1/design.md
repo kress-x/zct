@@ -288,6 +288,16 @@ How structs and tagged unions map to the core (Claude's calls, made in task 4.4)
 - `==` between two unions, a capture on `else`, a tag capture `|v, tag|`, a pointer capture `|*v|`, method calls such as `q.get()` and fields in a contract are unsupported for now.
 - ⚠️ The notes of a claim about a struct literal's fields list facts with no variable, such as `0 <= 3, 3 <= 255`. They are true and harmless, and stay until a later cleanup.
 
+How containers and opaque types map to the core (Claude's calls, made in task 4.14, replacing parts of the notes of 4.4 and 4.9):
+
+- Each struct, enum and union, and each type zct cannot read, is a `named` type in the core: a type equal only to itself and to its definition, a record or a sum. Comparing two names never unfolds them, as Zig tells types apart by declaration, so a type may contain itself behind a pointer. The checker unfolds a name one level where it needs a record or a sum (`normalize.expose`), and `check.checkDefinitions` checks each definition is a type. Before, a struct was the record itself, which has no finite form for `Node` with `next: ?*Node`.
+- A container is its unit, its declaration and the type arguments of the function that returns it. Its members are read when code looks inside it, and never otherwise, so a parameter of a big type costs nothing.
+- A name is looked up in the containers around it, by its place in its own file, as Zig does. Dotted names, `@This()`, files used as structs, aliases across files, and generic functions whose body is `return struct { ... };` all end at a declaration.
+- A type zct cannot read is opaque and has no definition. `[*]T`, `anyopaque`, function types, untagged, packed and extern unions, tuples and enums with a `_` variant are opaque, and so is any type of `std` that the table lacks. A `packed` or `extern` struct is an ordinary struct, since zct reads only its fields' values.
+- Soundness: an opaque value may hold or point at anything. It overlaps every memory, and code that is given one may write everything.
+- Where an opaque type meets another type, zct cannot tell whether Zig coerces the value, so the result is any value of the type expected (`anyValue`). That is sound because Zig rejects the file if it does not coerce.
+- A default of a field in another file is read if it is a literal or the name of an integer constant, and is any value of its type otherwise.
+
 How pointers and memory map to the core (Claude's calls, made in task 4.5):
 
 - `*T` and `*const T` are `Ptr(T)` and `PtrConst(T)`. `p.*` is the new built-in `load(T, p, m)`, and `p.f` a field of it, as Zig dereferences there. `xs[i]` is `at(T, xs, m, i, l, u)`, which now takes `m` too. `m` is erased: it is the version of the memory of `T`, which holds what slices and pointers to values of `T` point at. The translator keeps one local per type for it, named `(memory)`, which no code can name, whose value is a number that is used once. A write that may reach a value of `T` gives that memory a new number, so a read before the write and one after are different terms, and no fact about the first speaks about the second. A type's memory is made where a path first reads it, with a number no fact mentions.

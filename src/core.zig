@@ -170,6 +170,11 @@ pub const Node = union(enum) {
     field: struct { record: Term, name: []const u8 },
     /// `union(enum) { a: A, b: B }`. Payload types do not refer to each other.
     sum_type: []const Field,
+    /// A type with a name of its own, by index in `Core.definitions`, as a
+    /// Zig struct, enum or union is: equal only to itself and to its
+    /// definition, a record or sum type, which may name it again behind a
+    /// pointer. One with no definition is opaque. Provisional name.
+    named: u32,
     /// `.a(x)`, checked against a sum type with a variant `a`.
     inject: struct { name: []const u8, payload: Term },
     /// `switch (q s, |x| M) { .a => |p| b }`. The motive `M`, under one binder,
@@ -185,6 +190,9 @@ pub const Core = struct {
     arena: Allocator,
     nodes: std.ArrayList(Node) = .empty,
     holes: u32 = 0,
+    /// The definition of each `named` type, a closed term, or null for an
+    /// opaque one. Provisional name.
+    definitions: std.ArrayList(?Term) = .empty,
     /// The type of each built-in, read from its table entry on first use.
     builtin_types: std.EnumArray(Builtin, ?Term) = .initFill(null),
     /// The definition of each built-in that has one, read on first use.
@@ -201,7 +209,7 @@ pub const Core = struct {
         return c.nodes.items[@backingInt(t)];
     }
 
-    fn add(c: *Core, node: Node) Allocator.Error!Term {
+    pub fn add(c: *Core, node: Node) Allocator.Error!Term {
         const t: Term = @fromBackingInt(@intCast(c.nodes.items.len));
         try c.nodes.append(c.arena, node);
         return t;
@@ -268,6 +276,13 @@ pub const Core = struct {
         return c.add(.{ .sum_type = variants });
     }
 
+    /// A new type with a name of its own, opaque until `definitions` gives
+    /// it a definition.
+    pub fn newName(c: *Core) Allocator.Error!Term {
+        try c.definitions.append(c.arena, null);
+        return c.add(.{ .named = @intCast(c.definitions.items.len - 1) });
+    }
+
     pub fn inject(c: *Core, name: []const u8, payload: Term) Allocator.Error!Term {
         return c.add(.{ .inject = .{ .name = name, .payload = payload } });
     }
@@ -300,7 +315,7 @@ pub const Core = struct {
     /// Whether variable `index` occurs in `t`.
     fn mentions(c: *const Core, t: Term, index: u32) bool {
         return switch (c.get(t)) {
-            .sort, .hole, .int, .builtin => false,
+            .sort, .hole, .int, .builtin, .named => false,
             .variable => |i| i == index,
             .pi => |n| c.mentions(n.domain, index) or c.mentions(n.codomain, index + 1),
             .lambda => |n| c.mentions(n.body, index + 1),
@@ -437,6 +452,7 @@ const Printer = struct {
             },
             .int => |n| try p.w.print("{d}", .{n}),
             .builtin => |b| try p.w.writeAll(@tagName(b)),
+            .named => |k| try p.w.print("Named{d}", .{k}),
             .record_type => |fields| {
                 try p.w.writeAll("struct {");
                 for (fields, 0..) |f, i| {

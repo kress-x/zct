@@ -81,10 +81,10 @@ fn digit(x: u32) u32 {
 
 //@ check
 fn digitOf(x: u32) u32 {
+    // expect: 89:20: error: expected expression, found 'EOF'
     return digit(x) + 1;
 }
 
-// expect: 89:20: error: expected expression, found 'EOF'
 /// A callee whose annotation does not parse is not checked.
 //@ ensures |r| r >
 fn half(x: u32) u32 {
@@ -104,11 +104,9 @@ fn pairOf(x: u8) Pair(u8) {
     return .{ .a = x, .b = x };
 }
 
-/// zct does not run `Pair(u8)` to find the type it names.
+/// zct finds the struct that `Pair(u8)` returns.
 //@ check
 fn left(x: u8) u8 {
-    // expect: 112:15: error: unsupported construct: call of 'pairOf', whose return type 'Pair(u8)' needs comptime evaluation
-    // expect: 112:15: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     const p = pairOf(x);
     return p.a;
 }
@@ -117,11 +115,11 @@ fn pick(comptime big: bool) if (big) u64 else u8 {
     return 1;
 }
 
-/// Nor does it pick a branch of the `if`.
+/// It does not pick a branch of the `if`.
 //@ check
 fn one() u64 {
-    // expect: 125:12: error: unsupported construct: call of 'pick', whose return type 'if (big) u64 else u8' needs comptime evaluation
-    // expect: 125:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    // expect: 123:12: error: unsupported construct: call of 'pick', whose return type 'if (big) u64 else u8' needs comptime evaluation
+    // expect: 123:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return pick(true);
 }
 
@@ -133,8 +131,8 @@ fn times(comptime n: u8, x: u8) u8 {
 /// the call of `times` gets the plain error.
 //@ check
 fn double(x: u8) u8 {
-    // expect: 138:12: error: unsupported construct: call to 'times'
-    // expect: 138:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    // expect: 136:12: error: unsupported construct: call to 'times'
+    // expect: 136:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return times(2, x);
 }
 
@@ -142,11 +140,9 @@ fn pairFrom(comptime T: type, x: T) Pair(T) {
     return .{ .a = x, .b = x };
 }
 
-/// Nor does zct run `Pair(T)` for a generic function.
+/// It does for a generic function too.
 //@ check
 fn leftOf(x: u8) u8 {
-    // expect: 150:12: error: unsupported construct: call of 'pairFrom', whose return type 'Pair(T)' needs comptime evaluation
-    // expect: 150:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return pairFrom(u8, x).a;
 }
 
@@ -158,9 +154,8 @@ fn initial(p: [*]const u8) u8 {
 /// cannot read, keeps the plain one.
 //@ check
 fn opening(s: []const u8, big: bool) u64 {
+    // expect: 159:21: error: unsupported construct: field access
     if (big) return pick(true);
-    // expect: 164:12: error: unsupported construct: call to 'initial'
-    // expect: 164:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return initial(s.ptr);
 }
 // expect: 10:1: note: 'parse' is unchecked: zct assumes only its signature where checked code calls it
@@ -168,7 +163,9 @@ fn opening(s: []const u8, big: bool) u64 {
 // expect: 65:1: note: 'first' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 78:1: note: 'digit' is trusted: zct does not check its body
 // expect: 90:1: note: 'half' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 13 functions checked, 1 trusted, 8 unchecked calls, 0 calls from unchecked code
+// expect: 103:1: note: 'pairOf' is unchecked: zct assumes only its signature where checked code calls it
+// expect: 139:1: note: 'pairFrom' is unchecked: zct assumes only its signature where checked code calls it
+// expect: zct: 13 functions checked, 1 trusted, 10 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const items = [_][]const u8{ "ab", "c" };
