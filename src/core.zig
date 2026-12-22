@@ -139,8 +139,10 @@ pub const Node = union(enum) {
     hole: u32,
     /// A recursive definition of type `ty`. `measure` takes the same
     /// parameters as `ty` and gives the value each recursive call must make
-    /// smaller. Only `body` is under a binder, for the definition itself.
-    rec: struct { name: []const u8, ty: Term, measure: Term, body: Term },
+    /// smaller; a definition without one, as a loop without `decreases`
+    /// becomes, may not terminate. Only `body` is under a binder, for the
+    /// definition itself.
+    rec: struct { name: []const u8, ty: Term, measure: ?Term, body: Term },
     /// An integer literal, of type `Int`.
     int: i128,
     builtin: Builtin,
@@ -223,7 +225,7 @@ pub const Core = struct {
         return c.add(.{ .hole = c.holes });
     }
 
-    pub fn rec(c: *Core, name: []const u8, ty: Term, measure: Term, body: Term) Allocator.Error!Term {
+    pub fn rec(c: *Core, name: []const u8, ty: Term, measure: ?Term, body: Term) Allocator.Error!Term {
         return c.add(.{ .rec = .{ .name = name, .ty = ty, .measure = measure, .body = body } });
     }
 
@@ -261,7 +263,8 @@ pub const Core = struct {
 
     /// Prints `t` in a Zig-like syntax: `(x: A) -> B`, `A -> B` when `B` does
     /// not use `x`, `|x| body`, `f(a, b)`, `let x = v; body`, `@as(T, t)`,
-    /// `?0` for holes, `rec f: T decreases m = body`, `{x: A | P}` for
+    /// `?0` for holes, `rec f: T decreases m = body` (`rec f: T = body`
+    /// without a measure), `{x: A | P}` for
     /// `Subset(A, |x| P)`, and records, sums and `switch` as Zig writes them,
     /// with the motive after the scrutinee. A multiplicity other than `many`
     /// comes before its binder or scrutinee, as in `(1 x: A) -> B`,
@@ -289,7 +292,7 @@ pub const Core = struct {
             .app => |n| c.mentions(n.func, index) or c.mentions(n.arg, index),
             .let => |n| c.mentions(n.value, index) or c.mentions(n.body, index + 1),
             .ann => |n| c.mentions(n.term, index) or c.mentions(n.ty, index),
-            .rec => |n| c.mentions(n.ty, index) or c.mentions(n.measure, index) or
+            .rec => |n| c.mentions(n.ty, index) or (if (n.measure) |m| c.mentions(m, index) else false) or
                 c.mentions(n.body, index + 1),
             .record_type, .record, .sum_type => |fields| for (fields) |f| {
                 if (c.mentions(f.term, index)) break true;
@@ -410,8 +413,10 @@ const Printer = struct {
                 const name = try p.fresh(n.name);
                 try p.w.print("rec {s}: ", .{name});
                 try p.term(n.ty, true);
-                try p.w.writeAll(" decreases ");
-                try p.term(n.measure, true);
+                if (n.measure) |m| {
+                    try p.w.writeAll(" decreases ");
+                    try p.term(m, true);
+                }
                 try p.w.writeAll(" = ");
                 try p.under(name, n.body);
             },

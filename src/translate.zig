@@ -35,6 +35,17 @@
 //! ghost `switch` on an integer must cover every value, since Zig does not
 //! check it.
 //!
+//! A `while` or `for` loop becomes a local recursive function whose
+//! parameters are the variables the loop assigns, and the `for` loop's
+//! counter, with the loop's invariant as its precondition and its
+//! `decreases` measure, when it has one, as the recursion's. The function
+//! holds one iteration followed by a call to itself, and the rest of the
+//! enclosing function after the loop, once for each way out of it. Entry
+//! and each back edge claim the invariant, and each back edge claims the
+//! measure is at least zero and smaller than at the loop's head. A variable
+//! the loop assigns keeps, inside the loop and after it, only its type's
+//! range and the facts the invariant states.
+//!
 //! Wrapping arithmetic, `@truncate` and `<<` by a literal are exact modular
 //! arithmetic: `x` wraps to `x - k * 2^n`, where `k` is the floor of `(x -
 //! min) / 2^n`. Signed division and remainder, and shifts by a variable,
@@ -42,9 +53,11 @@
 //!
 //! So far a checked function may use `const` and `var` declarations, `=`,
 //! compound assignments of the operators below, `if`, `switch` on integers,
-//! enums and bools, blocks, calls to the file's functions, `assert`,
-//! `comptime assert`, `@memcpy`, `unreachable`, `return` and ghost code
-//! of `const`, `if`, `switch`, blocks, `assert` and `unreachable`, with
+//! enums and bools, blocks, `while` and `for` over slices and ranges, with
+//! a continue expression, `else` and a label, `break` and `continue`,
+//! calls to the file's functions, `assert`, `comptime assert`, `@memcpy`,
+//! `unreachable`, `return` and ghost code of `const`, `if`, `switch`,
+//! blocks, `assert` and `unreachable`, with
 //! expressions of parameters, locals, the file's integer constants,
 //! integer, char, bool and enum literals, `+`, `-`, `*`, their wrapping
 //! forms, `/`, `%`, `<<`, `>>`, unary `-` and `-%`, `@divTrunc`,
@@ -567,6 +580,12 @@ const Obligation = struct {
     /// there up deny the claim, so the notes leave them out and give values
     /// that satisfy them instead.
     floor: ?u32 = null,
+    /// For an obligation at a loop's head, the path that goes back to it.
+    via: ?Via = null,
+    /// Inside a loop, the names of the binders in scope by level, which the
+    /// notes name variables by: the loop's parameters are gone by the time
+    /// `finish` reports.
+    names: ?[]const []const u8 = null,
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
@@ -597,7 +616,60 @@ const Source = struct { tree: Ast, base: usize, ghost: bool };
 const Statement = struct { node: Node.Index, source: *const Source };
 
 /// Statements left to translate: those of a block, then those after it.
-const Frame = struct { statements: []const Statement, next: ?*const Frame };
+/// A frame with `back` is the end of a loop's iteration: when its
+/// statements run out, the loop goes round again. Provisional name.
+const Frame = struct { statements: []const Statement, next: ?*const Frame, back: ?Back = null };
+
+/// The way back to the head of `loop`. Provisional name.
+const Back = struct { loop: *const Loop, via: Via };
+
+/// Where a path goes back to a loop's head: on entry, at the end of the
+/// body, or at a `continue`, as the note of an invariant's error names it.
+/// Provisional name.
+const Via = struct { offset: usize, kind: enum { entry, end, @"continue" } };
+
+/// A `while` or `for` loop being translated, as a local recursive function
+/// over the variables it assigns (design D3). Provisional name.
+const Loop = struct {
+    label: ?[]const u8,
+    /// The statements after the loop, where a `break` goes.
+    rest: *const Frame,
+    /// The continue expression of a `while`, where a `continue` goes.
+    cont: []const Statement,
+    /// The loop this one is in, if any.
+    outer: ?*const Loop,
+    /// The level of the recursive function.
+    self: u32,
+    /// The locals the loop assigns, by index in `locals`.
+    vars: []const usize,
+    /// The level of the iteration counter, the `n` of `invariant |n|`.
+    counter: u32,
+    /// The number of iterations of a `for` loop, at a depth outside the
+    /// function.
+    count: ?Value,
+    /// The locals at the loop head, which name the parameters.
+    head: []const Local,
+    invariants: []const Invariant,
+    /// The expression of the loop's `decreases`, if it has one.
+    measure: ?Expr,
+    /// The offset of the end of the body, as `Via` gives it.
+    end: usize,
+    /// The body, followed by the continue expression and the way back.
+    body: Frame,
+    /// The inputs of a `for` loop.
+    inputs: []const Input,
+};
+
+/// An `invariant |capture| expr` line of a loop. Provisional name.
+const Invariant = struct { capture: ?[]const u8, expr: Expr };
+
+/// An input of a `for` loop and the name it binds: the items of a slice
+/// or array, or a range from `start`. Provisional name.
+const Input = struct {
+    capture: ?[]const u8,
+    node: Node.Index,
+    source: union(enum) { items: Value, range: Value },
+};
 
 /// What a path does once its condition is decided: run statements, decide
 /// another condition, yield a value of an `if` or `switch`, or yield a bool.
@@ -610,6 +682,9 @@ const K = union(enum) {
     /// a hole that claims `Empty`, reported at `token`. The facts from
     /// depth `floor` up, when it is given, deny the claim. Provisional name.
     absurd: struct { token: Ast.TokenIndex, claim: []const u8, kind: []const u8, assumed: bool, floor: ?u32 = null },
+    /// An iteration of a loop: bind the captures of a `for` loop, then run
+    /// the body.
+    iteration: *const Loop,
 };
 
 const k_true: K = .{ .boolean = true };
@@ -650,6 +725,17 @@ fn opOf(tag: Node.Tag) ?Op {
         .shl, .assign_shl => .shl,
         .shr, .assign_shr => .shr,
         else => null,
+    };
+}
+
+/// Whether `tag` is `=` or a compound assignment operator.
+fn isAssignment(tag: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .percent_equal, .ampersand_equal, .pipe_equal, .caret_equal => true,
+        .angle_bracket_angle_bracket_left_equal, .angle_bracket_angle_bracket_right_equal => true,
+        .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal => true,
+        .plus_pipe_equal, .minus_pipe_equal, .asterisk_pipe_equal, .angle_bracket_angle_bracket_left_pipe_equal => true,
+        else => false,
     };
 }
 
@@ -696,6 +782,8 @@ const Translation = struct {
     /// which is a ghost block's in ghost code.
     real: *const Source = undefined,
     source: *const Source = undefined,
+    /// How many loops the code being translated is in.
+    loops: u32 = 0,
 
     /// `Unsupported` means the error is reported and the translation ends.
     const Error = Allocator.Error || error{Unsupported};
@@ -949,6 +1037,12 @@ const Translation = struct {
         const level = try t.bind(.lambda, .many, name, try t.coreType(ty));
         const x: Operand = .{ .level = level };
         try t.locals.append(t.c.arena, .{ .name = name, .value = .{ .operand = x, .ty = ty }, .mutable = false });
+        try t.rangeFacts(x, ty);
+    }
+
+    /// Binds two erased lambdas whose types are the bounds of the value `x`
+    /// of type `ty`: of an integer's value or of a slice's length.
+    fn rangeFacts(t: *Translation, x: Operand, ty: Type) Allocator.Error!void {
         const range: Int = switch (ty) {
             .int => |int| int,
             .slice => usize_type,
@@ -1214,11 +1308,12 @@ const Translation = struct {
         var frame = start;
         while (true) {
             if (frame.statements.len == 0) {
+                if (frame.back) |back| return t.close(mark, try t.backEdge(back.loop, back.via));
                 const next = frame.next orelse return t.close(mark, try t.fallOff());
                 frame = next.*;
                 continue;
             }
-            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next });
+            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back });
             if (try t.statement(frame.statements[0], rest)) |term| return t.close(mark, term);
             frame = rest.*;
         }
@@ -1283,8 +1378,13 @@ const Translation = struct {
         const node = s.node;
         const ghost = s.source.ghost;
         const tree = t.source.tree;
-        if (!ghost) try t.noBlockAt(tree.firstToken(node));
-        switch (tree.nodeTag(node)) {
+        const tag = tree.nodeTag(node);
+        const loop_tag = switch (tag) {
+            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => true,
+            else => false,
+        };
+        if (!ghost and !loop_tag) try t.noBlockAt(tree.firstToken(node));
+        switch (tag) {
             .@"return" => {
                 const token = tree.nodeMainToken(node);
                 if (ghost) return t.failAt(token, "ghost code cannot return", .{});
@@ -1384,6 +1484,21 @@ const Translation = struct {
                 if (tree.tokenTag(lbrace - 1) == .colon) return t.unsupportedAt(lbrace - 2, "labeled block", .{});
                 return try t.sequence(.{ .statements = try t.statements(node), .next = rest });
             },
+            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => return try t.loop(node, rest),
+            .@"break", .@"continue" => {
+                const token = tree.nodeMainToken(node);
+                const word = tree.tokenSlice(token);
+                if (ghost) return t.failAt(token, "ghost code cannot {s}", .{word});
+                const opt_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
+                if (opt_rhs.unwrap()) |rhs| return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
+                const target = try t.targetLoop(rest, opt_label.unwrap(), node);
+                if (tag == .@"break") return try t.sequence(target.rest.*);
+                return try t.sequence(.{
+                    .statements = target.cont,
+                    .next = null,
+                    .back = .{ .loop = target, .via = .{ .offset = t.offset(token), .kind = .@"continue" } },
+                });
+            },
             else => return t.unsupported(node),
         }
     }
@@ -1404,11 +1519,17 @@ const Translation = struct {
     /// The latest local called `name` that the code being translated sees:
     /// real code does not see ghost ones.
     fn localIndex(t: *Translation, name: []const u8) ?usize {
+        return t.localSeen(name, t.source.ghost);
+    }
+
+    /// The latest local called `name` that real code sees, or ghost code
+    /// if `ghost`.
+    fn localSeen(t: *Translation, name: []const u8, ghost: bool) ?usize {
         var i = t.locals.items.len;
         while (i > 0) {
             i -= 1;
             const local = t.locals.items[i];
-            if (local.ghost and !t.source.ghost) continue;
+            if (local.ghost and !ghost) continue;
             if (std.mem.eql(u8, local.name, name)) return i;
         }
         return null;
@@ -1425,6 +1546,369 @@ const Translation = struct {
             if (local.ghost and std.mem.eql(u8, local.name, name)) return t.failAt(token, "use of undeclared identifier '{s}'", .{name});
         }
         return t.unsupported(node);
+    }
+
+    /// The innermost loop whose body `frame` is in, if any.
+    fn enclosingLoop(frame: ?*const Frame) ?*const Loop {
+        var f = frame;
+        while (f) |current| : (f = current.next) {
+            if (current.back) |back| return back.loop;
+        }
+        return null;
+    }
+
+    /// The loop that the `break` or `continue` `node`, followed by `rest`,
+    /// leaves: the innermost one, or the one called `label`.
+    fn targetLoop(t: *Translation, rest: *const Frame, label: ?Ast.TokenIndex, node: Node.Index) Error!*const Loop {
+        const tree = t.source.tree;
+        var target = enclosingLoop(rest) orelse return t.unsupported(node);
+        const token = label orelse return target;
+        const name = tree.tokenSlice(token);
+        while (true) {
+            if (target.label) |l| if (std.mem.eql(u8, l, name)) return target;
+            target = target.outer orelse return t.unsupportedAt(token, "'{s}' to label '{s}'", .{ tree.tokenSlice(tree.nodeMainToken(node)), name });
+        }
+    }
+
+    /// The `while` or `for` loop `node`, followed by `rest`, as a call of a
+    /// local recursive function over the locals the loop assigns (design
+    /// D3). The function's parameters are those locals, each with the range
+    /// of its type, the iteration counter, and a proof of each invariant;
+    /// its body runs an iteration and calls the function again, or runs the
+    /// loop's `else` and then `rest`. So a local the loop assigns keeps only
+    /// the range of its type and the invariants at the loop's head.
+    fn loop(t: *Translation, node: Node.Index, rest: *const Frame) Error!Term {
+        const tree = t.source.tree;
+        const first = tree.firstToken(node);
+        const main = tree.nodeMainToken(node);
+        if (t.source.ghost) return t.unsupportedAt(main, "'{s}' loop in ghost code", .{tree.tokenSlice(main)});
+        const usize_ty: Type = .{ .int = usize_type };
+
+        var label: ?Ast.TokenIndex = null;
+        var then_expr: Node.Index = undefined;
+        var else_expr: ?Node.Index = null;
+        var cond_expr: ?Node.Index = null;
+        var cont_expr: ?Node.Index = null;
+        var for_inputs: []const Node.Index = &.{};
+        var capture: Ast.TokenIndex = undefined;
+        if (tree.fullFor(node)) |full| {
+            if (full.inline_token) |token| return t.unsupportedAt(token, "'inline' loop", .{});
+            label = full.label_token;
+            then_expr = full.ast.then_expr;
+            else_expr = full.ast.else_expr.unwrap();
+            for_inputs = full.ast.inputs;
+            capture = full.payload_token;
+        } else {
+            const full = tree.fullWhile(node).?;
+            if (full.inline_token) |token| return t.unsupportedAt(token, "'inline' loop", .{});
+            if (full.payload_token orelse full.error_token) |token| return t.unsupportedAt(token, "capture of a 'while' loop", .{});
+            label = full.label_token;
+            then_expr = full.ast.then_expr;
+            else_expr = full.ast.else_expr.unwrap();
+            cond_expr = full.ast.cond_expr;
+            cont_expr = full.ast.cont_expr.unwrap();
+        }
+
+        var invariants: std.ArrayList(Invariant) = .empty;
+        var measure: ?Expr = null;
+        for (t.file.blocks) |block| {
+            if (block.token != first or block.start < t.start or block.start >= t.end) continue;
+            const word = block.word orelse continue;
+            const at = wordOffset(t.file.tree.source, block.start);
+            // A malformed block keeps the function from being translated.
+            const e = block.text orelse continue;
+            const expr: Expr = .{ .tree = e.tree, .base = e.base, .node = e.node };
+            switch (word) {
+                .invariant => try invariants.append(t.c.arena, .{ .capture = block.capture, .expr = expr }),
+                .decreases => {
+                    if (measure != null) {
+                        try t.file.fail(at, "unsupported construct: a second 'decreases'", .{});
+                        return error.Unsupported;
+                    }
+                    measure = expr;
+                },
+                else => {
+                    try t.file.fail(at, "unsupported construct: '{t}'", .{word});
+                    return error.Unsupported;
+                },
+            }
+        }
+
+        // The locals the loop assigns, in its source and in the ghost code
+        // inside it: a name followed by an assignment operator.
+        var vars: std.ArrayList(usize) = .empty;
+        const last = tree.lastToken(then_expr);
+        try t.assignedIn(&vars, tree, first, last, false);
+        const end_byte = tree.tokenStart(last) + tree.tokenSlice(last).len;
+        for (t.file.blocks) |block| {
+            if (block.word != null or block.start < tree.tokenStart(first) or block.start >= end_byte) continue;
+            const ghost = block.text orelse continue;
+            try t.assignedIn(&vars, ghost.tree, 0, @intCast(ghost.tree.tokens.len - 1), true);
+        }
+
+        // The inputs of a `for` loop, and the number of iterations: the
+        // length of the first input that has one, which each other input
+        // with a length must have too.
+        var inputs: std.ArrayList(Input) = .empty;
+        var count: ?Value = null;
+        var count_text: []const u8 = "";
+        var counter_name: ?[]const u8 = null;
+        for (for_inputs) |input| {
+            if (tree.tokenTag(capture) == .asterisk) return t.unsupportedAt(capture, "pointer capture", .{});
+            const capture_name = tree.tokenSlice(capture);
+            const name: ?[]const u8 = if (std.mem.eql(u8, capture_name, "_")) null else capture_name;
+            capture += 2;
+            var len: ?Value = null;
+            var len_text: []const u8 = undefined;
+            if (tree.nodeTag(input) == .for_range) {
+                const start_node, const end_node = tree.nodeData(input).node_and_opt_node;
+                const start = try t.expressionAs(start_node, usize_ty, .plain);
+                try inputs.append(t.c.arena, .{ .capture = name, .node = input, .source = .{ .range = start } });
+                if (start.operand == .int and start.operand.int == 0 and counter_name == null) counter_name = name;
+                if (end_node.unwrap()) |end| {
+                    const stop = try t.expressionAs(end, usize_ty, .plain);
+                    len_text = try std.fmt.allocPrint(t.file.arena, "{s} - {s}", .{ t.text(end), t.text(start_node) });
+                    if (start.operand == .int and stop.operand == .int and start.operand.int <= stop.operand.int) {
+                        len = .{ .operand = .{ .int = stop.operand.int - start.operand.int }, .ty = usize_ty };
+                    } else {
+                        const h = try t.holeAt(tree.firstToken(input), "{s} <= {s}", .{ t.text(start_node), t.text(end) }, "range start after end");
+                        _ = try t.bind(.let, .zero, "_", try t.c.ann(h, try t.call(.le, &.{ try t.ref(start.operand), try t.ref(stop.operand) })));
+                        len = .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(stop.operand), try t.ref(start.operand) })) }, .ty = usize_ty };
+                    }
+                }
+            } else {
+                const items = try t.expression(input);
+                len = try t.length(items) orelse return t.unsupportedAt(tree.firstToken(input), "'for' over '{s}'", .{items.ty.name()});
+                len_text = try std.fmt.allocPrint(t.file.arena, "{s}.len", .{t.text(input)});
+                try inputs.append(t.c.arena, .{ .capture = name, .node = input, .source = .{ .items = items } });
+            }
+            const l = len orelse continue;
+            const c = count orelse {
+                count = l;
+                count_text = len_text;
+                continue;
+            };
+            if (c.operand == .int and l.operand == .int and c.operand.int == l.operand.int) continue;
+            const h = try t.holeAt(tree.firstToken(input), "{s} == {s}", .{ len_text, count_text }, "unequal lengths");
+            _ = try t.bind(.let, .zero, "_", try t.c.ann(h, try t.intEq(try t.ref(l.operand), try t.ref(c.operand))));
+        }
+        if (for_inputs.len > 0 and count == null) return t.unsupportedAt(main, "'for' loop over unbounded ranges only", .{});
+        if (counter_name == null) for (invariants.items) |inv| {
+            counter_name = inv.capture orelse continue;
+            break;
+        };
+
+        // The function's type, from its parameters, and its measure.
+        const d = t.depth();
+        const entry = try t.c.arena.dupe(Local, t.locals.items);
+        const counter = try t.loopParams(vars.items, count, invariants.items, counter_name orelse "n");
+        var loop_ty = t.return_motive;
+        var i = t.binders.items.len;
+        while (i > d) {
+            i -= 1;
+            const b = t.binders.items[i];
+            loop_ty = try t.c.pi(b.multiplicity, b.name, b.term, loop_ty);
+        }
+        var measure_term: ?Term = null;
+        if (measure) |m| {
+            const a = try t.atom(m, t.locals.items, t.depth());
+            if (a.float != null) return t.unsupportedIn(m, m.tree.firstToken(m.node), "'decreases' of a float", .{});
+            measure_term = a.term;
+        } else if (count) |c| {
+            measure_term = try t.call(.sub, &.{ try t.ref(c.operand), try t.ref(.{ .level = counter }) });
+        }
+        if (measure_term) |*m| {
+            i = t.binders.items.len;
+            while (i > d) {
+                i -= 1;
+                m.* = try t.c.lambda(t.binders.items[i].name, m.*);
+            }
+        }
+        t.binders.shrinkRetainingCapacity(d);
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, entry);
+
+        // The function's body, under the function itself.
+        const name = if (label) |token| tree.tokenSlice(token) else "loop";
+        const self = try t.bind(.lambda, .many, name, loop_ty);
+        const head_counter = try t.loopParams(vars.items, count, invariants.items, counter_name orelse "n");
+        const params_end = t.binders.items.len;
+        const end = t.offset(last);
+        const l = try t.c.arena.create(Loop);
+        const cont = try t.framePointer(.{
+            .statements = if (cont_expr) |e| try t.one(e) else &.{},
+            .next = null,
+            .back = .{ .loop = l, .via = .{ .offset = end, .kind = .end } },
+        });
+        l.* = .{
+            .label = if (label) |token| tree.tokenSlice(token) else null,
+            .rest = rest,
+            .cont = cont.statements,
+            .outer = enclosingLoop(rest),
+            .self = self,
+            .vars = vars.items,
+            .counter = head_counter,
+            .count = count,
+            .head = try t.c.arena.dupe(Local, t.locals.items),
+            .invariants = invariants.items,
+            .measure = measure,
+            .end = end,
+            .body = .{ .statements = try t.one(then_expr), .next = cont },
+            .inputs = inputs.items,
+        };
+        t.loops += 1;
+        const iterate = try t.kPointer(.{ .iteration = l });
+        const exit = try t.kPointer(.{ .frame = .{ .statements = if (else_expr) |e| try t.one(e) else &.{}, .next = rest } });
+        var body = if (cond_expr) |cond|
+            try t.branch(.{ .expr = cond }, iterate, exit, t.return_motive)
+        else
+            try t.decide(.{ .decide = .decideLt, .a = .{ .operand = .{ .level = head_counter }, .ty = usize_ty }, .b = count.? }, iterate, exit, t.return_motive);
+        body = try t.close(params_end, body);
+        i = t.binders.items.len;
+        while (i > d + 1) {
+            i -= 1;
+            std.debug.assert(t.binders.items[i].kind == .lambda);
+            body = try t.c.lambda(t.binders.items[i].name, body);
+        }
+        const rec = try t.c.rec(name, loop_ty, measure_term, body);
+        t.binders.shrinkRetainingCapacity(d);
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, entry);
+        t.loops -= 1;
+
+        var term = rec;
+        const zero: Value = .{ .operand = .{ .int = 0 }, .ty = usize_ty };
+        for (try t.loopArgs(l, zero, .{ .offset = t.offset(first), .kind = .entry })) |arg| term = try t.c.app(term, arg);
+        return term;
+    }
+
+    /// Appends to `vars`, once each, the mutable locals that the tokens
+    /// `first` to `last` of `tree` assign: real code's, or ghost code's if
+    /// `ghost`.
+    fn assignedIn(t: *Translation, vars: *std.ArrayList(usize), tree: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, ghost: bool) Allocator.Error!void {
+        var token = first;
+        while (token < last) : (token += 1) {
+            if (tree.tokenTag(token) != .identifier or !isAssignment(tree.tokenTag(token + 1))) continue;
+            if (token > 0) switch (tree.tokenTag(token - 1)) {
+                .period, .keyword_const, .keyword_var => continue,
+                else => {},
+            };
+            const index = t.localSeen(tree.tokenSlice(token), ghost) orelse continue;
+            if (!t.locals.items[index].mutable) continue;
+            if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
+        }
+    }
+
+    /// Binds the parameters of a loop's function: each local of `vars`,
+    /// with the range of its type, the iteration counter `name`, at most
+    /// `count`, and a proof of each invariant. Points each local of `vars`
+    /// at its parameter, and returns the counter's level.
+    fn loopParams(t: *Translation, vars: []const usize, count: ?Value, invariants: []const Invariant, name: []const u8) Error!u32 {
+        for (vars) |index| {
+            const local = &t.locals.items[index];
+            const x: Operand = .{ .level = try t.bind(.lambda, .many, local.name, try t.coreType(local.value.ty)) };
+            local.value.operand = x;
+            try t.rangeFacts(x, local.value.ty);
+        }
+        const n: Operand = .{ .level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int)) };
+        _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.c.int(0), try t.ref(n) }));
+        if (count) |c| _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.ref(n), try t.ref(c.operand) }));
+        for (invariants) |inv| {
+            const scope = try t.withCapture(t.locals.items, inv.capture, .{ .operand = n, .ty = .{ .int = usize_type } });
+            _ = try t.bind(.lambda, .zero, "_", try t.proposition(inv.expr, scope, t.depth()));
+        }
+        return n.level;
+    }
+
+    /// The arguments of a call of `l`'s function, on the path to the loop's
+    /// head that `via` names: each local the loop assigns, with assumed
+    /// proofs of its range, the counter `n`, with assumed proofs of its
+    /// bounds, and a hole for each invariant.
+    fn loopArgs(t: *Translation, l: *const Loop, n: Value, via: Via) Allocator.Error![]const Term {
+        var args: std.ArrayList(Term) = .empty;
+        for (l.vars) |index| {
+            const v = t.locals.items[index].value;
+            try args.append(t.c.arena, try t.ref(v.operand));
+            switch (v.ty) {
+                .int, .slice => for (0..2) |_| try args.append(t.c.arena, try t.assumedHole(via.offset)),
+                else => {},
+            }
+        }
+        try args.append(t.c.arena, try t.ref(n.operand));
+        try args.append(t.c.arena, try t.assumedHole(via.offset));
+        if (l.count != null) try args.append(t.c.arena, try t.assumedHole(via.offset));
+        for (l.invariants) |inv| {
+            const e = inv.expr;
+            try args.append(t.c.arena, try t.holeAtOffset(e.offset(e.tree.firstToken(e.node)), "{s}", .{e.text()}, "loop invariant"));
+            t.obligations.items[t.obligations.items.len - 1].via = via;
+        }
+        return args.items;
+    }
+
+    /// An iteration of the loop `l`: binds the captures of a `for` loop,
+    /// then runs the body. An item's index is in bounds, since the counter
+    /// is less than the number of iterations, each input's length.
+    fn iteration(t: *Translation, l: *const Loop) Error!Term {
+        const mark = t.binders.items.len;
+        const usize_ty: Type = .{ .int = usize_type };
+        const n: Operand = .{ .level = l.counter };
+        for (l.inputs) |input| {
+            const name = input.capture orelse continue;
+            const at = t.offset(t.source.tree.firstToken(input.node));
+            const value: Value = switch (input.source) {
+                .items => |xs| switch (xs.ty) {
+                    .slice => |slice| try t.unpack(try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), slice.elem.*),
+                    .array => |array| try t.unpack(try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), array.elem.*),
+                    else => unreachable,
+                },
+                .range => |start| range: {
+                    if (start.operand == .int and start.operand.int == 0) break :range .{ .operand = n, .ty = usize_ty };
+                    const x: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.add, &.{ try t.ref(start.operand), try t.ref(n) })) };
+                    // The value fits: a range without an end counts no
+                    // further than another input's length allows.
+                    _ = try t.bind(.let, .zero, "_", try t.c.ann(try t.assumedHole(at), try t.call(.le, &.{ try t.ref(x), try t.c.int(usize_type.max) })));
+                    break :range .{ .operand = x, .ty = usize_ty };
+                },
+            };
+            try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = false });
+        }
+        return t.close(mark, try t.sequence(l.body));
+    }
+
+    /// The way back to the head of the loop `l` at the end of an iteration
+    /// that `via` names: the loop's `decreases`, if it has one, must be at
+    /// least 0 at the head and less now, then the loop's function calls
+    /// itself with the next count.
+    fn backEdge(t: *Translation, l: *const Loop, via: Via) Error!Term {
+        const mark = t.binders.items.len;
+        const next: Value = .{
+            .operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.add, &.{ try t.ref(.{ .level = l.counter }), try t.c.int(1) })) },
+            .ty = .{ .int = usize_type },
+        };
+        if (l.measure) |m| {
+            const at = m.offset(m.tree.firstToken(m.node));
+            // Each term is built at the depth of the binder that holds it.
+            const nonnegative = try t.holeAtOffset(at, "{s} >= 0", .{m.text()}, "loop measure");
+            t.obligations.items[t.obligations.items.len - 1].via = via;
+            const old = (try t.atom(m, l.head, t.depth())).term;
+            _ = try t.bind(.let, .zero, "_", try t.c.ann(nonnegative, try t.call(.le, &.{ try t.c.int(0), old })));
+            const smaller = try t.holeAtOffset(at, "{s} decreases", .{m.text()}, "loop measure");
+            t.obligations.items[t.obligations.items.len - 1].via = via;
+            const new = (try t.atom(m, t.locals.items, t.depth())).term;
+            const head = (try t.atom(m, l.head, t.depth())).term;
+            _ = try t.bind(.let, .zero, "_", try t.c.ann(smaller, try t.call(.lt, &.{ new, head })));
+        }
+        var term = try t.ref(.{ .level = l.self });
+        for (try t.loopArgs(l, next, via)) |arg| term = try t.c.app(term, arg);
+        return t.close(mark, term);
+    }
+
+    /// A hole that the translation knows is filled, such as the range of a
+    /// value of a variable's type: it is never reported.
+    fn assumedHole(t: *Translation, at: usize) Allocator.Error!Term {
+        std.debug.assert(t.obligations.items.len == t.c.holes);
+        try t.obligations.append(t.c.arena, .{ .offset = at, .claim = "", .kind = "assumed", .assumed = true });
+        return t.c.hole();
     }
 
     /// Decides `cond`, then goes on with `yes` or `no`, each in a prong
@@ -1589,6 +2073,7 @@ const Translation = struct {
             .value => |v| t.joinArm(v.node, v.ty, v.mode),
             .boolean => |b| t.ref(.{ .boolean = b }),
             .absurd => |a| t.absurdAt(a.token, motive, a.claim, a.kind, a.assumed, a.floor),
+            .iteration => |l| t.iteration(l),
         };
     }
 
@@ -2423,11 +2908,24 @@ const Translation = struct {
 
     /// A hole for an obligation reported at `token`.
     fn holeAt(t: *Translation, token: Ast.TokenIndex, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
+        return t.holeAtOffset(t.offset(token), claim, args, kind);
+    }
+
+    /// A hole for an obligation reported at the offset `at` of the file.
+    /// Inside a loop, it keeps the names of the binders in scope.
+    fn holeAtOffset(t: *Translation, at: usize, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
         std.debug.assert(t.obligations.items.len == t.c.holes);
+        var names: ?[]const []const u8 = null;
+        if (t.loops > 0) {
+            const list = try t.c.arena.alloc([]const u8, t.binders.items.len);
+            for (t.binders.items, list) |b, *name| name.* = b.name;
+            names = list;
+        }
         try t.obligations.append(t.c.arena, .{
-            .offset = t.offset(token),
+            .offset = at,
             .claim = try std.fmt.allocPrint(t.file.arena, claim, args),
             .kind = kind,
+            .names = names,
         });
         return t.c.hole();
     }
@@ -2463,7 +2961,8 @@ const Translation = struct {
         for (unfilled.items) |unproven| {
             const o = t.obligations.items[unproven.hole];
             if (o.assumed) continue;
-            const key = try std.fmt.allocPrint(t.c.arena, "{d}\x00{s}", .{ o.offset, o.claim });
+            const via = if (o.via) |v| v.offset else 0;
+            const key = try std.fmt.allocPrint(t.c.arena, "{d}\x00{d}\x00{s}", .{ o.offset, via, o.claim });
             if ((try reported.getOrPut(t.c.arena, key)).found_existing) continue;
             var u = unproven;
             if (o.floor) |floor| u.why = try arith.denial(t.c, t.c.arena, u.depth, u.scope, floor, .{});
@@ -2472,7 +2971,9 @@ const Translation = struct {
             } else {
                 try t.file.fail(o.offset, "cannot prove {s} ({s})", .{ o.claim, o.kind });
             }
-            try t.explainHole(o, u, names);
+            var own = names;
+            if (o.names) |snapshot| own.levels = snapshot;
+            try t.explainHole(o, u, own);
         }
     }
 
@@ -2482,6 +2983,11 @@ const Translation = struct {
     /// comes from, and last a hint for a common fix.
     fn explainHole(t: *Translation, o: Obligation, u: check.Unfilled, names: explain.Names) Allocator.Error!void {
         const arena = t.file.arena;
+        if (o.via) |via| switch (via.kind) {
+            .entry => try t.file.note(via.offset, "when the loop starts here", .{}),
+            .end => try t.file.note(via.offset, "after an iteration that ends here", .{}),
+            .@"continue" => try t.file.note(via.offset, "after an iteration that continues here", .{}),
+        };
         const known = try explain.facts(t.c, arena, u.depth, names, u.why.facts);
         if (known.len == 0) {
             try t.file.note(o.offset, "no known facts share a variable with the claim", .{});
@@ -2496,14 +3002,23 @@ const Translation = struct {
             try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts)});
         };
         if (o.origin) |origin| try t.file.note(origin, "precondition of '{s}' declared here", .{o.callee});
+        // Inside a loop, the facts may be missing for want of an invariant.
+        const in_loop = o.names != null;
         if (std.mem.endsWith(u8, o.kind, " overflow")) {
+            const invariant = if (in_loop) ", state a loop invariant" else "";
             if (wrappingForm(t.file.tree.source[o.offset..])) |op| {
-                try t.file.note(o.offset, "to fix: assert a bound at the start of the function, or use '{s}'", .{op});
+                try t.file.note(o.offset, "to fix: assert a bound at the start of the function{s}, or use '{s}'", .{ invariant, op });
+            } else if (in_loop) {
+                try t.file.note(o.offset, "to fix: assert a bound at the start of the function, or state a loop invariant", .{});
             } else {
                 try t.file.note(o.offset, "to fix: assert a bound at the start of the function", .{});
             }
         } else if (std.mem.eql(u8, o.kind, "index out of bounds") or std.mem.eql(u8, o.kind, "division by zero") or std.mem.eql(u8, o.kind, "negative dividend")) {
-            try t.file.note(o.offset, "to fix: test 'if ({s})' first, or assert it at the start of the function", .{o.claim});
+            if (in_loop) {
+                try t.file.note(o.offset, "to fix: test 'if ({s})' first, assert it at the start of the function, or state a loop invariant", .{o.claim});
+            } else {
+                try t.file.note(o.offset, "to fix: test 'if ({s})' first, or assert it at the start of the function", .{o.claim});
+            }
         }
     }
 

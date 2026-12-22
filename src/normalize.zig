@@ -289,7 +289,7 @@ fn quoteRec(c: *Core, depth: u32, r: Closure) Allocator.Error!Term {
     return c.rec(
         node.name,
         try quote(c, depth, try eval(c, r.env, node.ty)),
-        try quote(c, depth, try eval(c, r.env, node.measure)),
+        if (node.measure) |m| try quote(c, depth, try eval(c, r.env, m)) else null,
         try quoteUnder(c, depth, .{ .env = r.env, .term = node.body }),
     );
 }

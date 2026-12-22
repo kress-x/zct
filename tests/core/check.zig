@@ -208,13 +208,28 @@ test "a lambda needs an expected type, and it must be a function type" {
     try expectRejected(&c, try c.ann(id, try c.sort(.type0)), error.TypeMismatch);
 }
 
-test "recursive definitions are rejected until the checker can check their measures" {
+test "a recursive definition checks its body against its type, calling itself without unfolding" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    // rec f: Type1 decreases Type = Type
-    const def = try c.rec("f", try c.sort(.type1), try c.sort(.type0), try c.sort(.type0));
-    try expectRejected(&c, def, error.Unsupported);
+    // rec f: Int -> Int = |n| f(n), which never ends: with no measure, it
+    // checks, since the checker never unfolds the call.
+    const ty = try c.pi(.many, "n", try c.builtin(.Int), try c.builtin(.Int));
+    const loop = try c.rec("f", ty, null, try c.lambda("n", try c.app(try c.variable(1), try c.variable(0))));
+    try expectType(&c, loop, "Int -> Int");
+    // rec f: Int = Type
+    try expectRejected(&c, try c.rec("f", try c.builtin(.Int), null, try c.sort(.type0)), error.TypeMismatch);
+}
+
+test "each use of a binder outside a recursive definition counts as many" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    // @as((1 x: Int) -> Int, |x| (rec f: Int = x)): the body may run many
+    // times, so it may not use the linear x.
+    const def = try c.rec("f", try c.builtin(.Int), null, try c.variable(1));
+    const ty = try c.pi(.one, "x", try c.builtin(.Int), try c.builtin(.Int));
+    try expectRejected(&c, try c.ann(try c.lambda("x", def), ty), error.MultiplicityMismatch);
 }
 
 test "a function and its application are not convertible" {

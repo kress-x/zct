@@ -88,8 +88,6 @@ pub const Error = Allocator.Error || error{
     /// The arithmetic procedure stopped at a limit before it could decide
     /// whether the facts prove a hole's type.
     GaveUp,
-    /// Recursive definitions are checked once their measures can be.
-    Unsupported,
     /// A field access on a value whose type has no field of that name.
     NoSuchField,
 };
@@ -205,7 +203,17 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             return ty;
         },
         .lambda, .hole, .record, .inject => return error.CannotInfer,
-        .rec => return error.Unsupported,
+        .rec => |n| {
+            // The body runs once for each call, so each use in it of a
+            // binder outside counts as many. It calls itself through an
+            // unknown value of its type, so checking it never unfolds it.
+            // The measure is not checked: the translation proves that each
+            // loop's measure decreases with holes (design D5).
+            _ = try sortOf(c, ctx, n.ty);
+            const ty = try eval(c, ctx.env, n.ty);
+            try check(c, try ctx.scaled(.many).assume(c, ty), n.body, ty);
+            return ty;
+        },
         .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
         .builtin => |b| return eval(c, null, try builtinType(c, b)),
         // A record or sum type lives in the largest sort of its members.

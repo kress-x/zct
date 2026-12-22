@@ -131,3 +131,11 @@ test "a recursive definition prints its type, measure and body, with itself in s
         "|Nat| |pred| rec f: Nat -> Type decreases |n| n = |n| f(pred(n))",
     );
 }
+
+test "a recursive definition without a measure prints and parses without 'decreases'" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: core.Core = .init(arena.allocator());
+    const text = "rec f: Int -> Int = |n| f(n)";
+    try expectPrint(&c, try @import("zct").syntax.parse(&c, text), text);
+}

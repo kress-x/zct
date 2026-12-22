@@ -54,8 +54,7 @@ const Parser = struct {
             const name = try p.ident();
             try p.expect(":");
             const ty = try p.term();
-            try p.expect("decreases");
-            const measure = try p.term();
+            const measure = if (p.eat("decreases")) try p.term() else null;
             try p.expect("=");
             return c.rec(name, ty, measure, try p.under(name));
         }

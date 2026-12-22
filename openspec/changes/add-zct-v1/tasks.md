@@ -37,11 +37,11 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 
 ## 4. M3: Loops, data, pointers and allocators
 
-- [ ] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case, and the diagnostics spec's weakened-facts scenario and loop-invariant hint (from 3.9)
-- [ ] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says
+- [x] 4.1 Translate `while` and `for` with `invariant |n|`, `decreases`, `break` and `continue` as local recursive functions; verify the `sum` invariant case, a broken invariant, a non-decreasing measure and the off-by-one `while (i <= xs.len)` case, and the diagnostics spec's weakened-facts scenario and loop-invariant hint (from 3.9) (the `x == xs[i]` fact of a `for` capture moves to 4.5, and `decreases` on a recursive function to 4.2; see design D5)
+- [ ] 4.2 Decide totality from measures and `for` loops; verify a total and a partial function are classified as the proofs spec says, with `decreases` on recursive functions checked and a `rec` without a measure no longer unfolding (from 4.1)
 - [ ] 4.3 Translate optionals (`.?`, `if (opt) |v|`, `orelse`) and error unions (`try`, `catch`, `ensures` on the success value); verify the unchecked-unwrap case and an `E!T` postcondition case, with the unwrap hint (from 3.9)
 - [ ] 4.4 Translate structs, enums and tagged unions, with `switch` on unions; verify field access and payload capture cases
-- [ ] 4.5 Translate `*T` and `*const T` reads and writes, and slice writes that forget non-unique contents and keep lengths; verify the aliased-write and length-survives scenarios
+- [ ] 4.5 Translate `*T` and `*const T` reads and writes, and slice writes that forget non-unique contents and keep lengths; verify the aliased-write and length-survives scenarios, and the fact `x == xs[i]` inside `for (xs, 0..) |x, i|` (from 4.1)
 - [ ] 4.6 Check generics once per concrete type, with the instantiation note, and list uncalled generics as unchecked; verify the `max(u8, ...)` and `max(i32, ...)` cases
 - [ ] 4.7 Add the standard library contract table from design D5, allocator and container entries included, and the unsupported-call error for anything else; verify the `indexOfScalar` and `std.sort.pdq` cases
 - [ ] 4.8 Treat calls to unchecked functions as any value of their type, count them, and reject calls whose return type needs comptime evaluation; verify the unchecked-callee case and its summary note, with trust notes for unchecked callees and unchecked generics and the summary's unchecked-calls count (from 3.9)
