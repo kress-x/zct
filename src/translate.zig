@@ -573,6 +573,10 @@ const Type = union(enum) {
     /// An error set, opaque: the type of `error.X` and of the capture of a
     /// `catch`.
     error_set: ErrorSet,
+    /// A plain `struct` the file declares, as a record of its fields.
+    structure: Struct,
+    /// A `union(enum)` the file declares, as a sum of its fields.
+    tagged_union: Union,
 
     const Float = struct { name: []const u8, bits: u8 };
     const Slice = struct { name: []const u8, elem: *const Type, mutable: bool };
@@ -582,6 +586,12 @@ const Type = union(enum) {
     const Optional = struct { name: []const u8, child: *const Type };
     const ErrorUnion = struct { name: []const u8, payload: *const Type };
     const ErrorSet = struct { name: []const u8 };
+    /// `node` is the container, which tells structs apart.
+    const Struct = struct { name: []const u8, node: Node.Index, fields: []const Member };
+    const Union = struct { name: []const u8, node: Node.Index, variants: []const Member };
+    /// A field of a struct, with its default value, or a variant of a
+    /// union, with its payload type.
+    const Member = struct { name: []const u8, ty: *const Type, default: ?Node.Index = null };
 
     /// Whether Zig coerces a value of type `from` to type `to`, as far as
     /// the translation goes: a literal only to an integer type, and a float
@@ -599,6 +609,8 @@ const Type = union(enum) {
             .optional => |a| to == .optional and a.child.same(to.optional.child.*),
             .error_union => |a| to == .error_union and a.payload.same(to.error_union.payload.*),
             .error_set => to == .error_set,
+            .structure => |a| to == .structure and a.node == to.structure.node,
+            .tagged_union => |a| to == .tagged_union and a.node == to.tagged_union.node,
         };
     }
 
@@ -614,10 +626,16 @@ const Type = union(enum) {
             .comptime_int => "comptime_int",
             .bool => "bool",
             .void => "void",
-            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set => |x| x.name,
+            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => |x| x.name,
         };
     }
 };
+
+/// The member of `members` called `name`, if there is one.
+fn memberNamed(members: []const Type.Member, name: []const u8) ?Type.Member {
+    for (members) |m| if (std.mem.eql(u8, m.name, name)) return m;
+    return null;
+}
 
 /// A value the body computes: a literal, or the binder that holds it, by
 /// de Bruijn level, so that it can be named at any depth.
@@ -627,8 +645,11 @@ const Value = struct {
     operand: Operand,
     ty: Type,
     /// For an optional that a test showed is not null, its payload, a
-    /// value of the child type.
+    /// value of the child type. For a union whose active variant is
+    /// known, that variant's payload.
     payload: ?Operand = null,
+    /// For a union, the active variant, if it is known.
+    variant: ?[]const u8 = null,
 
     /// Whether Zig coerces `v` to type `to`: by its type, or, for an
     /// integer Zig knows at compile time, such as an array's length, by
@@ -686,7 +707,29 @@ const Obligation = struct {
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
 /// Real code does not see a `ghost` one, which ghost code declares.
-const Local = struct { name: []const u8, value: Value, mutable: bool, ghost: bool = false };
+const Local = struct {
+    name: []const u8,
+    value: Value,
+    mutable: bool,
+    ghost: bool = false,
+    /// The values that tests showed some of its fields hold, until the
+    /// local is assigned.
+    narrowed: []const Narrowed = &.{},
+};
+
+/// The value at `path` in a local, such as `.opt` or `.u.a`: an optional
+/// field known to hold a payload, or the payload of a union's variant
+/// known to be active. Provisional name.
+const Narrowed = struct { path: []const u8, value: Value };
+
+/// A local, or a field of one at `path`, such as `.a.b` for `s.a.b`.
+/// Provisional name.
+const Place = struct { local: usize, path: []const u8 };
+
+/// What a test shows about a place: that `value` there, an optional,
+/// holds the payload, or, a union, has the active `variant` with the
+/// payload. Provisional name.
+const Narrowing = struct { place: Place, value: Value, variant: ?[]const u8 = null };
 
 /// A function of the file that the body calls, bound by a lambda of its
 /// type (design D4).
@@ -808,7 +851,16 @@ const Mode = union(enum) { plain, @"return": Ast.TokenIndex };
 const ArmMode = union(enum) { statement: *const Frame, value: struct { ty: Type, mode: Mode } };
 
 /// A comparison: known, a decision on integers, or a bool to switch on.
-const Comparison = union(enum) { known: bool, decide: Compare, boolean: struct { value: Value, negate: bool } };
+const Comparison = union(enum) {
+    known: bool,
+    decide: Compare,
+    boolean: struct { value: Value, negate: bool },
+    /// Whether `value`, a union, which `node` gives, has the variant `name` active.
+    variant: VariantTest,
+};
+
+/// A test of a union's active variant, as `u == .a` makes. Provisional name.
+const VariantTest = struct { value: Value, node: Node.Index, name: []const u8, negate: bool };
 
 /// An arithmetic operator, of an expression or a compound assignment.
 /// Provisional name.
@@ -889,6 +941,8 @@ const Translation = struct {
     source: *const Source = undefined,
     /// How many loops the code being translated is in.
     loops: u32 = 0,
+    /// The containers whose fields' types are being found, innermost last.
+    resolving: std.ArrayList(Node.Index) = .empty,
     /// The `try`, `catch` or `orelse` at the top of the statement being
     /// translated again in the prong where it yields `value`.
     unwrapped: ?struct { node: Node.Index, value: Value } = null,
@@ -1134,29 +1188,73 @@ const Translation = struct {
         return null;
     }
 
-    /// The exhaustive enum called `name` in the function's container or at
-    /// the top of the file.
-    fn findEnum(t: *Translation, name: []const u8) Allocator.Error!?Type.Enum {
+    /// The exhaustive enum, plain struct or `union(enum)` called `name` in
+    /// the function's container or at the top of the file, if the
+    /// translation supports it.
+    fn findContainer(t: *Translation, name: []const u8) Allocator.Error!?Type {
         const tree = t.file.tree;
         for ([_][]const Node.Index{ t.container, tree.rootDecls() }) |members| {
             for (members) |member| {
                 const decl = tree.fullVarDecl(member) orelse continue;
                 if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
                 const init = decl.ast.init_node.unwrap() orelse return null;
-                var buffer: [2]Node.Index = undefined;
-                const container = tree.fullContainerDecl(&buffer, init) orelse return null;
-                if (tree.tokenTag(container.ast.main_token) != .keyword_enum) return null;
-                var variants: std.ArrayList([]const u8) = .empty;
-                for (container.ast.members) |m| {
-                    const field = tree.fullContainerField(m) orelse continue;
-                    const variant = tree.tokenSlice(field.ast.main_token);
-                    if (std.mem.eql(u8, variant, "_")) return null;
-                    try variants.append(t.c.arena, variant);
-                }
-                return .{ .name = name, .node = init, .variants = variants.items };
+                return t.containerType(name, init);
             }
         }
         return null;
+    }
+
+    /// The type that the container `init`, declared as `name`, stands for.
+    /// Null for a packed or extern one, a union with no tag or with an
+    /// explicit one, a struct field with no type, a type it does not
+    /// support, and a container that contains itself.
+    fn containerType(t: *Translation, name: []const u8, init: Node.Index) Allocator.Error!?Type {
+        const tree = t.file.tree;
+        var buffer: [2]Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, init) orelse return null;
+        const keyword = tree.tokenTag(container.ast.main_token);
+        if (keyword == .keyword_enum) {
+            var variants: std.ArrayList([]const u8) = .empty;
+            for (container.ast.members) |m| {
+                const field = tree.fullContainerField(m) orelse continue;
+                const variant = tree.tokenSlice(field.ast.main_token);
+                if (std.mem.eql(u8, variant, "_")) return null;
+                try variants.append(t.c.arena, variant);
+            }
+            return .{ .enumeration = .{ .name = name, .node = init, .variants = variants.items } };
+        }
+        if (container.layout_token != null) return null;
+        switch (keyword) {
+            .keyword_struct => {},
+            .keyword_union => if (container.ast.enum_token == null or container.ast.arg != .none) return null,
+            else => return null,
+        }
+        for (t.resolving.items) |n| if (n == init) return null;
+        try t.resolving.append(t.c.arena, init);
+        defer _ = t.resolving.pop();
+        // The fields' types are the file's, even in ghost code.
+        const saved = t.source;
+        t.source = t.real;
+        defer t.source = saved;
+        var members: std.ArrayList(Type.Member) = .empty;
+        for (container.ast.members) |m| {
+            var field = tree.fullContainerField(m) orelse continue;
+            // A union's `a` alone is a variant with no payload, not a
+            // field of type `a`.
+            if (keyword == .keyword_union) field.convertToNonTupleLike(&tree);
+            if (field.comptime_token != null or field.ast.align_expr != .none or field.ast.tuple_like) return null;
+            const ty: Type = if (field.ast.type_expr.unwrap()) |type_expr|
+                try t.typeOf(type_expr) orelse return null
+            else if (keyword == .keyword_union) .void else return null;
+            if (keyword == .keyword_union and field.ast.value_expr != .none) return null;
+            try members.append(t.c.arena, .{
+                .name = tree.tokenSlice(field.ast.main_token),
+                .ty = try t.typePointer(ty),
+                .default = field.ast.value_expr.unwrap(),
+            });
+        }
+        if (keyword == .keyword_struct) return .{ .structure = .{ .name = name, .node = init, .fields = members.items } };
+        return .{ .tagged_union = .{ .name = name, .node = init, .variants = members.items } };
     }
 
     /// Binds a parameter, followed by two erased ones whose types are the
@@ -1222,8 +1320,7 @@ const Translation = struct {
                 if (std.mem.eql(u8, name, "void")) return .void;
                 if (std.mem.eql(u8, name, "f32")) return .{ .float = .{ .name = name, .bits = 32 } };
                 if (std.mem.eql(u8, name, "f64")) return .{ .float = .{ .name = name, .bits = 64 } };
-                if (try t.findEnum(name)) |e| return .{ .enumeration = e };
-                return null;
+                return t.findContainer(name);
             },
             .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
                 const ptr = tree.fullPtrType(node).?;
@@ -1277,7 +1374,17 @@ const Translation = struct {
             .optional => |o| t.call(.Option, &.{try t.refined(o.child.*)}),
             .error_union => |e| t.call(.Result, &.{ try t.c.recordType(&.{}), try t.refined(e.payload.*) }),
             .error_set => t.c.recordType(&.{}),
+            .structure => |st| t.c.recordType(try t.memberTypes(st.fields)),
+            .tagged_union => |u| t.c.sumType(try t.memberTypes(u.variants)),
         };
+    }
+
+    /// The fields of the record or the variants of the sum that stand for
+    /// a struct's fields or a union's variants.
+    fn memberTypes(t: *Translation, members: []const Type.Member) Allocator.Error![]const core.Field {
+        const fields = try t.c.arena.alloc(core.Field, members.len);
+        for (members, fields) |m, *f| f.* = .{ .name = m.name, .term = try t.refined(m.ty.*) };
+        return fields;
     }
 
     /// The property of the values of `ty` that a join keeps, a closed term:
@@ -1591,13 +1698,22 @@ const Translation = struct {
                     try t.store(lhs, rhs);
                     return null;
                 }
+                if (tree.nodeTag(lhs) == .field_access) {
+                    try t.fieldAssign(node, lhs, rhs, null);
+                    return null;
+                }
                 const index = try t.assignee(lhs);
                 const value = try t.expressionAs(rhs, t.locals.items[index].value.ty, .plain);
                 t.locals.items[index].value = value;
+                t.locals.items[index].narrowed = &.{};
                 return null;
             },
             .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_div, .assign_mod, .assign_shl, .assign_shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (tree.nodeTag(lhs) == .field_access) {
+                    try t.fieldAssign(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
+                    return null;
+                }
                 const index = try t.assignee(lhs);
                 const old = t.locals.items[index].value;
                 const operator = tree.tokenSlice(tree.nodeMainToken(node));
@@ -1668,6 +1784,73 @@ const Translation = struct {
     }
 
     /// The index of the local that `node` assigns to.
+    /// `s.a.b = rhs`, or `s.a.b op= rhs` if `op` is given, for a local `s`
+    /// and fields of structs: `s` takes a copy of its value with the field
+    /// changed.
+    fn fieldAssign(t: *Translation, node: Node.Index, lhs: Node.Index, rhs: Node.Index, op: ?Op) Error!void {
+        const tree = t.source.tree;
+        var names: std.ArrayList([]const u8) = .empty;
+        var fields: std.ArrayList(Ast.TokenIndex) = .empty;
+        var root = lhs;
+        while (tree.nodeTag(root) == .field_access) {
+            const inner, const field = tree.nodeData(root).node_and_token;
+            try names.append(t.c.arena, tree.tokenSlice(field));
+            try fields.append(t.c.arena, field);
+            root = inner;
+        }
+        std.mem.reverse([]const u8, names.items);
+        std.mem.reverse(Ast.TokenIndex, fields.items);
+        const index = try t.assignee(root);
+        const old = t.locals.items[index].value;
+        const structs = try t.c.arena.alloc(Type.Struct, names.items.len);
+        var ty = old.ty;
+        for (names.items, fields.items, structs) |name, field, *st| {
+            if (ty != .structure) return t.unsupportedAt(field, "assignment to a field of '{s}'", .{ty.name()});
+            st.* = ty.structure;
+            ty = (memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
+        }
+        const value = if (op) |o| value: {
+            const operator = tree.tokenSlice(tree.nodeMainToken(node));
+            const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
+            const result = try t.operation(node, o, lhs, rhs, claim);
+            if (!result.coerces(ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), ty.name() });
+            break :value Value{ .operand = result.operand, .ty = ty };
+        } else try t.expressionAs(rhs, ty, .plain);
+        const leaf = try t.refineValue(if (op == null) rhs else lhs, value, ty);
+        const record = try t.rebuilt(try t.ref(old.operand), structs, names.items, leaf);
+        const level = try t.bind(.let, .many, "_", try t.c.ann(record, try t.coreType(old.ty)));
+        const local = &t.locals.items[index];
+        local.value = .{ .operand = .{ .level = level }, .ty = old.ty };
+        // What tests showed about the fields assigned no longer holds, but
+        // a known payload or variant of the value assigned does.
+        var path: []const u8 = "";
+        for (names.items) |name| path = try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ path, name });
+        var kept: std.ArrayList(Narrowed) = .empty;
+        for (local.narrowed) |n| {
+            const within = std.mem.startsWith(u8, n.path, path) and (n.path.len == path.len or n.path[path.len] == '.');
+            if (!within) try kept.append(t.c.arena, n);
+        }
+        if (value.payload != null or value.variant != null) try kept.append(t.c.arena, .{ .path = path, .value = value });
+        local.narrowed = kept.items;
+    }
+
+    /// The record `old`, a value of `structs[0]`, with the field at the
+    /// path `names` replaced by `leaf`: the struct of each field on the
+    /// path follows in `structs`.
+    fn rebuilt(t: *Translation, old: Term, structs: []const Type.Struct, names: []const []const u8, leaf: Term) Allocator.Error!Term {
+        const fields = try t.c.arena.alloc(core.Field, structs[0].fields.len);
+        for (structs[0].fields, fields) |f, *field| {
+            const kept = try t.c.field(old, f.name);
+            field.* = .{ .name = f.name, .term = if (!std.mem.eql(u8, f.name, names[0]))
+                kept
+            else if (names.len == 1)
+                leaf
+            else
+                try t.rebuilt(kept, structs[1..], names[1..], leaf) };
+        }
+        return t.c.record(fields);
+    }
+
     fn assignee(t: *Translation, node: Node.Index) Error!usize {
         const tree = t.source.tree;
         if (tree.nodeTag(node) != .identifier) return t.unsupported(node);
@@ -1954,20 +2137,19 @@ const Translation = struct {
         var token = first;
         while (token < last) : (token += 1) {
             if (tree.tokenTag(token) != .identifier or !isAssignment(tree.tokenTag(token + 1))) continue;
-            if (token > 0) switch (tree.tokenTag(token - 1)) {
+            // `s.a.b = x` assigns `s`, and `.{ .a = x }` assigns nothing.
+            var root = token;
+            while (root >= 2 and tree.tokenTag(root - 1) == .period and tree.tokenTag(root - 2) == .identifier) root -= 2;
+            if (root > 0) switch (tree.tokenTag(root - 1)) {
                 .period, .keyword_const, .keyword_var => continue,
                 else => {},
             };
-            const index = t.localSeen(tree.tokenSlice(token), ghost) orelse continue;
+            const index = t.localSeen(tree.tokenSlice(root), ghost) orelse continue;
             if (!t.locals.items[index].mutable) continue;
             if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
         }
     }
 
-    /// Binds the parameters of a loop's function: each local of `vars`,
-    /// with the range of its type, the iteration counter `name`, at most
-    /// `count`, and a proof of each invariant. Points each local of `vars`
-    /// at its parameter, and returns the counter's level.
     /// The name of a loop's counter when no capture or invariant names it:
     /// `n`, or else `n2`, `n3` and so on, the first that no binder in scope,
     /// constant, identifier of the function or name in its annotations
@@ -1996,12 +2178,18 @@ const Translation = struct {
         return false;
     }
 
+    /// Binds the parameters of a loop's function: each local of `vars`,
+    /// with the range of its type, the iteration counter `name`, at most
+    /// `count`, and a proof of each invariant. Points each local of `vars`
+    /// at its parameter, and returns the counter's level.
     fn loopParams(t: *Translation, vars: []const usize, count: ?Value, invariants: []const Invariant, name: []const u8) Error!u32 {
         for (vars) |index| {
             const local = &t.locals.items[index];
             const x: Operand = .{ .level = try t.bind(.lambda, .many, local.name, try t.coreType(local.value.ty)) };
             local.value.operand = x;
             local.value.payload = null;
+            local.value.variant = null;
+            local.narrowed = &.{};
             try t.rangeFacts(x, local.value.ty);
         }
         const n: Operand = .{ .level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int)) };
@@ -2151,6 +2339,7 @@ const Translation = struct {
                     .known => |holds| try t.runK(if (holds) yes else no, motive),
                     .decide => |cmp| try t.decide(cmp, yes, no, motive),
                     .boolean => |b| if (b.negate) try t.branchBool(b.value, no, yes, motive) else try t.branchBool(b.value, yes, no, motive),
+                    .variant => |v| try t.branchVariant(v, yes, no, motive),
                 };
                 return t.close(mark, term);
             },
@@ -2175,9 +2364,11 @@ const Translation = struct {
             return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' on two enum literals", .{tree.tokenSlice(tree.nodeMainToken(node))});
         } else if (lhs_literal) {
             b = try t.expression(rhs);
+            if (b.ty == .tagged_union) return t.variantTest(node, rhs, b, lhs);
             a = try t.expressionAs(lhs, b.ty, .plain);
         } else if (rhs_literal) {
             a = try t.expression(lhs);
+            if (a.ty == .tagged_union) return t.variantTest(node, lhs, a, rhs);
             b = try t.expressionAs(rhs, a.ty, .plain);
         } else {
             a = try t.expression(lhs);
@@ -2202,6 +2393,37 @@ const Translation = struct {
         if (a.ty == .enumeration and a.ty.coerces(b.ty))
             return .{ .boolean = .{ .value = try t.sumEquality(a, b, a.ty.enumeration.variants), .negate = unequal } };
         return t.mismatch(node, a.ty, b.ty);
+    }
+
+    /// `u == .a` or `u != .a` (`node`), where `u` is `value`, which
+    /// `operand` gives, and `.a` is `tag_literal`.
+    fn variantTest(t: *Translation, node: Node.Index, operand: Node.Index, value: Value, tag_literal: Node.Index) Error!Comparison {
+        const tree = t.source.tree;
+        const tag = tree.nodeTag(node);
+        if (tag != .equal_equal and tag != .bang_equal) return t.mismatch(node, value.ty, value.ty);
+        const token = tree.nodeMainToken(tag_literal);
+        const name = tree.tokenSlice(token);
+        const u = value.ty.tagged_union;
+        _ = memberNamed(u.variants, name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
+        return .{ .variant = .{ .value = value, .node = operand, .name = name, .negate = tag == .bang_equal } };
+    }
+
+    /// Goes on with `yes` if the test `v` holds and `no` if not. Each prong
+    /// knows which variant is active, as a `switch` on the union does.
+    fn branchVariant(t: *Translation, v: VariantTest, yes: *const K, no: *const K, motive: Term) Error!Term {
+        const holds, const fails = if (v.negate) .{ no, yes } else .{ yes, no };
+        if (v.value.variant) |active| return t.runK(if (std.mem.eql(u8, active, v.name)) holds else fails, motive);
+        const u = v.value.ty.tagged_union;
+        const place = try t.placeOf(v.node);
+        const scrutinee = try operandText(t.file.arena, t.source.tree, v.node);
+        const branches = try t.c.arena.alloc(core.Branch, u.variants.len);
+        for (u.variants, branches) |variant, *b| {
+            const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = v.value, .variant = variant.name } else null;
+            const k = if (std.mem.eql(u8, variant.name, v.name)) holds else fails;
+            const name = try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ scrutinee, variant.name });
+            b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, null) };
+        }
+        return t.c.match(.many, try t.ref(v.value.operand), "_", motive, branches);
     }
 
     /// Whether `a` and `b`, of a sum type with unit variants `variants`, are
@@ -2348,8 +2570,13 @@ const Translation = struct {
         if (ty == .error_union) return t.errorUnionAs(node, ty, mode);
         switch (tree.nodeTag(node)) {
             .enum_literal => {
+                if (ty == .tagged_union) return t.unionValue(ty.tagged_union, tree.nodeMainToken(node), null);
                 if (ty != .enumeration) return t.unsupported(node);
                 return t.enumValue(node, ty.enumeration, tree.tokenSlice(tree.nodeMainToken(node)));
+            },
+            .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => switch (ty) {
+                .structure, .tagged_union => return t.initValue(node, ty),
+                else => {},
             },
             .builtin_call_two, .builtin_call_two_comma => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
@@ -2367,7 +2594,7 @@ const Translation = struct {
     /// Zig must coerce it to.
     fn coerced(t: *Translation, node: Node.Index, value: Value, ty: Type, mode: Mode) Error!Value {
         if (!value.coerces(ty)) return t.mismatchAs(node, value.ty, ty, mode);
-        return .{ .operand = value.operand, .ty = ty, .payload = value.payload };
+        return .{ .operand = value.operand, .ty = ty, .payload = value.payload, .variant = value.variant };
     }
 
     /// The expression `node`, of type `from`, where Zig expects `to`.
@@ -2388,7 +2615,7 @@ const Translation = struct {
             return .{ .operand = .{ .level = try t.bind(.let, .many, "_", none) }, .ty = ty };
         }
         const payload = switch (tree.nodeTag(node)) {
-            .enum_literal, .builtin_call_two, .builtin_call_two_comma => try t.expressionAs(node, child, mode),
+            .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(node, child, mode),
             else => payload: {
                 const value = try t.expression(node);
                 if (value.ty == .optional) return t.coerced(node, value, ty, mode);
@@ -2452,7 +2679,7 @@ const Translation = struct {
             return t.mismatch(node, opt.ty, .{ .optional = .{ .name = "null", .child = &.void } });
         }
         const child = opt.ty.optional.child.*;
-        const narrow = if (tree.nodeTag(x) == .identifier) t.localIndex(tree.tokenSlice(tree.nodeMainToken(x))) else null;
+        const narrow: ?Narrowing = if (try t.placeOf(x)) |place| .{ .place = place, .value = opt } else null;
         if (opt.payload) |p| return t.close(mark, try t.withPayload(some, motive, .{ .operand = p, .ty = child }, null, capture));
         const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.?", .{try operandText(t.file.arena, tree, x)});
         const some_body = try t.armWith(some, motive, child, name, narrow, capture);
@@ -2465,7 +2692,7 @@ const Translation = struct {
 
     /// A prong that binds a payload of type `ty`, which the notes call
     /// `name`, and goes on with `k` as `withPayload` does.
-    fn armWith(t: *Translation, k: *const K, motive: Term, ty: Type, name: []const u8, narrow: ?usize, capture: ?Ast.TokenIndex) Error!Term {
+    fn armWith(t: *Translation, k: *const K, motive: Term, ty: Type, name: []const u8, narrow: ?Narrowing, capture: ?Ast.TokenIndex) Error!Term {
         const level = try t.bind(.branch, .many, name, undefined);
         const inner = t.binders.items.len;
         const payload = try t.unpack(try t.ref(.{ .level = level }), ty);
@@ -2552,9 +2779,9 @@ const Translation = struct {
         const payload = try t.unpack(try t.ref(.{ .level = level }), payload_ty);
         if (unwraps) |c| if (tag != .@"orelse") try t.assumeEnsures(c, payload, main);
         const locals = try t.c.arena.dupe(Local, t.locals.items);
-        if (tag == .@"orelse" and tree.nodeTag(operand) == .identifier) {
-            if (t.localIndex(tree.tokenSlice(tree.nodeMainToken(operand)))) |i| t.locals.items[i].value.payload = payload.operand;
-        }
+        if (tag == .@"orelse") if (try t.placeOf(operand)) |place| {
+            try t.narrowTo(place, .{ .operand = value.operand, .ty = value.ty, .payload = payload.operand });
+        };
         const unwrapped = t.unwrapped;
         t.unwrapped = .{ .node = e, .value = payload };
         const continued = try t.statement(s, rest) orelse try t.sequence(rest.*);
@@ -2601,7 +2828,7 @@ const Translation = struct {
         };
         const value = if (unwraps) |c| c.value else switch (tree.nodeTag(operand)) {
             .@"if", .if_simple, .@"switch", .switch_comma => try t.expressionAs(operand, ty, mode),
-            .enum_literal, .builtin_call_two, .builtin_call_two_comma => try t.expressionAs(operand, payload_ty, mode),
+            .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(operand, payload_ty, mode),
             else => if (isNull(tree, operand)) try t.expressionAs(operand, payload_ty, mode) else try t.expression(operand),
         };
         switch (value.ty) {
@@ -2650,7 +2877,7 @@ const Translation = struct {
         const tree = t.source.tree;
         const payload_ty = ty.error_union.payload.*;
         const value = switch (tree.nodeTag(node)) {
-            .enum_literal, .builtin_call_two, .builtin_call_two_comma => try t.expressionAs(node, payload_ty, mode),
+            .enum_literal, .builtin_call_two, .builtin_call_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => try t.expressionAs(node, payload_ty, mode),
             else => if (isNull(tree, node)) try t.expressionAs(node, payload_ty, mode) else try t.expression(node),
         };
         const variant: []const u8, const term = switch (value.ty) {
@@ -2666,12 +2893,12 @@ const Translation = struct {
         return .{ .operand = .{ .level = level }, .ty = ty };
     }
 
-    /// Goes on with `k`, where the local `narrow`, if given, is known to
-    /// hold `payload`, and `capture`, if given, names it. The locals are as
-    /// before afterwards.
-    fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?usize, capture: ?Ast.TokenIndex) Error!Term {
+    /// Goes on with `k`, where `narrow`, if given, says what `payload`
+    /// shows about a place, and `capture`, if given, names it. The locals
+    /// are as before afterwards.
+    fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?Narrowing, capture: ?Ast.TokenIndex) Error!Term {
         const locals = try t.c.arena.dupe(Local, t.locals.items);
-        if (narrow) |i| t.locals.items[i].value.payload = payload.operand;
+        if (narrow) |n| try t.narrowTo(n.place, .{ .operand = n.value.operand, .ty = n.value.ty, .payload = payload.operand, .variant = n.variant });
         if (capture) |token| {
             const name = t.source.tree.tokenSlice(token);
             if (!std.mem.eql(u8, name, "_")) try t.locals.append(t.c.arena, .{ .name = name, .value = payload, .mutable = false, .ghost = t.source.ghost });
@@ -2680,6 +2907,71 @@ const Translation = struct {
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, locals);
         return body;
+    }
+
+    /// The payload of the variant of `u`, a value of the union `un`, that
+    /// `node` reads: if another variant is active, the path is impossible.
+    fn variantOf(t: *Translation, node: Node.Index, u: Value, un: Type.Union) Error!Value {
+        const tree = t.source.tree;
+        const lhs, const field = tree.nodeData(node).node_and_token;
+        const name = tree.tokenSlice(field);
+        const m = memberNamed(un.variants, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, un.name });
+        if (u.variant) |active| if (std.mem.eql(u8, active, name)) return .{ .operand = u.payload.?, .ty = m.ty.* };
+        const motive = try t.refined(m.ty.*);
+        const claim = try std.fmt.allocPrint(t.file.arena, "{s} == .{s}", .{ try operandText(t.file.arena, tree, lhs), name });
+        const inactive = try t.kPointer(.{ .absurd = .{ .token = field, .claim = claim, .kind = "inactive union field", .assumed = false } });
+        const branches = try t.c.arena.alloc(core.Branch, un.variants.len);
+        for (un.variants, branches) |v, *b| b.* = .{
+            .name = v.name,
+            .binder = "_",
+            .body = if (std.mem.eql(u8, v.name, name)) try t.c.variable(0) else try t.arm(inactive, motive),
+        };
+        const term = try t.c.match(.many, try t.ref(u.operand), "_", motive, branches);
+        try t.nameJoin(term, try collapsed(t.file.arena, t.text(node)));
+        return t.unpack(term, m.ty.*);
+    }
+
+    /// Records that `place` holds `value` until its local is assigned.
+    fn narrowTo(t: *Translation, place: Place, value: Value) Allocator.Error!void {
+        const local = &t.locals.items[place.local];
+        if (place.path.len == 0) {
+            local.value = value;
+            return;
+        }
+        const narrowed = try t.c.arena.alloc(Narrowed, local.narrowed.len + 1);
+        @memcpy(narrowed[0..local.narrowed.len], local.narrowed);
+        narrowed[local.narrowed.len] = .{ .path = place.path, .value = value };
+        local.narrowed = narrowed;
+    }
+
+    /// The local, and the path of fields in it, that `node` names, as `s`
+    /// and `.a.b` for `s.a.b`, if it names one.
+    fn placeOf(t: *Translation, node: Node.Index) Allocator.Error!?Place {
+        const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const index = t.localIndex(tree.tokenSlice(tree.nodeMainToken(node))) orelse return null;
+                return .{ .local = index, .path = "" };
+            },
+            .field_access => {
+                const lhs, const field = tree.nodeData(node).node_and_token;
+                const inner = try t.placeOf(lhs) orelse return null;
+                return .{ .local = inner.local, .path = try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ inner.path, tree.tokenSlice(field) }) };
+            },
+            else => return null,
+        }
+    }
+
+    /// The value that a test showed `place` holds, if one did. The latest
+    /// test wins.
+    fn narrowedAt(t: *Translation, place: Place) ?Value {
+        const narrowed = t.locals.items[place.local].narrowed;
+        var i = narrowed.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, narrowed[i].path, place.path)) return narrowed[i].value;
+        }
+        return null;
     }
 
     fn expression(t: *Translation, node: Node.Index) Error!Value {
@@ -2711,14 +3003,27 @@ const Translation = struct {
             },
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
+                const name = tree.tokenSlice(field);
+                if (try t.placeOf(node)) |place| if (t.narrowedAt(place)) |v| return v;
                 if (tree.nodeTag(lhs) == .identifier) {
-                    const name = tree.tokenSlice(tree.nodeMainToken(lhs));
-                    if (t.localIndex(name) == null) {
-                        if (try t.findEnum(name)) |e| return t.enumValue(node, e, tree.tokenSlice(field));
+                    const container = tree.tokenSlice(tree.nodeMainToken(lhs));
+                    if (t.localIndex(container) == null and t.findConstant(container) == null) {
+                        const ty = try t.findContainer(container) orelse return t.unsupported(node);
+                        if (ty != .enumeration) return t.unsupported(node);
+                        return t.enumValue(node, ty.enumeration, name);
                     }
                 }
-                if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return t.unsupported(node);
-                return try t.length(try t.expression(lhs)) orelse t.unsupported(node);
+                const target = try t.expression(lhs);
+                switch (target.ty) {
+                    .structure => |st| {
+                        const m = memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
+                        return t.unpack(try t.c.field(try t.ref(target.operand), name), m.ty.*);
+                    },
+                    .tagged_union => |u| return t.variantOf(node, target, u),
+                    else => {},
+                }
+                if (!std.mem.eql(u8, name, "len")) return t.unsupported(node);
+                return try t.length(target) orelse t.unsupported(node);
             },
             .grouped_expression => return t.expression(tree.nodeData(node).node_and_token[0]),
             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .div, .mod, .shl, .shr => {
@@ -2744,6 +3049,13 @@ const Translation = struct {
             .call_one, .call_one_comma, .call, .call_comma => return t.callExpression(node),
             .unwrap_optional => return t.unwrap(node),
             .@"orelse" => return t.orElse(node),
+            .struct_init_one, .struct_init_one_comma, .struct_init, .struct_init_comma => {
+                var buffer: [2]Node.Index = undefined;
+                const type_expr = tree.fullStructInit(&buffer, node).?.ast.type_expr.unwrap().?;
+                const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
+                if (ty != .structure and ty != .tagged_union) return t.unsupported(node);
+                return t.initValue(node, ty);
+            },
             .@"catch" => return t.catchValue(node),
             .@"try" => return t.unsupportedAt(tree.nodeMainToken(node), "'try' inside an expression", .{}),
             .error_value => {
@@ -2774,6 +3086,79 @@ const Translation = struct {
     }
 
     /// The variant `variant` of the enum `e`.
+    /// The struct or union literal `node`, such as `.{ .a = 1 }` or
+    /// `S{ .a = 1 }`, as a value of `ty`. A struct field it leaves out
+    /// takes its default.
+    fn initValue(t: *Translation, node: Node.Index, ty: Type) Error!Value {
+        const tree = t.source.tree;
+        var buffer: [2]Node.Index = undefined;
+        const full = tree.fullStructInit(&buffer, node).?;
+        const st = switch (ty) {
+            .structure => |st| st,
+            .tagged_union => |u| {
+                if (full.ast.fields.len != 1) return t.unsupportedAt(tree.firstToken(node), "'{s}' literal without exactly one field", .{u.name});
+                const init = full.ast.fields[0];
+                return t.unionValue(u, tree.firstToken(init) - 2, init);
+            },
+            else => unreachable,
+        };
+        const n = st.fields.len;
+        const values = try t.c.arena.alloc(?Value, n);
+        @memset(values, null);
+        const nodes = try t.c.arena.alloc(Node.Index, n);
+        const sources = try t.c.arena.alloc(*const Source, n);
+        for (full.ast.fields) |init| {
+            const token = tree.firstToken(init) - 2;
+            const name = tree.tokenSlice(token);
+            const i = for (st.fields, 0..) |f, i| {
+                if (std.mem.eql(u8, f.name, name)) break i;
+            } else return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, st.name });
+            if (values[i] != null) return t.unsupportedAt(token, "second value of field '{s}'", .{name});
+            values[i] = try t.expressionAs(init, st.fields[i].ty.*, .plain);
+            nodes[i] = init;
+            sources[i] = t.source;
+        }
+        const source = t.source;
+        defer t.source = source;
+        for (st.fields, values, nodes, sources) |f, *v, *init, *from| {
+            if (v.* != null) continue;
+            const default = f.default orelse return t.unsupportedAt(tree.firstToken(node), "'{s}' literal without field '{s}'", .{ st.name, f.name });
+            // A default is an expression of the file, even in ghost code.
+            t.source = t.real;
+            v.* = try t.expressionAs(default, f.ty.*, .plain);
+            t.source = source;
+            init.* = default;
+            from.* = t.real;
+        }
+        const fields = try t.c.arena.alloc(core.Field, n);
+        for (st.fields, values, nodes, sources, fields) |f, v, init, from, *field| {
+            t.source = from;
+            field.* = .{ .name = f.name, .term = try t.refineValue(init, v.?, f.ty.*) };
+        }
+        const term = try t.c.ann(try t.c.record(fields), try t.coreType(ty));
+        return .{ .operand = .{ .level = try t.bind(.let, .many, "_", term) }, .ty = ty };
+    }
+
+    /// The union literal that makes the variant at `token` of `u` active,
+    /// with the payload `init`, or with none if `init` is null, as `.a`
+    /// does.
+    fn unionValue(t: *Translation, u: Type.Union, token: Ast.TokenIndex, init: ?Node.Index) Error!Value {
+        const tree = t.source.tree;
+        const name = tree.tokenSlice(token);
+        const m = memberNamed(u.variants, name) orelse return t.unsupportedAt(token, "field '{s}' of '{s}'", .{ name, u.name });
+        const payload, const term = if (init) |n| payload: {
+            const v = try t.expressionAs(n, m.ty.*, .plain);
+            break :payload .{ v, try t.refineValue(n, v, m.ty.*) };
+        } else payload: {
+            if (m.ty.* != .void) return t.unsupportedAt(token, "'.{s}' without a payload", .{name});
+            const v: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .void };
+            break :payload .{ v, try t.ref(v.operand) };
+        };
+        const ty: Type = .{ .tagged_union = u };
+        const level = try t.bind(.let, .many, "_", try t.c.ann(try t.c.inject(name, term), try t.coreType(ty)));
+        return .{ .operand = .{ .level = level }, .ty = ty, .payload = payload.operand, .variant = name };
+    }
+
     fn enumValue(t: *Translation, node: Node.Index, e: Type.Enum, variant: []const u8) Error!Value {
         for (e.variants) |v| {
             if (std.mem.eql(u8, v, variant)) break;
@@ -2852,7 +3237,6 @@ const Translation = struct {
         for (full.ast.cases, cases) |case_node, *case| {
             case.* = tree.fullSwitchCase(case_node).?;
             if (case.inline_token) |token| return t.unsupportedAt(token, "'inline' prong", .{});
-            if (case.payload_token) |token| return t.unsupportedAt(token, "capture", .{});
             if (case.ast.values.len == 0) default = case.ast.target_expr;
         }
         const motive = switch (arm_mode) {
@@ -2861,11 +3245,16 @@ const Translation = struct {
         };
         const mark = t.binders.items.len;
         const scrutinee = try t.expression(full.ast.condition);
+        if (scrutinee.ty != .tagged_union) for (cases) |case| {
+            if (case.payload_token) |token| return t.unsupportedAt(token, "capture", .{});
+        };
         const term = switch (scrutinee.ty) {
+            .tagged_union => |u| try t.switchUnion(full, scrutinee, u, cases, default, arm_mode, motive),
             .enumeration => |e| term: {
                 const branches = try t.c.arena.alloc(core.Branch, e.variants.len);
                 for (e.variants, branches) |variant, *b| {
-                    const target = try t.enumProng(cases, e, variant) orelse default orelse
+                    const case = try t.prongFor(cases, e.name, variant);
+                    const target = if (case) |c| c.ast.target_expr else default orelse
                         return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant});
                     b.* = .{ .name = variant, .binder = "_", .body = try t.arm(try t.prongK(target, arm_mode), motive) };
                 }
@@ -2880,6 +3269,35 @@ const Translation = struct {
             else => return t.unsupportedAt(full.ast.switch_token, "'switch' on '{s}'", .{scrutinee.ty.name()}),
         };
         return t.close(mark, term);
+    }
+
+    /// A `switch` on a value of the union `u`: each variant goes on with
+    /// the prong that names it, or with `else`, where the scrutinee's place,
+    /// if it has one, is known to hold that variant, and the capture, if
+    /// any, names its payload. A known variant goes on with its prong only.
+    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, u: Type.Union, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
+        const tree = t.source.tree;
+        for (cases) |case| if (case.payload_token) |token| {
+            if (case.ast.values.len == 0) return t.unsupportedAt(token, "capture on 'else'", .{});
+            if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
+            if (tree.tokenTag(token + 1) == .comma) return t.unsupportedAt(token + 2, "tag capture", .{});
+        };
+        const place = try t.placeOf(full.ast.condition);
+        const source = try operandText(t.file.arena, tree, full.ast.condition);
+        const branches = try t.c.arena.alloc(core.Branch, u.variants.len);
+        for (u.variants, branches) |variant, *b| {
+            if (scrutinee.variant) |active| if (!std.mem.eql(u8, active, variant.name)) continue;
+            const case = try t.prongFor(cases, u.name, variant.name);
+            const target = if (case) |c| c.ast.target_expr else default orelse
+                return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant.name});
+            const capture = if (case) |c| c.payload_token else null;
+            const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = scrutinee, .variant = variant.name } else null;
+            const k = try t.prongK(target, arm_mode);
+            if (scrutinee.variant != null) return t.withPayload(k, motive, .{ .operand = scrutinee.payload.?, .ty = variant.ty.* }, narrow, capture);
+            const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, variant.name });
+            b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, capture) };
+        }
+        return t.c.match(.many, try t.ref(scrutinee.operand), "_", motive, branches);
     }
 
     /// Tests the prongs of a `switch` on an integer in order. Without an
@@ -2927,8 +3345,8 @@ const Translation = struct {
         return .{ .operand = .{ .int = try t.literalInt(node) }, .ty = .comptime_int };
     }
 
-    /// The target of the prong that names `variant` of the enum `e`.
-    fn enumProng(t: *Translation, cases: []const Ast.full.SwitchCase, e: Type.Enum, variant: []const u8) Error!?Node.Index {
+    /// The prong that names `variant` of the enum or union `container`.
+    fn prongFor(t: *Translation, cases: []const Ast.full.SwitchCase, container: []const u8, variant: []const u8) Error!?Ast.full.SwitchCase {
         const tree = t.source.tree;
         for (cases) |case| {
             for (case.ast.values) |item| {
@@ -2936,12 +3354,12 @@ const Translation = struct {
                     .enum_literal => tree.tokenSlice(tree.nodeMainToken(item)),
                     .field_access => name: {
                         const lhs, const field = tree.nodeData(item).node_and_token;
-                        if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), e.name)) return t.unsupported(item);
+                        if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), container)) return t.unsupported(item);
                         break :name tree.tokenSlice(field);
                     },
                     else => return t.unsupported(item),
                 };
-                if (std.mem.eql(u8, name, variant)) return case.ast.target_expr;
+                if (std.mem.eql(u8, name, variant)) return case;
             }
         }
         return null;
@@ -3099,7 +3517,7 @@ const Translation = struct {
         const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(builtin, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
         switch (ty) {
             .comptime_int => {},
-            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set => unreachable,
+            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => unreachable,
             .int => |int| {
                 if (wrapping) return t.wrap(node, r, int);
                 // An unsigned sum or product cannot go below 0, nor an
@@ -3469,7 +3887,7 @@ const Translation = struct {
         const ty = if (peerCoerces(a, b.ty)) b.ty else if (peerCoerces(b, a.ty)) a.ty else return t.mismatch(node, a.ty, b.ty);
         return switch (ty) {
             .int, .comptime_int, .float => ty,
-            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set => t.mismatch(node, a.ty, b.ty),
+            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => t.mismatch(node, a.ty, b.ty),
         };
     }
 

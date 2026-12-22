@@ -6,7 +6,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 ## Status
 
-zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals and error unions. Structs, pointers, allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
+zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals, error unions, structs and tagged unions. Pointers, allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
 
 ## Example
 
@@ -129,6 +129,8 @@ A passing run proves less than it seems in these cases:
 
 zct knows nothing yet about what a slice holds: each read of an element is any value of its type. Once it tracks contents (task 4.5), a write through a slice forgets the contents of every slice that may share its memory.
 
-These constructs are `unsupported construct` errors for now: `defer`, pointers, structs, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+These constructs are `unsupported construct` errors for now: `defer`, pointers, allocators, generics, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
 
 Optionals and error unions have limits for now: `try`, and a `catch` or `orelse` that returns, breaks or runs a block, work only at the top of a statement, not inside a larger expression. zct does not know which error a value holds or when a callee fails, so `switch` on an error is unsupported and `catch unreachable` is always an error. A caller learns a callee's `ensures` only where it unwraps or returns the call directly. `if (x) |v| else |e|`, `while (x) |v|` and pointer captures `|*v|` are unsupported.
+
+Structs and tagged unions have limits for now. Reading a union's field claims that it is the active one, which a `switch`, a capture or a test such as `if (u == .circle)` proves. Assigning a union's field, method calls such as `q.get()`, `==` between two unions, `packed` and `extern` types, `@This()`, declarations such as `Shape.none`, `@intFromEnum`, and captures on `else`, of the tag or by pointer are unsupported, and a contract cannot read a field. zct forgets a struct literal's optional and union fields, so `p.label.?` needs a test even right after `.label = 3`.
