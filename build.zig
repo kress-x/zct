@@ -4,12 +4,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // zct reads the standard library's source to know its types.
+    const options = b.addOptions();
+    options.addOptionPathUntracked("zig_lib_dir", .zig_lib);
+    const build_options: std.Build.Module.Import = .{ .name = "build_options", .module = options.createModule() };
+
     const exe = b.addExecutable(.{
         .name = "zct",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{build_options},
         }),
     });
     b.installArtifact(exe);
@@ -45,6 +51,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{build_options},
     });
     // tests/readme.zig checks that the README shows its example case as it
     // is; a file outside tests/ can only be embedded as a module.
@@ -73,6 +80,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/root.zig"),
                 .target = target,
                 .optimize = .ReleaseFast,
+                .imports = &.{build_options},
             }) }},
         }),
     });

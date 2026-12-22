@@ -28,6 +28,17 @@ zct SHALL exit with status 0 when it reports no error, 1 when it reports at leas
 - **WHEN** `zct check` reports only warnings
 - **THEN** it exits with status 0
 
+### Requirement: Standard library source
+zct SHALL read the types that the standard library declares in its source, in the `std` directory of the Zig that built zct or of the one `--zig-lib-dir <path>` names, and only the files that checked code names something of. When it cannot read them, those types SHALL be opaque.
+
+#### Scenario: Type from the library
+- **WHEN** a checked function calls `std.mem.startsWith` and uses the result as a `bool`
+- **THEN** zct translates the use, and counts the call as unchecked
+
+#### Scenario: No library
+- **WHEN** `zct check --zig-lib-dir nowhere src` runs and `src` calls `std.mem.count` and divides the result
+- **THEN** zct reports an unsupported-construct error at the division
+
 ### Requirement: Imports and modules
 zct SHALL resolve names across the files given by following relative `@import` paths, and named imports passed as `--module <name>=<path>`. An `@import` of a name it cannot resolve, other than `std`, SHALL make calls through it unchecked calls.
 

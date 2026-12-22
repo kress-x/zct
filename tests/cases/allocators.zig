@@ -182,15 +182,13 @@ fn fileMethod(p: Point) u8 {
     return p.get();
 }
 
-/// ... and one that the table does not declare is an unchecked call, whose
-/// result zct does not know to be an error union.
+/// ... and one that the table does not declare is an unchecked call.
 fn undeclared(gpa: Allocator) !void {
-    // expect: 190:5: error: unsupported construct: 'try' on '@TypeOf(list.ensureTotalCapacity(gpa, 4))'
     var list: ArrayList(u32) = .empty;
-    try list.ensureTotalCapacity(gpa, 4);
+    try list.ensureTotalCapacityPrecise(gpa, 4);
     list.deinit(gpa);
 }
-// expect: 190:9: note: 'list.ensureTotalCapacity' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 188:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: zct: 19 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {

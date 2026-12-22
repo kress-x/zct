@@ -8,7 +8,10 @@
 //! A type here names another by its path from the top of this file, such as
 //! `mem.Allocator`, or by a type parameter. A struct declares only the
 //! fields that code may read; zct makes nothing of its constants but their
-//! types. Signatures follow Zig 0.17.1's.
+//! types. Signatures follow Zig 0.17.1's. A function that traps for some
+//! arguments is here only if a contract says which: zct reads the types of
+//! any other in the library's own source, and counts a call of one as
+//! unchecked.
 //!
 //! zct evaluates `maxInt` and `minInt` itself, since Zig knows their value
 //! at compile time. `std.debug.assert` is not here: zct checks it as the
@@ -35,6 +38,9 @@ pub const mem = struct {
         pub fn destroy(self: mem.Allocator, ptr: anytype) void;
         //@ ensures |r| r.len == m.len
         pub fn dupe(self: mem.Allocator, comptime T: type, m: []const T) mem.Allocator.Error![]T;
+        //@ ensures |r| r.len == new_n
+        pub fn realloc(self: mem.Allocator, old_mem: anytype, new_n: usize) mem.Allocator.Error!@TypeOf(old_mem);
+        pub fn resize(self: mem.Allocator, allocation: anytype, new_len: usize) bool;
     };
 };
 
@@ -54,6 +60,16 @@ pub fn ArrayList(comptime T: type) type {
         pub const empty: ArrayList(T) = .{ .items = &.{}, .capacity = 0 };
 
         pub fn append(self: *ArrayList(T), gpa: mem.Allocator, item: T) mem.Allocator.Error!void;
+        pub fn appendSlice(self: *ArrayList(T), gpa: mem.Allocator, items: []const T) mem.Allocator.Error!void;
+        pub fn appendNTimes(self: *ArrayList(T), gpa: mem.Allocator, value: T, n: usize) mem.Allocator.Error!void;
+        pub fn addOne(self: *ArrayList(T), gpa: mem.Allocator) mem.Allocator.Error!*T;
+        pub fn pop(self: *ArrayList(T)) ?T;
+        pub fn last(self: ArrayList(T)) ?T;
+        pub fn ensureTotalCapacity(self: *ArrayList(T), gpa: mem.Allocator, new_capacity: usize) mem.Allocator.Error!void;
+        pub fn ensureUnusedCapacity(self: *ArrayList(T), gpa: mem.Allocator, additional_count: usize) mem.Allocator.Error!void;
+        pub fn clearRetainingCapacity(self: *ArrayList(T)) void;
+        pub fn clearAndFree(self: *ArrayList(T), gpa: mem.Allocator) void;
+        pub fn toOwnedSlice(self: *ArrayList(T), gpa: mem.Allocator) mem.Allocator.Error![]T;
         pub fn deinit(self: *ArrayList(T), gpa: mem.Allocator) void;
     };
 }

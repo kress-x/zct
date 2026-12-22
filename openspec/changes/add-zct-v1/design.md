@@ -308,6 +308,15 @@ How method calls and unknown callees are checked (Claude's calls, made in task 4
 - The call graph for recursion does not know the types of receivers, so `x.f(...)` is an edge to every function of the file named `f`, unless `x` starts with the name of an import. This may ask for a `decreases` where there is no recursion, never the reverse.
 - Before a loop, zct tells whether a method call in its body may write from the type of the receiver where it can read it from declarations, and assumes that it may write otherwise.
 
+How the standard library's source is read (Claude's calls, made in task 4.17):
+
+- A name under `std` is looked up in the contract table first, then in the library's source, which zct walks from `std.zig` as it walks a project's files. Each file is parsed when code first names something in it. zct never checks library code, and takes nothing from it but types and signatures: its asserts are no preconditions, so a call that traps inside the library is not found.
+- The path of the library is an option of zct's own build, since the build that builds zct is the project's, with the project's Zig. `--zig-lib-dir` overrides it.
+- `mem.Allocator`, `heap.ArenaAllocator` and `ArrayList` are declared twice, by the table and by the library. Both are one type, `Table.twins` says where the library declares each, and the table's functions win. So `list.append` has the table's contract and `list.orderedRemove` the library's signature.
+- A function that returns a type may do so by the return of another type, such as another call, if it returns only once. zct makes nothing of its `comptime` parameters that are not types, so types that differ only there are one to it. Zig has already told them apart.
+- An argument for a parameter whose type the declaration makes `const` is not written, so facts about memory survive `std.mem.startsWith(u8, xs, ys)`.
+- An enum with a `_` variant, such as `std.zig.Ast.Node.Index`, stays opaque, but its functions are found.
+
 How pointers and memory map to the core (Claude's calls, made in task 4.5):
 
 - `*T` and `*const T` are `Ptr(T)` and `PtrConst(T)`. `p.*` is the new built-in `load(T, p, m)`, and `p.f` a field of it, as Zig dereferences there. `xs[i]` is `at(T, xs, m, i, l, u)`, which now takes `m` too. `m` is erased: it is the version of the memory of `T`, which holds what slices and pointers to values of `T` point at. The translator keeps one local per type for it, named `(memory)`, which no code can name, whose value is a number that is used once. A write that may reach a value of `T` gives that memory a new number, so a read before the write and one after are different terms, and no fact about the first speaks about the second. A type's memory is made where a path first reads it, with a number no fact mentions.
