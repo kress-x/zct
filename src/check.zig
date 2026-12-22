@@ -148,6 +148,9 @@ pub const Unfilled = struct {
     /// The hole's type, under `depth` binders.
     goal: *const Value,
     depth: u32,
+    /// The type of each binder in scope, by level: the facts the procedure
+    /// was given.
+    scope: []const *const Value,
     /// What the procedure knew about the goal. When it gave up, the facts
     /// related to the goal, and no values.
     why: arith.Unproven,
@@ -325,7 +328,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 error.GaveUp => {
                     const out = ctx.unfilled orelse return error.GaveUp;
                     const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, facts, ty), .values = null };
-                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .why = why, .gave_up = true });
+                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .why = why, .gave_up = true });
                 },
             };
             const why = switch (verdict) {
@@ -333,7 +336,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 .unproven => |why| why,
             };
             const out = ctx.unfilled orelse return error.UnfilledHole;
-            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .why = why });
+            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .why = why });
         },
         .record => |fields| {
             if (ty.* != .record_type or ty.record_type.len != fields.len) return error.TypeMismatch;

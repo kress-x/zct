@@ -60,6 +60,7 @@ const core = @import("core.zig");
 const Core = core.Core;
 const Term = core.Term;
 const Multiplicity = core.Multiplicity;
+const arith = @import("arith.zig");
 const check = @import("check.zig");
 const explain = @import("explain.zig");
 const annotations = @import("annotations.zig");
@@ -561,6 +562,11 @@ const Obligation = struct {
     /// contract, and the callee's name.
     origin: ?usize = null,
     callee: []const u8 = "",
+    /// For the failing path of an `assert`, or of a ghost `switch` with no
+    /// prong for some value, the depth where the path began: the facts from
+    /// there up deny the claim, so the notes leave them out and give values
+    /// that satisfy them instead.
+    floor: ?u32 = null,
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
@@ -601,8 +607,9 @@ const K = union(enum) {
     value: struct { node: Node.Index, ty: Type, mode: Mode },
     boolean: bool,
     /// The path must be impossible, as the failing path of an `assert` is:
-    /// a hole that claims `Empty`, reported at `token`. Provisional name.
-    absurd: struct { token: Ast.TokenIndex, claim: []const u8, kind: []const u8, assumed: bool },
+    /// a hole that claims `Empty`, reported at `token`. The facts from
+    /// depth `floor` up, when it is given, deny the claim. Provisional name.
+    absurd: struct { token: Ast.TokenIndex, claim: []const u8, kind: []const u8, assumed: bool, floor: ?u32 = null },
 };
 
 const k_true: K = .{ .boolean = true };
@@ -1234,7 +1241,7 @@ const Translation = struct {
     /// callers prove, and for a `comptime assert`, which Zig proves.
     fn assertion(t: *Translation, node: Node.Index, cond: Node.Index, rest: *const Frame, assumed: bool) Error!Term {
         const holds = try t.kPointer(.{ .frame = rest.* });
-        const fails = try t.kPointer(.{ .absurd = .{ .token = t.source.tree.firstToken(node), .claim = t.text(cond), .kind = "assert", .assumed = assumed } });
+        const fails = try t.kPointer(.{ .absurd = .{ .token = t.source.tree.firstToken(node), .claim = t.text(cond), .kind = "assert", .assumed = assumed, .floor = t.depth() } });
         return t.branch(.{ .expr = cond }, holds, fails, t.return_motive);
     }
 
@@ -1581,7 +1588,7 @@ const Translation = struct {
             .cond => |c| t.branch(c.cond, c.then, c.@"else", motive),
             .value => |v| t.joinArm(v.node, v.ty, v.mode),
             .boolean => |b| t.ref(.{ .boolean = b }),
-            .absurd => |a| t.absurdAt(a.token, motive, a.claim, a.kind, a.assumed),
+            .absurd => |a| t.absurdAt(a.token, motive, a.claim, a.kind, a.assumed, a.floor),
         };
     }
 
@@ -1873,6 +1880,7 @@ const Translation = struct {
             .claim = try std.fmt.allocPrint(t.file.arena, "a prong matches {s}", .{t.text(tree.fullSwitch(node).?.ast.condition)}),
             .kind = "switch",
             .assumed = false,
+            .floor = t.depth(),
         } }) else try t.prongK((tested.pop() orelse return t.unsupported(node)).ast.target_expr, arm_mode);
         var i = tested.items.len;
         while (i > 0) {
@@ -2363,16 +2371,19 @@ const Translation = struct {
 
     /// `absurd(motive, h)`, where the hole `h` claims that the path is
     /// impossible. An `assumed` hole is never reported: the path is one that
-    /// the precondition rules out.
-    fn absurdAt(t: *Translation, token: Ast.TokenIndex, motive: Term, claim: []const u8, kind: []const u8, assumed: bool) Allocator.Error!Term {
+    /// the precondition rules out. The facts from depth `floor` up, when it
+    /// is given, deny `claim`.
+    fn absurdAt(t: *Translation, token: Ast.TokenIndex, motive: Term, claim: []const u8, kind: []const u8, assumed: bool, floor: ?u32) Allocator.Error!Term {
         const h = try t.holeAt(token, "{s}", .{claim}, kind);
-        t.obligations.items[t.obligations.items.len - 1].assumed = assumed;
+        const o = &t.obligations.items[t.obligations.items.len - 1];
+        o.assumed = assumed;
+        o.floor = floor;
         return t.call(.absurd, &.{ motive, h });
     }
 
     /// `unreachable` at `token`, as a value of type `motive`.
     fn impossible(t: *Translation, token: Ast.TokenIndex, motive: Term) Allocator.Error!Term {
-        return t.absurdAt(token, motive, "this path is impossible", "unreachable", false);
+        return t.absurdAt(token, motive, "this path is impossible", "unreachable", false, null);
     }
 
     /// The type of the arithmetic `a op b` by Zig's peer type resolution:
@@ -2449,11 +2460,13 @@ const Translation = struct {
         for (t.callees.items) |f| arity[f.level] = @intCast(f.params.len);
         const names: explain.Names = .{ .levels = levels, .arity = arity, .joins = &t.joins, .calls = &t.call_names };
         var reported: std.StringHashMapUnmanaged(void) = .empty;
-        for (unfilled.items) |u| {
-            const o = t.obligations.items[u.hole];
+        for (unfilled.items) |unproven| {
+            const o = t.obligations.items[unproven.hole];
             if (o.assumed) continue;
             const key = try std.fmt.allocPrint(t.c.arena, "{d}\x00{s}", .{ o.offset, o.claim });
             if ((try reported.getOrPut(t.c.arena, key)).found_existing) continue;
+            var u = unproven;
+            if (o.floor) |floor| u.why = try arith.denial(t.c, t.c.arena, u.depth, u.scope, floor, .{});
             if (u.gave_up) {
                 try t.file.fail(o.offset, "cannot prove {s} ({s}): the arithmetic procedure gave up", .{ o.claim, o.kind });
             } else {

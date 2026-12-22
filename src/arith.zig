@@ -177,6 +177,51 @@ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const 
     return kept.items;
 }
 
+/// What the facts below `floor` say about a claim that the facts from
+/// `floor` up deny, as on the failing path of an `assert`: the facts below
+/// `floor` that share an atom with the denial, or with the operands of a
+/// product, quotient or shift in it, directly or through other facts, in
+/// the order given, and values that satisfy all of them, when the procedure
+/// finds them. Never gives up: at a limit, it gives every fact below
+/// `floor` and no values. Allocated from the core's arena.
+pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, floor: u32, limits: Limits) Allocator.Error!Unproven {
+    const outer = timing.enter(.arith);
+    defer timing.leave(outer);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+    const translated = try p.arena.alloc(Formula, facts.len);
+    for (facts, translated) |fact, *f| f.* = p.formula(fact, true) catch |err| switch (err) {
+        error.GaveUp => return .{ .facts = facts[0..floor], .values = null },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var related: std.ArrayList(bool) = .empty;
+    try related.appendNTimes(p.arena, false, p.atoms.items.len);
+    const taken = try p.arena.alloc(bool, facts.len);
+    @memset(taken, false);
+
+    // The denial comes first, and the facts connected to it follow.
+    var parts: std.ArrayList(Formula) = .empty;
+    for (translated[floor..], taken[floor..]) |f, *t| {
+        t.* = true;
+        mark(f, related.items);
+        try parts.append(p.arena, f);
+    }
+    try connect(p.arena, translated, taken, related.items, &parts);
+    const values = if (p.decide(parts.items, related.items, limits)) |outcome| switch (outcome) {
+        .refuted => null,
+        .open => |values| values,
+    } else |err| switch (err) {
+        error.GaveUp => null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try p.markOperands(&related);
+    try connect(p.arena, translated, taken, related.items, &parts);
+    var kept: std.ArrayList(*const Value) = .empty;
+    for (facts[0..floor], taken[0..floor]) |f, t| if (t) try kept.append(c.arena, f);
+    return .{ .facts = kept.items, .values = values };
+}
+
 /// Appends to `parts` each fact of `translated` not yet `taken` that shares
 /// a `related` atom, directly or through other facts, marking its atoms.
 fn connect(arena: Allocator, translated: []const Formula, taken: []bool, related: []bool, parts: *std.ArrayList(Formula)) Allocator.Error!void {

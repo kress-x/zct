@@ -63,6 +63,17 @@ fn sumTwo(xs: []const u8) u8 {
     return a + b;
 }
 
+/// A later assert is a claim: its notes give the facts known before it and
+/// values that break it.
+fn ordered(x: u8, y: u8) void {
+    assert(x > 0);
+    if (y == 0) return;
+    // expect: 74:5: error: cannot prove x < y (assert)
+    // expect: 74:5: note: known facts: x >= 0, x <= 255, y >= 0, y <= 255, x > 0, y != 0
+    // expect: 74:5: note: the facts allow y = 1, x = 1
+    assert(x < y);
+}
+
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 2, 0 };
     _ = average(1, 2);
@@ -71,4 +82,5 @@ test "each function runs on values that do not trap" {
     _ = at(&xs, 1);
     _ = same(&xs, &xs);
     _ = sumTwo(&xs);
+    ordered(1, 2);
 }
