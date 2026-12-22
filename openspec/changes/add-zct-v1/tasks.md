@@ -32,7 +32,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [x] 3.9 Add diagnostics: the Zig format, the known-facts note, the counterexample note, fix hints, unsupported-construct errors that name the way around, trust notes and the summary line; verify the diagnostics spec scenarios as cases with exact expected output (the weakened-facts scenario and the loop-invariant hint move to 4.1, the unwrap hint to 4.3, and the summary fields and trust notes to the tasks that supply them; see design D5)
 - [x] 3.10 Add `examples/bugs/` pairs for overflow in an average, division by a value that can be zero, and slicing past the end; verify each buggy file fails at its seeded line, each twin passes, and both compile with `zig test`
 - [x] 3.11 Add the benchmark generator and `zig build bench` with ReleaseFast, per-phase timing and the one-second budget, with a `-Dbudget-ms` option for testing; verify it passes on klap1-mac and fails with `-Dbudget-ms=1`
-- [ ] 3.12 Add the sample consumer project in `examples/consumer/` depending on zct by path, with `zig build check` and an install step that depends on it; verify `zig build check` and `zig build` fail with a seeded bug and pass without it
+- [x] 3.12 Add the sample consumer project in `examples/consumer/` depending on zct by path, with `zig build check` and an install step that depends on it; verify `zig build check` and `zig build` fail with a seeded bug and pass without it
 - [ ] 3.13 Write the README: the syntax, `zct check`, the consumer setup and the soundness gaps known so far; verify its example is a `tests/cases/` file that passes
 
 ## 4. M3: Loops, data, pointers and allocators
@@ -59,7 +59,7 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [ ] 5.4 Add induction through recursive ghost calls under `decreases`; verify `countTwo` is proven and a non-decreasing recursive ghost call fails
 - [ ] 5.5 Add lemmas and spec functions, with totality and side-effect checks; verify the spec-function scenarios and that lemmas are checked
 - [ ] 5.6 Make every law in `tests/` and `examples/` called from a `test` block; verify `zig build test` runs them
-- [ ] 5.7 Add the laws digest per design D9, `zct laws` and `--expect-digest`; verify every laws-digest spec scenario, including `zig fmt` and path-order stability, and the digest in the summary line (from 3.9)
+- [ ] 5.7 Add the laws digest per design D9, `zct laws` and `--expect-digest`, and pass `--expect-digest laws.digest` in `examples/consumer`; verify every laws-digest spec scenario, including `zig fmt` and path-order stability, the digest in the summary line (from 3.9), and the cli spec's consumer scenario with the digest (from 3.12)
 - [ ] 5.8 Add the use-counting pass: resources from the table and the `deinit` convention, moves, and `defer` and `errdefer` paths; verify the leak, error-path leak, container, user type, double free, use after free and copy-then-deinit scenarios
 - [ ] 5.9 Infer parameter ownership and returned ownership, solving recursive functions together, and count unchecked and `trusted` callees as ownership gaps; verify the callee-frees and returned-allocation scenarios and the summary count, with a trust note per ownership gap and the full "Summary of a run" scenario (from 3.9)
 - [ ] 5.10 Keep facts about other memory across writes through unique allocations; verify the fresh-buffer scenario

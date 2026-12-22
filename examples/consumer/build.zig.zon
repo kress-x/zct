@@ -1,0 +1,16 @@
+.{
+    .name = .consumer,
+    .version = "0.0.0",
+    // Zig ties the fingerprint to the package name; suggested by `zig build`.
+    .fingerprint = 0x705b372716585b66,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // A project outside this repository names a URL and hash instead.
+        .zct = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

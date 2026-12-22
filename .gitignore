@@ -1,2 +1,4 @@
-/zig-out/
-/.zig-cache/
+# Unanchored, so the sample project's folders are ignored too.
+zig-out/
+.zig-cache/
+zig-pkg/

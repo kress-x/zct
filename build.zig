@@ -78,12 +78,13 @@ pub fn build(b: *std.Build) void {
     run_bench.step.dependOn(&update_generated.step);
     run_bench.addArg(b.fmt("{d}", .{budget_ms}));
     run_bench.addFileArg(b.path("bench/generated.zig"));
-    run_bench.addDirectoryArg(b.path("examples"));
     b.step("bench", "Time zct on the generated benchmark file and examples/, failing at the budget").dependOn(&run_bench.step);
 
-    // Each file is its own test root, as `zig test <file>` would compile it.
-    // probes/ stays out: some probes fail on purpose. Zig caches what build()
-    // configures, so each directory read is declared, or a new file goes unseen.
+    // Each file is its own test root, as `zig test <file>` would compile it,
+    // and each file in examples/ is also benchmark input. probes/ stays out:
+    // some probes fail on purpose. So do the folders Zig writes, such as
+    // examples/consumer/.zig-cache. Zig caches what build() configures, so
+    // each directory read is declared, or a new file goes unseen.
     for ([_][]const u8{ "tests", "examples", "bench" }) |dir_name| {
         var dir = b.root.openDir(b.graph.io, dir_name, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -94,21 +95,36 @@ pub fn build(b: *std.Build) void {
         };
         b.dependOnDirectoryContents(b.path(dir_name));
         defer dir.close(b.graph.io);
-        var walker = dir.walk(b.allocator) catch @panic("OOM");
+        var walker = dir.walkSelectively(b.allocator) catch @panic("OOM");
         defer walker.deinit();
         while (walker.next(b.graph.io) catch |err| std.process.fatal("cannot read {s}/: {t}", .{ dir_name, err })) |entry| {
-            if (entry.kind == .directory) b.dependOnDirectoryContents(b.path(b.pathJoin(&.{ dir_name, entry.path })));
+            const path = b.pathJoin(&.{ dir_name, entry.path });
+            if (entry.kind == .directory) {
+                if (isZigOutput(entry.basename)) continue;
+                b.dependOnDirectoryContents(b.path(path));
+                walker.enter(b.graph.io, entry) catch |err| std.process.fatal("cannot open {s}/: {t}", .{ path, err });
+                continue;
+            }
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
             const file_test = b.addTest(.{
                 .name = std.fs.path.stem(b.dupe(entry.basename)),
                 .root_module = b.createModule(.{
-                    .root_source_file = b.path(b.pathJoin(&.{ dir_name, entry.path })),
+                    .root_source_file = b.path(path),
                     .target = target,
                     .optimize = optimize,
                     .imports = &.{.{ .name = "zct", .module = lib }},
                 }),
             });
             test_step.dependOn(&b.addRunArtifact(file_test).step);
+            if (std.mem.eql(u8, dir_name, "examples")) run_bench.addFileArg(b.path(path));
         }
     }
+}
+
+/// The folders Zig writes next to a build.zig, such as a sample project's.
+fn isZigOutput(name: []const u8) bool {
+    for ([_][]const u8{ ".zig-cache", "zig-out", "zig-pkg" }) |output| {
+        if (std.mem.eql(u8, name, output)) return true;
+    }
+    return false;
 }
