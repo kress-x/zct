@@ -443,6 +443,10 @@ What checking zct's own source and Zig's library asked for (Claude's calls, made
 - Values in the core share their parts, so a value that 32 lines of Zig compute can be billions of parts long as a tree. Comparing, reading as a linear form and naming the shape of a value now happen once per shared part. A note prints a value of more than 64 parts down to 4 levels, with `...` for the rest.
 - A `switch` with 4 or more ranges tests each range once, as one condition. Two tests for each made the paths double per range.
 - Zig 0.17.1's library is the stress test: zct reads each of its 848 files with `//@ check` on top. At first 3 crashed it, 5 ran for over a minute and 1 gave an internal error. Now none does, and the slowest file takes 2.3 s in a build with safety checks. [`tests/cases/long_code.zig`](../../../tests/cases/long_code.zig) keeps the kinds of code that hung.
+- A `const` that names a test, as `const ok = i < xs.len;` does, splits the paths while the function has few, so `if (ok) xs[i]` knows what the test showed.
+- Once a function has many paths, the paths of a `return` of an optional stay apart, because its postcondition says nothing of a `null`. They merged before, which gave false errors.
+- Inside the prong of a `switch`, the core knows which variant the value has, so a second `switch` on the same value takes the same prong.
+- Mutants: 54 mutants of what tasks 4.14 to 4.19 added; 20 failed a test at first, and the cases added since kill the other 34. None is kept.
 
 defer and errdefer (Claude's calls, made in task 4.11):
 

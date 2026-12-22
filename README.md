@@ -6,7 +6,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 ## Status
 
-zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 15,000 lines in 2 seconds. Of its 669 functions there, 374 pass without any annotation, though they rest on about 1,500 calls and 380 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
+zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 16,000 lines in 2 seconds. Of its 695 functions there, 392 pass without any annotation, though they rest on about 1,500 calls and 390 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
 
 Laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until ownership lands, zct finds no leak, double free or use after free.
 

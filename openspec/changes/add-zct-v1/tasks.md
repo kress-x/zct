@@ -65,7 +65,7 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
   - string and array literals, `undefined`, arrays as slices, writes to array items and `for (xs) |*x|`; 223 of 586 functions have no error
   - constants and variables of a file or type, `comptime` parameters, and paths that merge past 200 statements; 266 of 609 functions have no error
   - operations on opaque values as counted assumptions, preconditions zct cannot state, destructuring, saturating and bitwise operators, writes through pointer fields and captures, types declared in a body, labeled `switch`, and more built-ins; 362 of 645 functions have no error, with 1456 unchecked calls and 378 unchecked operations; 17 errors left are about constructs, no kind more than 3 times, so this task ends here
-- [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget
+- [x] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget (392 of 695 functions have no error, with 1537 unchecked calls and 391 unchecked operations, in 2.1 s; one real bug found, in `src/main.zig`; the 303 left lack a precondition, an `ensures` or an invariant, and 18 of their errors are unsupported constructs)
 
 ## 5. M4: Laws, proofs and ownership
 
