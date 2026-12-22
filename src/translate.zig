@@ -1710,7 +1710,31 @@ const Statement = struct { node: Node.Index, source: *const Source };
 /// Statements left to translate: those of a block, then those after it.
 /// A frame with `back` is the end of a loop's iteration: when its
 /// statements run out, the loop goes round again. Provisional name.
-const Frame = struct { statements: []const Statement, next: ?*const Frame, back: ?Back = null };
+const Frame = struct {
+    statements: []const Statement,
+    next: ?*const Frame,
+    back: ?Back = null,
+    /// The `defer` or `errdefer` whose block ends here, which a path that
+    /// leaves the block early runs too. A `defer`'s frame holds its
+    /// expression, which runs where the block ends.
+    deferred: ?Deferred = null,
+    /// How the function returns when the statements run out: they are the
+    /// deferred code of a path that leaves it.
+    exit: ?*const Exit = null,
+};
+
+/// The expression of a `defer`, or of an `errdefer` if `errors`.
+/// Provisional name.
+const Deferred = struct { statement: Statement, errors: bool };
+
+/// How a path leaves the function once its deferred code has run: with
+/// the value of a function that returns no error union, with the success
+/// value of one that does, or with an error. Provisional name.
+const Exit = union(enum) { value: Returned, ok: Returned, err: Operand };
+
+/// The `return` at `token`, or the end of the body, and the value it
+/// returns, if any, with the expression it comes from. Provisional name.
+const Returned = struct { token: Ast.TokenIndex, result: ?struct { node: Node.Index, value: Value } = null };
 
 /// The way back to the head of `loop`. Provisional name.
 const Back = struct { loop: *const Loop, via: Via };
@@ -2857,14 +2881,68 @@ const Translation = struct {
         var frame = start;
         while (true) {
             if (frame.statements.len == 0) {
+                if (frame.exit) |e| return t.close(mark, try t.leave(e.*));
                 if (frame.back) |back| return t.close(mark, try t.backEdge(back.loop, back.via));
                 const next = frame.next orelse return t.close(mark, try t.fallOff());
                 frame = next.*;
                 continue;
             }
-            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back });
+            // The rest of a `defer`'s frame is not deferred again.
+            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back, .exit = frame.exit });
             if (try t.statement(frame.statements[0], rest)) |term| return t.close(mark, term);
             frame = rest.*;
+        }
+    }
+
+    /// The deferred code that a path leaving the blocks of `from` runs,
+    /// innermost first: each `defer`'s, and each `errdefer`'s too if
+    /// `errors`. A path that goes back to the head of the loop `until`, or
+    /// leaves it, leaves the blocks inside its body only; with no loop, it
+    /// leaves the function.
+    fn deferredCode(t: *Translation, from: *const Frame, errors: bool, until: ?*const Loop) Allocator.Error![]const Statement {
+        var code: std.ArrayList(Statement) = .empty;
+        var f: ?*const Frame = from;
+        while (f) |frame| {
+            if (frame.deferred) |d| if (errors or !d.errors) try code.append(t.c.arena, d.statement);
+            if (frame.back) |back| {
+                if (back.loop == until) break;
+                f = back.loop.rest;
+            } else f = frame.next;
+        }
+        return code.items;
+    }
+
+    /// The path that leaves the function as `e` from the statement before
+    /// `rest`: it runs the deferred code of the blocks it leaves, and of
+    /// each `errdefer` there too if `errors`, and returns. What that code
+    /// assigns stays on the path.
+    fn exitAfter(t: *Translation, rest: *const Frame, errors: bool, e: Exit) Error!Term {
+        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const exit = try t.c.arena.create(Exit);
+        exit.* = e;
+        const term = try t.sequence(.{ .statements = try t.deferredCode(rest, errors, null), .next = null, .exit = exit });
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, locals);
+        return term;
+    }
+
+    /// The function's result where the path `e` leaves it, once its
+    /// deferred code has run, which comes before the postcondition.
+    fn leave(t: *Translation, e: Exit) Error!Term {
+        const source = t.source;
+        defer t.source = source;
+        t.source = t.real;
+        switch (e) {
+            .err => |operand| return t.okReturnOf("err", try t.ref(operand)),
+            .value, .ok => |r| {
+                const result = r.result orelse {
+                    try t.postconditions(r.token, null);
+                    return if (e == .ok) t.okReturn(try t.unit()) else t.unit();
+                };
+                try t.postconditions(r.token, .{ .value = result.value, .text = try operandText(t.file.arena, t.real.tree, result.node) });
+                if (e == .value) return t.ref(result.value.operand);
+                return t.okReturn(try t.refineValue(result.node, result.value, t.return_type.error_union.payload.*));
+            },
         }
     }
 
@@ -2943,15 +3021,30 @@ const Translation = struct {
             .@"return" => {
                 const token = tree.nodeMainToken(node);
                 if (ghost) return t.failAt(token, "ghost code cannot return", .{});
-                if (t.return_type == .error_union) return try t.errorReturn(node);
+                if (t.return_type == .error_union) return try t.errorReturn(node, rest);
                 const operand = tree.nodeData(node).opt_node.unwrap() orelse {
                     if (t.return_type != .void) return t.unsupported(node);
-                    try t.postconditions(token, null);
-                    return try t.unit();
+                    return try t.exitAfter(rest, false, .{ .value = .{ .token = token } });
                 };
                 const value = try t.expressionAs(operand, t.return_type, .{ .@"return" = token });
-                try t.postconditions(token, .{ .value = value, .text = try operandText(t.file.arena, tree, operand) });
-                return try t.ref(value.operand);
+                return try t.exitAfter(rest, false, .{ .value = .{ .token = token, .result = .{ .node = operand, .value = value } } });
+            },
+            .@"defer", .@"errdefer" => {
+                const token = tree.nodeMainToken(node);
+                if (ghost) return t.unsupportedAt(token, "'{s}' in ghost code", .{tree.tokenSlice(token)});
+                const errors = tag == .@"errdefer";
+                const expr = tree.nodeData(node).node;
+                // The block's statements after this one, then the deferred
+                // code where the block ends: a `defer`'s only, since the
+                // block ends without an error.
+                const tail = try t.framePointer(.{
+                    .statements = if (errors) &.{} else try t.one(expr),
+                    .next = rest.next,
+                    .back = rest.back,
+                    .deferred = .{ .statement = .{ .node = expr, .source = s.source }, .errors = errors },
+                    .exit = rest.exit,
+                });
+                return try t.sequence(.{ .statements = rest.statements, .next = tail });
             },
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const decl = tree.fullVarDecl(node).?;
@@ -3078,12 +3171,13 @@ const Translation = struct {
                 const opt_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
                 if (opt_rhs.unwrap()) |rhs| return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
                 const target = try t.targetLoop(rest, opt_label.unwrap(), node);
-                if (tag == .@"break") return try t.sequence(target.rest.*);
-                return try t.sequence(.{
+                const code = try t.deferredCode(rest, false, target);
+                if (tag == .@"break") return try t.sequence(.{ .statements = code, .next = target.rest });
+                return try t.sequence(.{ .statements = code, .next = try t.framePointer(.{
                     .statements = target.cont,
                     .next = null,
                     .back = .{ .loop = target, .via = .{ .offset = t.offset(token), .kind = .@"continue" } },
-                });
+                }) });
             },
             else => return t.unsupported(node),
         }
@@ -4235,7 +4329,7 @@ const Translation = struct {
                 if (t.source.ghost) return t.failAt(main, "ghost code cannot return", .{});
                 if (t.return_type != .error_union) return t.unsupportedAt(main, "'try' in a function returning '{s}'", .{t.return_type.name()});
                 const level = try t.bind(.branch, .many, "_", undefined);
-                const body = try t.okReturnOf("err", try t.ref(.{ .level = level }));
+                const body = try t.exitAfter(rest, true, .{ .err = .{ .level = level } });
                 t.pop();
                 break :failed body;
             },
@@ -4289,7 +4383,7 @@ const Translation = struct {
     /// `return`, or `return operand`, the statement `node`, in a function
     /// that returns an error union: an error, the payload type, which Zig
     /// wraps, or an error union. The postcondition holds of the payload.
-    fn errorReturn(t: *Translation, node: Node.Index) Error!Term {
+    fn errorReturn(t: *Translation, node: Node.Index, rest: *const Frame) Error!Term {
         const tree = t.source.tree;
         const token = tree.nodeMainToken(node);
         const ty = t.return_type;
@@ -4297,8 +4391,7 @@ const Translation = struct {
         const mode: Mode = .{ .@"return" = token };
         const operand = tree.nodeData(node).opt_node.unwrap() orelse {
             if (payload_ty != .void) return t.unsupported(node);
-            try t.postconditions(token, null);
-            return t.okReturn(try t.unit());
+            return t.exitAfter(rest, false, .{ .ok = .{ .token = token } });
         };
         const source = try operandText(t.file.arena, tree, operand);
         const unwraps: ?CallValue = switch (tree.nodeTag(operand)) {
@@ -4311,18 +4404,17 @@ const Translation = struct {
             else => if (isNull(tree, operand)) try t.expressionAs(operand, payload_ty, mode) else try t.expression(operand),
         };
         switch (value.ty) {
-            .error_set => return t.okReturnOf("err", try t.ref(value.operand)),
+            .error_set => return t.exitAfter(rest, true, .{ .err = value.operand }),
             .error_union => {
                 if (!value.coerces(ty)) return t.mismatchAs(operand, value.ty, ty, mode);
                 const err_level = try t.bind(.branch, .many, "_", undefined);
-                const err = try t.okReturnOf("err", try t.ref(.{ .level = err_level }));
+                const err = try t.exitAfter(rest, true, .{ .err = .{ .level = err_level } });
                 t.pop();
                 const level = try t.bind(.branch, .many, try std.fmt.allocPrint(t.file.arena, "(try {s})", .{source}), undefined);
                 const inner = t.binders.items.len;
                 const payload = try t.unpack(try t.ref(.{ .level = level }), payload_ty);
                 if (unwraps) |c| try t.assumeEnsures(c.post, c.scope, payload, t.offset(token));
-                try t.postconditions(token, .{ .value = payload, .text = source });
-                const ok = try t.close(inner, try t.okReturn(try t.refineValue(operand, payload, payload_ty)));
+                const ok = try t.close(inner, try t.exitAfter(rest, false, .{ .ok = .{ .token = token, .result = .{ .node = operand, .value = payload } } }));
                 t.pop();
                 const branches = try t.c.arena.dupe(core.Branch, &.{
                     .{ .name = "err", .binder = "_", .body = err },
@@ -4333,8 +4425,7 @@ const Translation = struct {
             else => {
                 if (!value.coerces(payload_ty)) return t.mismatchAs(operand, value.ty, ty, mode);
                 const payload: Value = .{ .operand = value.operand, .ty = payload_ty, .payload = value.payload };
-                try t.postconditions(token, .{ .value = payload, .text = source });
-                return t.okReturn(try t.refineValue(operand, payload, payload_ty));
+                return t.exitAfter(rest, false, .{ .ok = .{ .token = token, .result = .{ .node = operand, .value = payload } } });
             },
         }
     }
