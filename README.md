@@ -6,7 +6,9 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 ## Status
 
-zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals, error unions, structs, tagged unions, pointers, generic functions, `@min` and `@max`, and the parts of the standard library in its contract table, allocators and `ArrayList` included, and `defer` and `errdefer`. Laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
+zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 15,000 lines in 2 seconds. Of its 669 functions there, 374 pass without any annotation, though they rest on about 1,500 calls and 380 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
+
+Laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until ownership lands, zct finds no leak, double free or use after free.
 
 ## Example
 
@@ -52,8 +54,8 @@ This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test
 A function is checked when its file starts with `//@ check`, or when an annotation other than `trusted` comes before it. An annotation is a `//@` line before the function that starts with one of these words:
 
 - `//@ check`: check this function. As the first line of a file, it checks every function in the file.
-- `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. A function may have several `ensures` lines.
-- `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet. The summary line counts trusted functions.
+- `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. For a function that returns `E!T` or `?T`, `r` is the `T`, so `P` says nothing about an error or `null`. A function may have several `ensures` lines.
+- `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet, or an `extern fn`, which has no body. The summary line counts trusted functions.
 - `//@ decreases m`: the measure of a recursive function, an integer expression of its parameters. At each recursive call, including one through other functions that call back, `m` must be at least zero and the callee's measure must be smaller than `m`. A recursive function without one is still checked, but zct does not prove that it ends.
 - `law`, `lemma` and `spec` are reserved for laws and proofs. zct reports them as unsupported for now.
 
@@ -64,7 +66,7 @@ In a checked function:
 - The `assert` calls at the start of the body are the precondition. The body may rely on them, and every checked caller must prove them.
 - A later `assert` is a claim. zct proves it from what it knows at that point, and it is a fact after it.
 - A `comptime assert` is a fact, since the compiler checks it.
-- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, `unreachable` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
+- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, `unreachable` and `@panic` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
 
 Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if` and `//@ switch`. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
 
@@ -118,6 +120,9 @@ Its `build.zig` adds a `check` step, and makes installing wait for it:
 
 A passing run proves less than it seems in these cases:
 
+- zct does not see a read of `undefined` memory: such a value counts as any value of its type.
+- An operation on a value whose type zct cannot read, such as a field of an untagged union or arithmetic on a `c_long`, is assumed not to trap. The summary line counts these places as unchecked operations, and a note names each such type.
+- A leading `assert` that zct cannot state, such as `assert(isAscii(c))`, is no condition that callers must prove. The summary line counts each call of such a function as an unchecked call, and a note names the function. The same holds for the asserts inside the standard library's functions.
 - zct assumes that `trusted` functions meet their contracts.
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()`, calls through an alias such as `const fetch = get;` and paths of more than two names such as `mod.Type.f(...)`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
@@ -131,20 +136,25 @@ A passing run proves less than it seems in these cases:
 
 zct tracks what slices and pointers point at, by type. A write through a slice or pointer, or a call that may write through a mutable slice or pointer argument, forgets what zct knew about every value of a type the write may reach: the same type, `const` aside, a type that contains it, or one it contains. Lengths survive, and so does an integer just written. Values of types that cannot overlap never share memory, which holds while `@ptrCast` is unsupported. A local whose address a call took may change at any such write, for the rest of the function. A loop that may write forgets all of this at its start, judged from its tokens, and so does an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or` that writes. Once ownership lands (task 5.10), a write through a unique buffer will keep facts about other memory.
 
-These constructs are `unsupported construct` errors for now: labeled blocks, `defer` and `errdefer` in ghost code, `@as`, bitwise operators such as `&`, calls of a function whose return type zct could only tell by running comptime code, such as `Pair(u8)`, and calls into the standard library outside its contract table. The table, [`src/std_table.zig`](src/std_table.zig), holds `std.math.maxInt`, `std.math.minInt`, `std.mem.eql`, `std.mem.indexOfScalar`, `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList` for now, and only through a `std` imported at the top of the file, not inside a container. The facts it gives the index `std.mem.indexOfScalar` finds hold after `if`, `orelse return` and `.?`, but not after an `orelse` with a value, as in `orelse 0`, which leaves only the type's range. An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+A checked function that uses one of these gets an `unsupported construct` error:
 
-Optionals and error unions have limits for now: `try`, and a `catch` or `orelse` that returns, breaks or runs a block, work only at the top of a statement, not inside a larger expression. zct does not know which error a value holds or when a callee fails, so `switch` on an error is unsupported and `catch unreachable` is always an error. A caller learns a callee's `ensures` only where it unwraps or returns the call directly. `if (x) |v| else |e|`, `while (x) |v|` and pointer captures `|*v|` are unsupported.
+- `inline` loops, `comptime` blocks, `@typeInfo`, `@field` and other compile-time reflection
+- `@ptrCast`, `@bitCast`, `asm`, and an index into a many-item pointer `[*]T`
+- float literals, and comparisons of floats
+- a capture by pointer in a `switch`, `|*v|`, a capture of the tag, `|v, tag|`, and an assignment to a union's field
+- a `for` over unbounded ranges only, such as `for (0..) |i|`
+- an `@import` inside a function, a `noalias` parameter, and a struct literal of `std.ArrayList`
+- in ghost code: calls, loops and `defer`
 
-Structs and tagged unions have limits for now. Reading a union's field claims that it is the active one, which a `switch`, a capture or a test such as `if (u == .circle)` proves. Assigning a union's field, method calls on the file's own types such as `q.get()`, `==` between two unions, `packed` and `extern` types, `@This()`, declarations such as `Shape.none`, `@intFromEnum`, and captures on `else`, of the tag or by pointer are unsupported, and a contract cannot read a field. zct forgets a struct literal's optional and union fields, so `p.label.?` needs a test even right after `.label = 3`.
+What to write instead when zct cannot prove something true:
 
-Pointers have limits for now. `&` works only on a local, as a direct argument of a call for a pointer parameter, outside an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or`; `&xs[i]`, `&s.f` and `const p = &x` are unsupported. So are pointer captures `|*v|`, many-item pointers `[*]T`, indexing through a `*[n]T` or passing one for a `[]T`, `==` between pointers, assigning a field through a pointer field as in `o.q.a = v`, a type that reaches itself through a pointer, such as a list node with `next: ?*Node`, and global `var`s. A leading `assert` that reads through a pointer is not part of the precondition: callers need not prove it, and only its runtime check guards the body.
+- **After a loop**, zct knows of a local that the loop assigns only its type's range, the loop's `invariant`s and that the loop's condition is false. An unsigned local that the loop only adds to is also at least what it was before. For anything more, write an `//@ invariant`.
+- **After a call of a standard library function**, zct knows only the result's type, unless its contract table, [`src/std_table.zig`](src/std_table.zig), has the function. The table holds `std.mem.eql`, `std.mem.indexOfScalar`, `std.math.maxInt`, `std.math.minInt`, and the usual methods of `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList`. It does not know that `append` makes a list longer. To say more, wrap the call in a `//@ trusted` function with an `ensures`.
+- **After a write to memory**, zct keeps what it knew only about values that the write cannot reach, as the paragraph above says. Copy a value into a `const` before the write to keep it.
+- **In a long function**, past 200 statements counted once per path, zct merges the paths after an `if` or `switch`. Of a local that the paths assign, it then knows only the type. Move part of the function into another one, or assert what you need after the merge.
+- **`catch unreachable`** is always an error, since zct does not know when a callee fails. Errors have no identity: a `switch` on one takes every prong.
+- **`xs.len + 1`** may overflow as far as zct knows, since a slice of zero-sized items can be that long. Write `i < xs.len` instead of `i + 1 < xs.len + 1`.
+- **`@divTrunc` and `@rem` of signed integers**, and `@divFloor` and `@mod` by anything but a positive literal, give any value of the type.
+- **A slice of a literal**, such as `"abc"`, has a known length, but its items are any bytes. A sentinel slice `[:0]const u8` counts as a plain slice, so `s[s.len]` is an error.
 
-Allocators and `ArrayList` have limits for now. zct knows that `gpa.alloc(u8, n)` gives `n` items and `gpa.dupe(u8, s)` as many as `s`, but not yet who must free what (task 5.8). A method that takes its receiver by pointer, such as `list.append(gpa, x)`, `list.deinit(gpa)` or `arena.allocator()`, may change it, so zct forgets what it knew about the receiver, even that `append` made the list longer: test `list.items.len` before indexing. `.empty` says nothing about the list either. The receiver must be a local or a parameter, not a field such as `h.list`, and not a pointer when the method takes a value, as `p.alloc(...)` does for `p: *Allocator`. A call that takes its receiver by pointer is unsupported inside an expression that branches, such as `if (c) a.allocator() else gpa`. An `ArrayList` literal, `std.heap.page_allocator` and the methods the table does not declare, such as `ensureTotalCapacity`, are unsupported.
-
-Generic functions have limits for now. zct checks one once for each list of types that checked code calls it with, and stops with an error at 32 instances of one function. Error unions with the same payload share an instance, since zct does not track error sets, and so do `u64` and `usize`. A `comptime` parameter that is not a type, a `noalias` parameter, and an address such as `&x` passed for an `anytype` parameter are unsupported, and so is `@TypeOf` of anything but a parameter. An error in an instance repeats once per instance that has it, and its note names only the call that made the instance, not the calls that led there.
-
-Loops have limits for now. A local that a loop assigns keeps only its type's range, the loop's invariants and, in the body, the loop's condition: after `var i: usize = 1;` the loop does not know that `i >= 1` unless an `//@ invariant i >= 1` says so. A slice's length may be any `usize`, so zct reports `xs.len + 1` as a possible overflow, though no slice of bytes is that long. `inline` loops, loops in ghost code, a `for` over unbounded ranges only, such as `for (0..) |i|`, and a loop used as a value, with a `break` that gives one, are unsupported, and so are `while (x) |v|` and pointer captures, as above.
-
-Imports have limits for now. An `@import` counts only as a `const` at the top of a file. A call through an import that zct cannot resolve takes its result's type from where it stands: as the value of a `const` with a type, of a `return` or of `_ =`, or as a statement. As an operand, under `try` or as the value of a `const` without a type, it is unsupported. Through an import that zct resolves, the other file's struct, enum and union types and its generic functions are unsupported, and a constant in its contracts must have a literal value.
-
-An error can repeat. zct takes a failed `assert` or arithmetic claim as a fact after it, but not a failed index, slice or `.?` claim, so each later use that needs the same claim fails again, as when `xs[i]` is read twice. Errors can also follow from values that only the first mistake allows, such as an overflow of `i + 1` when `i` indexed past the end.
+zct checks a generic function once for each list of types that checked code calls it with, and stops with an error at 32 instances of one function. An error in an instance repeats once per instance that has it, and its note names only the call that made the instance.

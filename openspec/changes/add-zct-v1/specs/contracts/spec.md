@@ -29,7 +29,7 @@ At every call to a checked function that zct sees in checked code, zct SHALL pro
 - **THEN** zct reports at the call that it cannot prove `xs.len < xs.len`
 
 ### Requirement: Postconditions
-`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value. Callers SHALL get `P` as a fact after the call. Each call SHALL give a new value: zct SHALL NOT assume that two calls with the same arguments return the same value, since a Zig function may read memory that changed between them.
+`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value, and for `?T` or `E!?T` the payload, so `P` says nothing about a `null`. Callers SHALL get `P` as a fact after the call. Each call SHALL give a new value, since a Zig function may read memory that changed.
 
 #### Scenario: Return that breaks the postcondition
 - **WHEN** a function with `//@ ensures |r| r <= xs.len` returns `xs.len + 1` on some path
@@ -38,6 +38,10 @@ At every call to a checked function that zct sees in checked code, zct SHALL pro
 #### Scenario: Caller uses the postcondition
 - **WHEN** checked code sets `const n = count(xs, v);`, proves `n > 0` and indexes `xs[n - 1]`, and `count` ensures `r <= xs.len`
 - **THEN** zct proves the index in bounds
+
+#### Scenario: Postcondition of an optional
+- **WHEN** `find` has `//@ ensures |i| i < xs.len` and returns `?usize`, and checked code reads `xs[i]` in `if (find(xs)) |i|`
+- **THEN** zct proves the index in bounds, and `return null` in `find` claims nothing
 
 #### Scenario: Two calls are two values
 - **WHEN** checked code calls `f(xs)` twice, writes `xs[0]` between the calls, and asserts that the results are equal
@@ -69,7 +73,7 @@ A `comptime assert(c)` SHALL be taken as a fact, because the Zig compiler proves
 - **THEN** zct reports an error at the `decreases` line
 
 ### Requirement: Trusted functions
-`//@ trusted` before a function SHALL make zct assume its contract and skip its body. The summary SHALL list every trusted function by name.
+`//@ trusted` before a function SHALL make zct assume its contract and skip its body. The summary SHALL list every trusted function by name. A function without a body, such as an `extern fn`, SHALL be unchecked unless it is `trusted`, and an annotation other than `trusted` on it alone SHALL be an error.
 
 #### Scenario: Trusted wrapper
 - **WHEN** a `trusted` function with an `ensures` line wraps a call zct cannot translate
@@ -120,7 +124,11 @@ Each `+`, `-`, `*`, unary `-`, and compound assignment such as `+=` in checked c
 - **THEN** zct reports that it cannot prove `1 <= xs.len`
 
 ### Requirement: Optional unwrap and unreachable obligations
-`opt.?` SHALL create the obligation that `opt` is not null. `unreachable` SHALL create the obligation that its path is impossible.
+`opt.?` SHALL create the obligation that `opt` is not null. `unreachable`, `@panic` and `std.debug.panic` SHALL create the obligation that their path is impossible. A call of any other function that returns `noreturn` SHALL end its path without one.
+
+#### Scenario: Code after a call that never returns
+- **WHEN** a checked function calls `std.process.exit(1)` if `i >= xs.len`, and then reads `xs[i]`
+- **THEN** zct proves the index in bounds
 
 #### Scenario: Unchecked unwrap
 - **WHEN** a checked function unwraps the result of `std.mem.indexOfScalar` with `.?` without testing it

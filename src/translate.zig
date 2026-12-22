@@ -1148,7 +1148,7 @@ const File = struct {
         var buffer: [2]Node.Index = undefined;
         for (tree.blockStatements(&buffer, body).?) |statement| {
             if (!try f.ghostAsserts(arena, tree.firstToken(statement), &pre, &ghost)) break;
-            const cond = f.assertCondition(tree, statement) orelse break;
+            const cond = try f.assertCondition(tree, statement) orelse break;
             try pre.append(arena, .{ .tree = tree, .base = 0, .node = cond, .unit = f.foreign });
             try asserts.append(arena, statement);
         } else {
@@ -1168,7 +1168,7 @@ const File = struct {
             const ok = if (block.text) |text| ok: {
                 var buffer: [2]Node.Index = undefined;
                 for (text.tree.blockStatements(&buffer, text.node).?) |statement| {
-                    const cond = f.assertCondition(text.tree, statement) orelse break :ok false;
+                    const cond = try f.assertCondition(text.tree, statement) orelse break :ok false;
                     try pre.append(arena, .{ .tree = text.tree, .base = text.base, .node = cond, .unit = f.foreign });
                 }
                 break :ok true;
@@ -1185,24 +1185,22 @@ const File = struct {
 
     /// The condition of the statement `node` of `tree`, if it is a call of
     /// `assert`.
-    fn assertCondition(f: File, tree: Ast, node: Node.Index) ?Node.Index {
+    fn assertCondition(f: File, tree: Ast, node: Node.Index) Allocator.Error!?Node.Index {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse return null;
-        if (call.ast.params.len != 1 or !f.isAssert(tree, call.ast.fn_expr)) return null;
+        if (call.ast.params.len != 1 or !try f.isAssert(tree, call.ast.fn_expr)) return null;
         return call.ast.params[0];
     }
 
-    /// Whether the callee `node` of `tree` is `std.debug.assert`, where the
-    /// file declares `const std = @import("std");`, or `assert`, where it
-    /// also declares `const assert = std.debug.assert;`. Zig lets no local
-    /// shadow either.
-    fn isAssert(f: File, tree: Ast, node: Node.Index) bool {
-        if (!f.declares("std", "@import(\"std\")")) return false;
-        return switch (tree.nodeTag(node)) {
-            .field_access => std.mem.eql(u8, nodeText(tree, node), "std.debug.assert"),
-            .identifier => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "assert") and f.declares("assert", "std.debug.assert"),
-            else => false,
-        };
+    /// Whether the callee `node` of `tree` is `std.debug.assert`, by any
+    /// name that a `const` at the top of the file gives it (`stdPath`).
+    fn isAssert(f: File, tree: Ast, node: Node.Index) Allocator.Error!bool {
+        switch (tree.nodeTag(node)) {
+            .field_access, .identifier => {},
+            else => return false,
+        }
+        const path = try f.stdCallee(f.arena, tree, tree.lastToken(node), &.{}) orelse return false;
+        return path.len == 2 and std.mem.eql(u8, path[0], "debug") and std.mem.eql(u8, path[1], "assert");
     }
 
     /// The function in the std table that a call calls whose callee's last
@@ -1227,25 +1225,24 @@ const File = struct {
 
     /// The path under `std` that the names `names` stand for, as `mem.eql`
     /// for `std.mem.eql` where the file declares `const std =
-    /// @import("std");`, or for `mem.eql` after `const mem = std.mem;` at
-    /// the top of the file or of `container`, if they stand for one.
+    /// @import("std");`, or for `mem.eql` after `const mem = std.mem;` or
+    /// `const mem = @import("std").mem;` at the top of the file or of
+    /// `container`, if they stand for one.
     fn stdPath(f: File, arena: Allocator, names: []const []const u8, container: []const Node.Index) Allocator.Error!?[]const []const u8 {
         var path = names;
         // An alias may name another, but not without end.
         for (0..8) |_| {
-            if (std.mem.eql(u8, path[0], "std")) {
-                if (!f.declares("std", "@import(\"std\")")) return null;
-                return path[1..];
-            }
             const target = try f.alias(arena, path[0], container) orelse return null;
             path = try std.mem.concat(arena, []const u8, &.{ target, path[1..] });
+            if (std.mem.eql(u8, path[0], std_import)) return path[1..];
         }
         return null;
     }
 
     /// The names that the `const` called `name` at the top of `container`
     /// or of the file is an alias of, as `std` and `mem` for
-    /// `const mem = std.mem;`, if it is one.
+    /// `const mem = std.mem;`, if it is one. An import of the standard
+    /// library counts as the name `std_import`.
     fn alias(f: File, arena: Allocator, name: []const u8, container: []const Node.Index) Allocator.Error!?[]const []const u8 {
         const tree = f.tree;
         for ([_][]const Node.Index{ container, tree.rootDecls() }) |members| {
@@ -1254,21 +1251,16 @@ const File = struct {
                 if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
                 if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
                 const init = decl.ast.init_node.unwrap() orelse return null;
-                return dottedNames(arena, tree, tree.firstToken(init), tree.lastToken(init));
+                const first = tree.firstToken(init);
+                const last = tree.lastToken(init);
+                if (first + 3 > last or !std.mem.eql(u8, tree.tokenSlice(first), "@import") or !std.mem.eql(u8, tree.tokenSlice(first + 2), "\"std\"")) return dottedNames(arena, tree, first, last);
+                if (first + 3 == last) return try arena.dupe([]const u8, &.{std_import});
+                if (tree.tokenTag(first + 4) != .period) return null;
+                const rest = try dottedNames(arena, tree, first + 5, last) orelse return null;
+                return try std.mem.concat(arena, []const u8, &.{ &.{std_import}, rest });
             }
         }
         return null;
-    }
-
-    /// Whether the file declares `const name = value;` at its top.
-    fn declares(f: File, name: []const u8, value: []const u8) bool {
-        for (f.tree.rootDecls()) |member| {
-            const decl = f.tree.fullVarDecl(member) orelse continue;
-            if (!std.mem.eql(u8, f.tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-            const init = decl.ast.init_node.unwrap() orelse return false;
-            return f.tree.tokenTag(decl.ast.mut_token) == .keyword_const and std.mem.eql(u8, nodeText(f.tree, init), value);
-        }
-        return false;
     }
 
     fn fail(f: File, offset: usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
@@ -1553,6 +1545,34 @@ fn wordOffset(text: []const u8, start: usize) usize {
     while (i < text.len and text[i] == ' ') i += 1;
     return i;
 }
+
+/// An integer that zct works out, and its type, if that is not
+/// `comptime_int`.
+const Constant = struct {
+    value: Number,
+    int: ?Int = null,
+
+    /// The result `value` of an operator on `a` and `b`, or null if it does
+    /// not fit its type, which Zig rejects.
+    fn with(a: Constant, value: Number, b: Constant) ?Constant {
+        const int = if (a.int) |x| if (b.int) |y| if (y.within(x)) x else y else x else b.int;
+        if (int) |x| if (value < x.min or value > x.max) return null;
+        return .{ .value = value, .int = int };
+    }
+
+    /// `x` as a value of `ty`, if that is an integer type that holds it.
+    fn as(x: Constant, ty: Type) ?Constant {
+        return switch (ty) {
+            .comptime_int => .{ .value = x.value },
+            .int => |int| if (x.value < int.min or x.value > int.max) null else .{ .value = x.value, .int = int },
+            else => null,
+        };
+    }
+
+    fn typed(x: Constant) Value {
+        return .{ .operand = .{ .int = x.value }, .ty = if (x.int) |int| .{ .int = int } else .comptime_int };
+    }
+};
 
 /// The width of the widest integer types zct reads.
 const max_bits = 128;
@@ -2313,6 +2333,10 @@ const K = union(enum) {
 /// takes the locals `vars` as each path leaves them. Provisional name.
 const Jump = struct { level: u32, vars: []const usize = &.{} };
 
+/// What stands for an import of the standard library in a path of names.
+/// No name in Zig source starts with `@`, but for a builtin.
+const std_import = "@import(\"std\")";
+
 /// How many statements zct translates, each once per path that reaches it,
 /// before the paths of a function merge after an `if` or `switch`.
 /// Provisional name.
@@ -2582,8 +2606,8 @@ const Translation = struct {
     }
 
     /// Names each integer constant of the function's container and of the
-    /// file, which Zig knows at compile time: by its value, if that is a
-    /// literal, or else by a binder, followed by two erased ones whose types
+    /// file, which Zig knows at compile time: by its value, if `constant`
+    /// gives it one, or else by a binder, followed by two erased ones whose types
     /// are its type's bounds.
     fn scanConstants(t: *Translation) Allocator.Error!void {
         const tree = t.file.tree;
@@ -2594,16 +2618,12 @@ const Translation = struct {
                 const name = tree.tokenSlice(decl.ast.mut_token + 1);
                 if (t.findConstant(name) != null) continue;
                 const init = decl.ast.init_node.unwrap() orelse continue;
-                const known = literalValue(tree, init);
-                const ty: Type = if (decl.ast.type_node.unwrap()) |type_node|
-                    try t.typeOf(type_node)
-                else if (known != null) .comptime_int else continue;
-                if (known) |n| {
-                    const value: Value = .{ .operand = .{ .int = n }, .ty = ty };
-                    if (ty != .comptime_int and !value.coerces(ty)) continue;
-                    try t.constants.append(t.c.arena, .{ .name = name, .value = value, .mutable = false });
+                if (try t.constant(init)) |x| {
+                    const value = if (decl.ast.type_node.unwrap()) |type_node| x.as(try t.typeOf(type_node)) orelse continue else x;
+                    try t.constants.append(t.c.arena, .{ .name = name, .value = value.typed(), .mutable = false });
                     continue;
                 }
+                const ty = try t.typeOf(decl.ast.type_node.unwrap() orelse continue);
                 if (ty != .int) continue;
                 const x: Operand = .{ .level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int)) };
                 try t.constants.append(t.c.arena, .{ .name = name, .value = .{ .operand = x, .ty = ty }, .mutable = false });
@@ -2933,7 +2953,7 @@ const Translation = struct {
         // parameters.
         if (t.containerAt(d.unit, d.container).outer == null) t.bindings = .empty;
         if (decl.ast.type_node.unwrap()) |type_node| if (!isType(tree, type_node)) return null;
-        if (literalValue(tree, init) != null or try t.literalType(init) != null) return null;
+        if (try t.constant(init) != null or try t.literalType(init) != null) return null;
         const name = tree.tokenSlice(decl.ast.mut_token + 1);
         var buffer: [2]Node.Index = undefined;
         const ty = if (tree.fullContainerDecl(&buffer, init) != null) try t.containerType(name, init) else try t.readType(init);
@@ -3258,16 +3278,115 @@ const Translation = struct {
         }
     }
 
-    /// The value of the integer literal `node`, or of the constant it
-    /// names, if that is one.
-    fn constantInteger(t: *Translation, node: Node.Index) Allocator.Error!?Number {
+    /// The value of `node`, code of the source being translated, if it is
+    /// an integer that zct works out as Zig does at compile time: a
+    /// literal, a `const` of a container by name, the `len` of one that is
+    /// an array, `std.math.maxInt(T)` or `minInt(T)`, `@as`, or operators on
+    /// these. Null for any other.
+    fn constant(t: *Translation, node: Node.Index) Allocator.Error!?Constant {
         const tree = t.source.tree;
-        if (tree.nodeTag(node) != .identifier) return literalValue(tree, node);
-        const d = try t.declaredAt(tree.nodeMainToken(node)) orelse return null;
-        const declaring = (try t.sourceOf(d.unit)).tree;
-        const decl = declaring.fullVarDecl(d.decl) orelse return null;
-        if (declaring.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
-        return literalValue(declaring, decl.ast.init_node.unwrap() orelse return null);
+        const data = tree.nodeData(node);
+        switch (tree.nodeTag(node)) {
+            .number_literal, .char_literal => return .{ .value = literalValue(tree, node) orelse return null },
+            .grouped_expression => return t.constant(data.node_and_token[0]),
+            .identifier => return t.constantAt(try t.declaredAt(tree.nodeMainToken(node)) orelse return null),
+            .field_access => {
+                const lhs, const name = data.node_and_token;
+                if (std.mem.eql(u8, tree.tokenSlice(name), "len")) if (try t.constantLength(lhs)) |len| return .{ .value = len, .int = usize_type };
+                return switch (try t.readType(lhs) orelse return null) {
+                    .structure, .enumeration, .tagged_union => |c| t.constantAt(try t.memberOf(c, tree.tokenSlice(name)) orelse return null),
+                    else => null,
+                };
+            },
+            .negation => {
+                const x = try t.constant(data.node) orelse return null;
+                return x.with(std.math.negate(x.value) catch return null, x);
+            },
+            .add, .sub, .mul, .div, .mod, .shl, .shr, .bit_and, .bit_or, .bit_xor => |tag| {
+                const a = try t.constant(data.node_and_node[0]) orelse return null;
+                const b = try t.constant(data.node_and_node[1]) orelse return null;
+                const x = a.value;
+                const y = b.value;
+                if (tag != .add and tag != .sub and tag != .mul and (x < 0 or y < 0)) return null;
+                switch (tag) {
+                    .add => return a.with(std.math.add(Number, x, y) catch return null, b),
+                    .sub => return a.with(std.math.sub(Number, x, y) catch return null, b),
+                    .mul => return a.with(std.math.mul(Number, x, y) catch return null, b),
+                    .div => return if (y == 0) null else a.with(@divTrunc(x, y), b),
+                    .mod => return if (y == 0) null else a.with(@rem(x, y), b),
+                    .bit_and => return a.with(x & y, b),
+                    .bit_or => return a.with(x | y, b),
+                    .bit_xor => return a.with(x ^ y, b),
+                    // A shift's type is its left operand's.
+                    .shl, .shr => {
+                        const amount = std.math.cast(std.math.Log2Int(Number), y) orelse return null;
+                        return a.with(if (tag == .shr) x >> amount else std.math.shlExact(Number, x, amount) catch return null, a);
+                    },
+                    else => unreachable,
+                }
+            },
+            .call_one, .call_one_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const full = tree.fullCall(&buffer, node).?;
+                if (full.ast.params.len != 1 or t.source.unit == Table.std_unit) return null;
+                const file = if (t.source.unit == t.file.index) t.file else t.file.view(t.source.unit);
+                const decl = try file.stdFunction(t.c.arena, tree, tree.lastToken(full.ast.fn_expr), &.{}) orelse return null;
+                if (!t.file.table.evaluated(decl)) return null;
+                const ty = try t.readType(full.ast.params[0]) orelse return null;
+                return if (ty == .int) .{ .value = t.file.table.bound(decl, ty.int) } else null;
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len != 2 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return null;
+                const x = try t.constant(params[1]) orelse return null;
+                return x.as(try t.readType(params[0]) orelse return null);
+            },
+            else => return null,
+        }
+    }
+
+    /// The length of the array that `node` names, a `const` of a container.
+    fn constantLength(t: *Translation, node: Node.Index) Allocator.Error!?u64 {
+        if (t.source.tree.nodeTag(node) != .identifier) return null;
+        const d = try t.declaredAt(t.source.tree.nodeMainToken(node)) orelse return null;
+        const source = try t.sourceOf(d.unit);
+        const decl = source.tree.fullVarDecl(d.decl) orelse return null;
+        const saved = t.source;
+        t.source = source;
+        defer t.source = saved;
+        const ty = if (decl.ast.type_node.unwrap()) |type_node|
+            try t.readType(type_node)
+        else
+            try t.literalType(decl.ast.init_node.unwrap() orelse return null);
+        return if (ty) |x| if (x == .array) x.array.len else null else null;
+    }
+
+    /// The value of the `const` `d`, if `constant` gives it one, which its
+    /// type holds.
+    fn constantAt(t: *Translation, d: Declared) Allocator.Error!?Constant {
+        const source = try t.sourceOf(d.unit);
+        const decl = source.tree.fullVarDecl(d.decl) orelse return null;
+        if (source.tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+        for (t.resolving.items) |r| if (r.unit == d.unit and r.decl == d.decl) return null;
+        try t.resolving.append(t.c.arena, d);
+        defer _ = t.resolving.pop();
+        const saved = t.source;
+        const bindings = t.bindings;
+        t.source = source;
+        t.bindings = .empty;
+        try t.bindings.appendSlice(t.c.arena, d.args);
+        defer {
+            t.source = saved;
+            t.bindings = bindings;
+        }
+        const x = try t.constant(decl.ast.init_node.unwrap() orelse return null) orelse return null;
+        return if (decl.ast.type_node.unwrap()) |type_node| x.as(try t.readType(type_node) orelse return null) else x;
+    }
+
+    /// The value of `node`, as `constant` gives it.
+    fn constantInteger(t: *Translation, node: Node.Index) Allocator.Error!?Number {
+        return if (try t.constant(node)) |x| x.value else null;
     }
 
     /// The entry of `named_types` for `ty`, a type with a name of its own
@@ -3595,7 +3714,7 @@ const Translation = struct {
         const node = e.node;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.atom(e.at(tree.nodeData(node).node_and_token[0]), scope, at),
-            .identifier => if (t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope)) |v| switch (v.ty) {
+            .identifier => if (try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope)) |v| switch (v.ty) {
                 .int, .comptime_int => return .{ .term = try t.refAt(v.operand, at) },
                 .float => |float| return .{ .term = try t.refAt(v.operand, at), .float = float.bits },
                 else => {},
@@ -3654,7 +3773,7 @@ const Translation = struct {
         switch (tree.nodeTag(e.node)) {
             .grouped_expression => return t.placeIn(e.at(tree.nodeData(e.node).node_and_token[0]), scope, at),
             .identifier => {
-                const v = t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(e.node)), scope) orelse return null;
+                const v = try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(e.node)), scope) orelse return null;
                 return .{ .term = try t.refAt(v.operand, at), .ty = v.ty };
             },
             .field_access => {
@@ -3715,7 +3834,7 @@ const Translation = struct {
             .grouped_expression => return t.constantIn(e.at(tree.nodeData(node).node_and_token[0]), scope),
             .number_literal, .char_literal => return literalValue(tree, node),
             .identifier => {
-                const v = t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope) orelse return null;
+                const v = try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope) orelse return null;
                 return if (v.operand == .int) v.operand.int else null;
             },
             .negation => {
@@ -3761,32 +3880,16 @@ const Translation = struct {
 
     /// The value that `name` names in the contract expression `e`: one of
     /// `scope`, latest first, or a constant of `e`'s file.
-    fn lookupIn(t: *Translation, e: Expr, name: []const u8, scope: []const Local) ?Value {
+    fn lookupIn(t: *Translation, e: Expr, name: []const u8, scope: []const Local) Allocator.Error!?Value {
         var i = scope.len;
         while (i > 0) {
             i -= 1;
             if (std.mem.eql(u8, scope[i].name, name)) return scope[i].value;
         }
         const u = e.unit orelse return t.findConstant(name);
-        return t.foreignConstant(u, name);
-    }
-
-    /// The value of the constant `name` at the top of the unit `u`, if its
-    /// value is an integer literal and any type it declares is an integer
-    /// type that holds it. Provisional name.
-    fn foreignConstant(t: *Translation, u: u32, name: []const u8) ?Value {
-        const tree = t.file.unitAt(u).tree;
-        for (tree.rootDecls()) |member| {
-            const decl = tree.fullVarDecl(member) orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-            if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
-            const n = literalValue(tree, decl.ast.init_node.unwrap() orelse return null) orelse return null;
-            const type_node = decl.ast.type_node.unwrap() orelse return .{ .operand = .{ .int = n }, .ty = .comptime_int };
-            if (tree.nodeTag(type_node) != .identifier) return null;
-            const value: Value = .{ .operand = .{ .int = n }, .ty = .{ .int = Int.named(tree.tokenSlice(tree.nodeMainToken(type_node))) orelse return null } };
-            return if (value.coerces(value.ty)) value else null;
-        }
-        return null;
+        const decl = memberIn(t.file.unitAt(u).tree, .root, name) orelse return null;
+        const x = try t.constantAt(.{ .unit = u, .container = .root, .decl = decl }) orelse return null;
+        return x.typed();
     }
 
     /// The proposition that `p` does not hold.
@@ -4100,7 +4203,7 @@ const Translation = struct {
             },
             .@"switch", .switch_comma => return try t.switchNode(node, .{ .statement = rest }),
             .call_one, .call_one_comma, .call, .call_comma => {
-                if (t.file.assertCondition(tree, node)) |cond| {
+                if (try t.file.assertCondition(tree, node)) |cond| {
                     const pre = !ghost and std.mem.indexOfScalar(Node.Index, t.contract.asserts, node) != null;
                     return try t.assertion(node, cond, rest, pre);
                 }
@@ -4110,7 +4213,7 @@ const Translation = struct {
             },
             .@"comptime" => {
                 if (ghost) return t.unsupportedAt(tree.nodeMainToken(node), "'comptime' in ghost code", .{});
-                const cond = t.file.assertCondition(tree, tree.nodeData(node).node) orelse return t.unsupported(node);
+                const cond = try t.file.assertCondition(tree, tree.nodeData(node).node) orelse return t.unsupported(node);
                 return try t.assertion(node, cond, rest, true);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
@@ -5860,6 +5963,26 @@ const Translation = struct {
         return t.guard(try t.kPointer(.{ .split = y }));
     }
 
+    /// Whether the statement splits at its part `node`: where a path may
+    /// leave it, or at an `if`, `switch`, `orelse` or `catch` whose paths
+    /// keep their own values while the function has few paths. Once it has
+    /// many, only the type of such a value is known.
+    fn splitsHere(t: *Translation, node: Node.Index) bool {
+        const tree = t.source.tree;
+        if (splits(tree, node)) return true;
+        return switch (tree.nodeTag(node)) {
+            // `catch unreachable` is one claim about the value.
+            .@"orelse", .@"catch" => tree.nodeTag(tree.nodeData(node).node_and_node[1]) != .unreachable_literal and t.sparse(),
+            .@"if", .if_simple, .@"switch", .switch_comma => t.sparse(),
+            else => false,
+        };
+    }
+
+    /// Whether the code being translated may split where it need not.
+    fn sparse(t: *const Translation) bool {
+        return !t.source.ghost and t.joining == 0 and !t.crowded();
+    }
+
     /// Splits the current statement at its part `node`, of which the code
     /// expects the type `ty`, if it is given.
     fn splitAt(t: *Translation, node: Node.Index, ty: ?Type, typed: bool, mode: Mode) Error {
@@ -5957,14 +6080,14 @@ const Translation = struct {
                 });
                 return t.sequence(.{ .statements = try t.statements(node), .next = end });
             },
-            .@"if", .if_simple => if ((y.of.apart or splits(tree, node) or givesLiteral(tree, node)) and t.remembered(node, y.of.typed) == null) {
+            .@"if", .if_simple => if ((y.of.node == node or y.of.apart or t.splitsHere(node) or givesLiteral(tree, node)) and t.remembered(node, y.of.typed) == null) {
                 const full = tree.fullIf(node).?;
                 const yes = try t.kPointer(.{ .arm = .{ .node = full.ast.then_expr, .to = y } });
                 const no = try t.kPointer(if (full.ast.else_expr.unwrap()) |e| .{ .arm = .{ .node = e, .to = y } } else .{ .ended = y });
                 if (full.payload_token) |token| return t.captureBranch(full.ast.cond_expr, token, full.error_token, yes, no, t.return_motive);
                 return t.branch(.{ .expr = full.ast.cond_expr }, yes, no, t.return_motive);
             },
-            .@"switch", .switch_comma => if ((y.of.apart or splits(tree, node) or givesLiteral(tree, node)) and t.remembered(node, y.of.typed) == null) return t.switchNode(node, .{ .split = y }),
+            .@"switch", .switch_comma => if ((y.of.node == node or y.of.apart or t.splitsHere(node) or givesLiteral(tree, node)) and t.remembered(node, y.of.typed) == null) return t.switchNode(node, .{ .split = y }),
             else => {},
         }
         if (try t.stopped(node, t.return_motive)) |end| return end;
@@ -6037,7 +6160,7 @@ const Translation = struct {
         switch (tree.nodeTag(node)) {
             .@"if", .if_simple, .@"switch", .switch_comma, .@"catch", .@"orelse", .block_two, .block_two_semicolon, .block, .block_semicolon, .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
                 if (t.remembered(node, false)) |value| return t.wrapped(node, value, ty, mode);
-                if (splits(tree, node)) return t.splitAt(node, ty, true, mode);
+                if (t.splitsHere(node)) return t.splitAt(node, ty, true, mode);
             },
             else => {},
         }
@@ -6879,7 +7002,7 @@ const Translation = struct {
 
     fn evaluate(t: *Translation, node: Node.Index) Error!Value {
         const tree = t.source.tree;
-        if (splits(tree, node)) {
+        if (t.splitsHere(node)) {
             const ty = switch (tree.nodeTag(node)) {
                 .@"if", .if_simple, .@"switch", .switch_comma => try t.joinOf(node),
                 else => null,
@@ -7104,8 +7227,8 @@ const Translation = struct {
 
     /// The value of `T.name` (`node`), where `T` names the type `ty`: a
     /// variant of an enum, a variant of a union with no payload, or a
-    /// `const` of the type, whose value zct knows only if it is an integer
-    /// literal.
+    /// `const` of the type, whose value zct knows only if `constant` gives it
+    /// one.
     fn declaredValue(t: *Translation, node: Node.Index, ty: Type, name: []const u8) Error!Value {
         const field = t.source.tree.nodeData(node).node_and_token[1];
         const c = switch (ty) {
@@ -7127,34 +7250,28 @@ const Translation = struct {
     fn globalValue(t: *Translation, d: Declared, source: []const u8) Error!?Value {
         const declaring = try t.sourceOf(d.unit);
         const decl = declaring.tree.fullVarDecl(d.decl) orelse return null;
-        const constant = declaring.tree.tokenTag(decl.ast.mut_token) == .keyword_const;
+        const is_constant = declaring.tree.tokenTag(decl.ast.mut_token) == .keyword_const;
         const init = decl.ast.init_node.unwrap();
-        const known = if (constant and init != null) literalValue(declaring.tree, init.?) else null;
+        if (try t.constantAt(d)) |x| return x.typed();
         var own: std.ArrayList(TypeBinding) = .empty;
         try own.appendSlice(t.c.arena, d.args);
         const ty: Type = if (decl.ast.type_node.unwrap()) |type_node|
             try t.declType(declaring, &own, type_node)
-        else if (known != null)
-            .comptime_int
         else ty: {
             const saved = t.source;
             t.source = declaring;
             defer t.source = saved;
             break :ty try t.literalType(init orelse return null) orelse .{ .unknown = .{ .name = source, .unit = d.unit, .node = d.decl } };
         };
-        if (known) |n| {
-            const value: Value = .{ .operand = .{ .int = n }, .ty = ty };
-            if (ty == .comptime_int or (ty == .int and value.coerces(ty))) return value;
-        }
         const id: Operand = .{ .int = @as(Number, d.unit) << 32 | @backingInt(d.decl) };
-        if (constant) if (t.partRead(id, .global)) |value| return value;
-        const value = if (init != null and constant and declaring.tree.nodeTag(init.?) == .string_literal and ty == .slice) string: {
+        if (is_constant) if (t.partRead(id, .global)) |value| return value;
+        const value = if (init != null and is_constant and declaring.tree.nodeTag(init.?) == .string_literal and ty == .slice) string: {
             const saved = t.source;
             t.source = declaring;
             defer t.source = saved;
             break :string try t.string(init.?);
         } else try t.anyValue(ty, source);
-        if (constant) try t.parts.append(t.c.arena, .{ .of = id, .how = .global, .value = value, .depth = t.binders.items.len });
+        if (is_constant) try t.parts.append(t.c.arena, .{ .of = id, .how = .global, .value = value, .depth = t.binders.items.len });
         return value;
     }
 
@@ -7264,8 +7381,9 @@ const Translation = struct {
             // ghost code. Of the names of another file, zct reads only
             // those of integers.
             t.source = try t.sourceOf(st.unit);
-            v.* = if (st.unit != t.file.index and try t.constantInteger(default) != null)
-                try t.coerced(default, .{ .operand = .{ .int = (try t.constantInteger(default)).? }, .ty = .comptime_int }, f.ty.*, .plain)
+            const known = if (st.unit != t.file.index) try t.constant(default) else null;
+            v.* = if (known) |x|
+                try t.coerced(default, x.typed(), f.ty.*, .plain)
             else if (st.unit == t.file.index or simpleDefault(t.source.tree, default))
                 try t.expressionAs(default, f.ty.*, .plain)
             else

@@ -121,8 +121,7 @@ fn weight(c: u8) u8 {
     }
 }
 
-/// The joined value keeps the range of its type, `u8`, so `m + 1` fits a
-/// `u16`.
+/// `m` is a `u8` on both paths, so `m + 1` fits a `u16`.
 fn larger(a: u8, b: u8) u16 {
     const m = if (a < b) b else a;
     const w: u16 = m;
@@ -137,7 +136,7 @@ fn widen(x: u8) u16 {
 /// `widen` is any function from `u8` to `u16` until contracts come.
 fn widenTwice(x: u8) u16 {
     const y = widen(x);
-    // expect: 141:14: error: cannot prove y + 1 <= 65535 (u16 overflow)
+    // expect: 140:14: error: cannot prove y + 1 <= 65535 (u16 overflow)
     return y + 1;
 }
 

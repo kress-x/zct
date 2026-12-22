@@ -12,6 +12,14 @@ const typed: []const u8 = "hi";
 const verbose = false;
 const size: usize = 16;
 const wider = size * 2;
+const mask = (1 << 4 | 0x20) - 1;
+const all_names = names.len + 1;
+const largest = std.math.maxInt(u8) - @as(u8, 5);
+const Grid = struct {
+    const rows = 3;
+    const cells = rows * 2;
+};
+const measured = lengths(0);
 var calls: u32 = 0;
 var last: ?u8 = null;
 
@@ -26,13 +34,13 @@ fn lengths(i: usize) usize {
 
 /// zct does not know what the array holds.
 fn itemWrong() void {
-    // expect: 31:5: error: cannot prove table[0] == 1 (assert)
+    // expect: 39:5: error: cannot prove table[0] == 1 (assert)
     touch();
     assert(table[0] == 1);
 }
 
 fn pastEnd(n: usize) u8 {
-    // expect: 36:17: error: cannot prove n % size < 4 (index out of bounds)
+    // expect: 44:17: error: cannot prove n % size < 4 (index out of bounds)
     return table[n % size];
 }
 
@@ -47,16 +55,29 @@ fn same() u8 {
 
 fn touch() void {}
 
-/// zct evaluates no constant expression, so `wider` is any value.
-fn widerWrong() void {
-    // expect: 54:5: error: cannot prove wider == 32 (assert)
+/// zct works out constants made of integers, as Zig does at compile time.
+fn folded(xs: *const [Grid.cells]u8, ys: *const [wider]u8) u8 {
     touch();
-    assert(wider == 32);
+    assert(wider == 32 and mask == 47 and all_names == 3 and largest == 250);
+    return xs[Grid.cells - 1] +% ys[size + 15];
+}
+
+fn foldedWrong(xs: *const [Grid.cells]u8, i: usize) u8 {
+    // expect: 68:14: error: cannot prove i < 6 (index out of bounds)
+    if (i > Grid.cells) return 0;
+    return xs[i];
+}
+
+/// It does not run functions, so `measured` is any value.
+fn measuredWrong() void {
+    // expect: 75:5: error: cannot prove measured == 3 (assert)
+    touch();
+    assert(measured == 3);
 }
 
 /// Any function may write a variable, and zct keeps nothing about it.
 fn variable() void {
-    // expect: 61:5: error: cannot prove calls <= 3 (assert)
+    // expect: 82:5: error: cannot prove calls <= 3 (assert)
     if (calls > 3) return;
     assert(calls <= 3);
 }
@@ -106,7 +127,7 @@ fn many(a: u8, b: u8) u8 {
 }
 
 fn manyWrong(a: u8) u8 {
-    // expect: 123:14: error: cannot prove n + 1 <= 255 (u8 overflow)
+    // expect: 144:14: error: cannot prove n + 1 <= 255 (u8 overflow)
     var n: u8 = 1;
     if (a == 1) n +%= 1;
     if (a == 2) n +%= 2;
@@ -125,7 +146,7 @@ fn manyWrong(a: u8) u8 {
 
 /// A write on one path is a write after they merge.
 fn manyWrites(a: u8, xs: []u8) void {
-    // expect: 145:5: error: cannot prove xs[0] == first (assert)
+    // expect: 166:5: error: cannot prove xs[0] == first (assert)
     var n: u8 = 0;
     if (xs.len == 0) return;
     const first = xs[0];
@@ -211,7 +232,7 @@ fn manyGuarded(a: u8, b: bool, xs: []const u8) u8 {
 }
 
 fn manyGuardedWrong(a: u8, b: bool, xs: []const u8) u8 {
-    // expect: 229:14: error: cannot prove 1 < xs.len (index out of bounds)
+    // expect: 250:14: error: cannot prove 1 < xs.len (index out of bounds)
     var n: u8 = 0;
     if (a == 1) n +%= 1;
     if (a == 2) n +%= 2;
@@ -236,7 +257,9 @@ test {
     try std.testing.expectEqual(5, same());
     variable();
     itemWrong();
-    widerWrong();
+    try std.testing.expectEqual(4, folded(&@splat(2), &@splat(2)));
+    try std.testing.expectEqual(2, foldedWrong(&@splat(2), 5));
+    measuredWrong();
     calls = 1;
     last = 4;
     try std.testing.expectEqual(4, variableHeld());

@@ -37,7 +37,7 @@ fn halfOf(x: u8) u8 {
 //@ check
 fn halfOfWrong(x: u8) u8 {
     // expect: 43:16: error: cannot prove half != null (null unwrap)
-    // expect: 43:16: note: known facts: x >= 0, x <= 255
+    // expect: 43:16: note: known facts: x >= 0, x <= 255, x / 2 >= 0, x / 2 <= x, x / 2 * 2 <= x, x < x / 2 * 2 + 2, x - x / 2 * 2 != 0
     // expect: 43:16: note: to fix: test 'if (half != null)' first, or use 'orelse'
     const half = if (x % 2 == 0) x / 2 else null;
     return half.?;
@@ -114,13 +114,13 @@ fn faultOf(x: u8) Fault {
 //@ check
 fn local(x: u8) u8 {
     // expect: 126:23: error: cannot prove p.a + p.b <= 255 (u8 overflow)
-    // expect: 126:23: note: known facts: x >= 0, x <= 255
+    // expect: 126:23: note: known facts: x >= 0, x <= 255, x >= 9
     // expect: 126:23: note: the facts allow x = 255
     // expect: 126:23: note: to fix: assert a bound at the start of the function, or use '+%'
     const Pair = struct { a: u8, b: u8 };
     const Side = enum { left, right };
     const p: Pair = .{ .a = x, .b = 1 };
-    const side: Side = if (x > 9) .left else .right;
+    const side: Side = if (x < 9) .left else .right;
     return switch (side) {
         .left => p.a / p.b,
         .right => p.a + p.b,
@@ -172,7 +172,7 @@ test "each function runs on values that do not trap" {
     try expectEqual(4, kindOf(50));
     try expectEqual(1, machine(5));
     try expectEqual(error.Low, faultOf(1));
-    try expectEqual(2, local(1));
+    try expectEqual(1, local(1));
     try expectEqual(2, localWrong(1));
     _ = &digits;
 }

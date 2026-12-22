@@ -20,8 +20,36 @@ A `try`, a `return`, `break` or `continue`, a labeled block or a loop that yield
 - **WHEN** a checked function holds 5 in `x`, and `bump`, which adds 1 to `x`, returns 1
 - **THEN** zct proves that `x + try bump(&x)` is 6, and not that it is 7
 
+### Requirement: Inline prongs
+An `inline` prong of a `switch` on a union SHALL be checked once for each of its variants, with its capture of that variant's type, and the capture of `inline else` SHALL be the payload. A call in it SHALL call the function that each variant's type gives.
+
+#### Scenario: Two methods behind one call
+- **WHEN** a checked function indexes a `*const [10]u8` with `x.get()` in `inline .a, .b => |x|`, and only `a`'s `get` ensures a result below 10
+- **THEN** zct reports one error, that it cannot prove `x.get() < 10`
+
+### Requirement: Constants worked out
+zct SHALL know the value of a `const` of a container that is made of integer literals, other such constants, the `len` of a constant array, `std.math.maxInt`, `std.math.minInt`, `@as` and integer operators. Any other constant SHALL be any value of its type, the same at each read.
+
+#### Scenario: Index below a constant size
+- **WHEN** a checked function reads `page[mask]` from a `*const [size]u8`, with `const size = 4 * 1024;` and `const mask = size - 1;` in its file
+- **THEN** zct proves the index in bounds
+
+### Requirement: Values of branches
+The value of an `if`, `switch`, `orelse` or `catch` SHALL keep what each of its paths knows, until the function has so many paths that zct merges them. The value SHALL then be any value of its type.
+
+#### Scenario: Index chosen by a test
+- **WHEN** a checked function sets `const i: usize = if (last) 2 else 0;` and reads `xs[i]` from a `*const [3]u8`
+- **THEN** zct proves the index in bounds
+
+### Requirement: Loop counters
+In and after a loop that only adds to an unsigned local, zct SHALL know that the local is at least what it was before the loop. In and after one that only subtracts from it, zct SHALL know that it is at most that.
+
+#### Scenario: Counter that starts at 1
+- **WHEN** a checked function sets `var i: usize = 1;`, adds 1 to it in a `while` loop and returns `i - 1`
+- **THEN** zct proves that `i - 1` does not overflow
+
 ### Requirement: Unsupported code is an error
-A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include async, threads, inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a union with no tag, SHALL be opaque.
+A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a union with no tag, SHALL be opaque.
 
 #### Scenario: Inline assembly in a checked function
 - **WHEN** a checked function contains `asm volatile`
