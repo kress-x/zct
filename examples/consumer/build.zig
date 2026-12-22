@@ -1,6 +1,6 @@
 //! A sample project that checks its code with zct (design D10): `zig build
-//! check` runs `zct check src`, and the install step depends on it, so plain
-//! `zig build` fails too when zct finds an error.
+//! check` runs `zct check --expect-digest laws.digest src`, and the install
+//! step depends on it, so plain `zig build` fails too when zct finds an error.
 
 const std = @import("std");
 
@@ -10,7 +10,8 @@ pub fn build(b: *std.Build) void {
 
     const zct = b.dependency("zct", .{});
     const check = b.addRunArtifact(zct.artifact("zct"));
-    check.addArg("check");
+    check.addArgs(&.{ "check", "--expect-digest" });
+    check.addFileArg(b.path("laws.digest"));
     check.addDirectoryArg(b.path("src"));
     const check_step = b.step("check", "Prove //@ annotations");
     check_step.dependOn(&check.step);

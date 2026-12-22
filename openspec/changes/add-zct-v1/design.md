@@ -513,6 +513,15 @@ Two passes per checked function, after type checking, over the translated contro
 
 The digest hashes a canonical form: for each covered item, its file path relative to the common root of the given paths, then its tokens joined by single spaces with plain comments and ghost proof lines left out, items sorted by file then by source order. Claude's call: the hash is BLAKE3 from `std.crypto`, stored in full in `laws.digest` and shown as its first 8 hex digits in the summary, so a shortened display cannot be matched by an agent searching for a collision.
 
+As built in task 5.7 (`src/digest.zig`, Claude's calls):
+
+- A folder given is its own root, and a file given has its folder as root. A file outside the root that an `@import` reaches has the path its importer gives it, such as `../lib/util.zig`, and a module is `module <name>/<file>`, so the digest does not depend on where the project is.
+- Items are in the order of their file's path, then source order. The path, the names of the containers around an item, and zct's own words such as `//@ law` are hashed as lines of their own.
+- For a law, the digest also covers where its claims start. That depends on the ghost code between the asserts, so without it an agent could delete a step and turn a claim into a hypothesis while the digest stays the same. `zct laws` shows it as a `// claims:` line.
+- An `export` function counts as `pub`. A private function with its own `//@ check` is covered by its name only. A comma before a closing bracket is not hashed, since `zig fmt` adds and removes it.
+- `--expect-digest` takes the 64 digits alone or the last line of `zct laws`. A file that cannot be read or holds neither is a bad argument, with status 2. After a parse or annotation error the comparison is skipped, and `zct laws` prints the errors and no digest.
+- Not covered: a constant, type or helper function that a law or a contract names. The README lists this as a known gap.
+
 ### D10. Build integration and tests
 
 zct is a Zig package exposing the `zct` artifact. A consumer adds:

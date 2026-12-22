@@ -10,7 +10,8 @@
 //! Notes and the summary are opt-in, so that a case about one error need
 //! not spell out every note: a case that expects no note is compared
 //! without zct's notes, and one that expects no `zct: ` line without the
-//! summary that ends zct's output.
+//! summary that ends zct's output. A summary is compared without its laws
+//! digest unless a case expects one.
 //!
 //! A case is a `.zig` file. A case that must not compile, such as one that
 //! does not parse, ends in `.zig.invalid` instead, because `zig build test`
@@ -89,6 +90,7 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 const marker = "// expect: ";
 const own = "zct: ";
 const note = ": note: ";
+const digest = ", laws digest ";
 
 /// The lines zct must print for the case at `path` with source `text`.
 fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.Error![]const []const u8 {
@@ -130,7 +132,7 @@ fn expectedStatus(expected: []const []const u8) u8 {
 
 /// The lines of `stderr` that a case expecting `expected` is compared
 /// with: without notes unless it expects one, and without the final
-/// `zct: ` line unless it expects one.
+/// `zct: ` line, or the laws digest in it, unless it expects one.
 fn relevant(arena: Allocator, expected: []const []const u8, stderr: []const u8) Allocator.Error![]const u8 {
     const notes = for (expected) |line| {
         if (std.mem.indexOf(u8, line, note) != null) break true;
@@ -142,6 +144,12 @@ fn relevant(arena: Allocator, expected: []const []const u8, stderr: []const u8) 
     if (!summary and std.mem.endsWith(u8, body, "\n")) {
         const start = if (std.mem.lastIndexOfScalar(u8, body[0 .. body.len - 1], '\n')) |i| i + 1 else 0;
         if (std.mem.startsWith(u8, body[start..], own)) body = body[0..start];
+    }
+    const laws = for (expected) |line| {
+        if (std.mem.indexOf(u8, line, digest) != null) break true;
+    } else false;
+    if (summary and !laws) {
+        if (std.mem.lastIndexOf(u8, body, digest)) |i| body = try std.mem.concat(arena, u8, &.{ body[0..i], "\n" });
     }
     if (notes) return body;
     var out: std.ArrayList(u8) = .empty;
@@ -203,6 +211,9 @@ test "a case is compared without notes or the summary unless it expects them" {
     // Only a final `zct: ` line is the summary.
     try testing.expectEqualStrings("zct: x\nx.zig:1:1: error: a\n", try relevant(a, &.{}, "zct: x\nx.zig:1:1: error: a\n"));
     try testing.expectEqualStrings("", try relevant(a, &.{}, "zct: 0 functions checked\n"));
+    const digested = "zct: 0 functions checked, laws digest 01234567\n";
+    try testing.expectEqualStrings("zct: 0 functions checked\n", try relevant(a, &.{"zct: 0 functions checked"}, digested));
+    try testing.expectEqualStrings(digested, try relevant(a, &.{"zct: 0 functions checked, laws digest 76543210"}, digested));
 }
 
 test "a case matches only its exact lines and status" {

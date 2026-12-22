@@ -92,10 +92,21 @@ fn countTwoFirst(xs: []const u8, w: u8) void {
     assert(count(xs, xs[0]) + count(xs, w) <= xs.len);
 }
 
+/// Ghost code before the asserts proves nothing by itself: it is a step,
+/// not a hypothesis, and so `zct laws` need not show it. The asserts after
+/// it are claims.
+//@ law
+fn stepFirst(x: u8) void {
+    // expect: 101:9: error: cannot prove x < 10 (assert)
+    //@ assert(x < 10);
+    assert(x < 20);
+    assert(x < 30);
+}
+
 /// The called law's hypothesis is an obligation of the call.
 //@ law
 fn countTwoSame(xs: []const u8, w: u8) void {
-    // expect: 100:9: error: cannot prove xs[0] != w (hypothesis)
+    // expect: 111:9: error: cannot prove xs[0] != w (hypothesis)
     assert(xs.len > 0);
     //@ countTwo(xs, xs[0], w);
     assert(count(xs, xs[0]) + count(xs, w) <= xs.len);
@@ -109,7 +120,7 @@ fn clamp(x: u8, most: u8) u8 {
 /// Each branch of a ghost `if` or `switch` knows its condition.
 //@ law
 fn clampTwice(x: u8, most: u8) void {
-    // expect: 120:21: error: cannot prove most > 1 (assert)
+    // expect: 131:21: error: cannot prove most > 1 (assert)
     //@ if (x > most) {
     //@     assert(clamp(x, most) == most);
     //@ } else {
@@ -132,14 +143,14 @@ fn drop(x: u8) u8 {
 
 //@ law
 fn dropIsZero(x: u8) void {
-    // expect: 136:5: error: cannot prove drop(x) == 0 (assert)
+    // expect: 147:5: error: cannot prove drop(x) == 0 (assert)
     assert(drop(x) == 0);
 }
 
 /// A law's arithmetic is exact, as ghost code's is: no sum here overflows.
 //@ law
 fn sumsAreExact(x: u8, y: u8) void {
-    // expect: 145:9: error: cannot prove x + y <= 509 (assert)
+    // expect: 156:9: error: cannot prove x + y <= 509 (assert)
     assert((@as(u16, x) + y) * 2 == 2 * @as(u16, x) + 2 * @as(u16, y));
     //@ assert(x + y <= 510);
     //@ assert(x + y <= 509);
@@ -147,7 +158,7 @@ fn sumsAreExact(x: u8, y: u8) void {
 
 //@ law
 fn hasVariable(x: u8) void {
-    // expect: 151:5: error: a law holds only 'const' declarations, 'assert' calls and ghost code
+    // expect: 162:5: error: a law holds only 'const' declarations, 'assert' calls and ghost code
     var y = x;
     y = x;
     assert(y == x);
@@ -155,14 +166,14 @@ fn hasVariable(x: u8) void {
 
 //@ law
 fn hasCall(xs: []const u8, v: u8) void {
-    // expect: 159:5: error: a law holds only 'const' declarations, 'assert' calls and ghost code
+    // expect: 170:5: error: a law holds only 'const' declarations, 'assert' calls and ghost code
     _ = count(xs, v);
     assert(true);
 }
 
 //@ law
 fn returnsByte(x: u8) u8 {
-    // expect: 164:23: error: a law returns 'void'
+    // expect: 175:23: error: a law returns 'void'
     assert(x < 10);
     return x;
 }
@@ -170,7 +181,7 @@ fn returnsByte(x: u8) u8 {
 /// `xs[1..][i]` is `xs[i + 1]`, and `xs[1..][1..]` is `xs[2..]`.
 //@ law
 fn partsOfParts(xs: []const u8, i: usize, v: u8) void {
-    // expect: 180:5: error: cannot prove count(xs[1..], v) == count(xs, v) (assert)
+    // expect: 191:5: error: cannot prove count(xs[1..], v) == count(xs, v) (assert)
     assert(xs.len > 2);
     assert(i > 0 and i < xs.len);
     assert(xs[1..][i - 1] == xs[i]);
@@ -191,7 +202,7 @@ fn sameIndex(xs: []const u8, i: usize, j: usize) void {
 /// Ordinary code may not lean on a claim that is not proven for its values.
 //@ check
 fn secondOf(xs: []const u8) u8 {
-    // expect: 195:9: error: cannot prove xs.len > 0 (hypothesis)
+    // expect: 206:9: error: cannot prove xs.len > 0 (hypothesis)
     //@ getFirst(xs);
     return if (xs.len > 1) xs[1] else 0;
 }
@@ -218,6 +229,7 @@ test "the laws hold on samples" {
     countOne('a', 'a');
     countOne('a', 'b');
     countTwoFirst("abcab", 'c');
+    stepFirst(3);
     countTwoSame("abcab", 'c');
     for ([_]u8{ 0, 1, 2, 255 }) |most| clampTwice(2, most);
     dropIsZero(3);

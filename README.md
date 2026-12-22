@@ -43,7 +43,7 @@ test "pivot" {
 }
 ```
 
-This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code`, and exits with status 1.
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest be553333`, and exits with status 1.
 
 - `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
 - `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
@@ -104,6 +104,26 @@ fn countTwo(xs: []const u8, v: u8, w: u8) void {
 
 [`tests/cases/laws.zig`](tests/cases/laws.zig) and [`tests/cases/specs.zig`](tests/cases/specs.zig) show each form, and what zct says when a law is false.
 
+### The laws digest
+
+An agent that cannot prove a law could weaken it instead. The laws digest is a hash of everything that states what the code must do:
+
+- each `//@ check` line, and each `trusted` function with its contract,
+- each law, without its ghost code, and each spec function,
+- the signature, leading asserts and `ensures` lines of each `pub` or `export` function that zct checks.
+
+Lemmas, proof steps, function bodies and private contracts are left out, so writing a proof or changing an implementation keeps the digest. Comments and formatting do not change it either.
+
+`zct laws src` prints all of this, then the digest. A person reviews it and saves the digest, and the build then fails when the code no longer has it:
+
+```sh
+zct laws src                                      # review what it prints
+zct laws src | tail -1 > laws.digest              # accept it
+zct check --expect-digest laws.digest src         # fails if a law or contract changed
+```
+
+Commit `laws.digest`, and treat a change to it in a diff as a change to the rules. Nothing stops an agent from updating the file too, so a person must review that change.
+
 ## Running zct
 
 [`mise.toml`](mise.toml) pins Zig and the `openspec` CLI. Run `mise install` once, then:
@@ -111,6 +131,7 @@ fn countTwo(xs: []const u8, v: u8, w: u8) void {
 ```sh
 zig build                         # builds zig-out/bin/zct
 zig-out/bin/zct check <paths...>  # or: zig build run -- check <paths...>
+zig-out/bin/zct laws <paths...>   # prints what the laws digest covers
 zig build test                    # unit tests, cases and examples
 zig build bench                   # times zct, failing at one second
 mise run ci                       # every check CI runs
@@ -118,7 +139,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, and the calls that zct warns about.
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, and the calls that zct warns about, and ends with the start of the [laws digest](#the-laws-digest).
 
 ## Checking a project
 
@@ -136,7 +157,8 @@ Its `build.zig` adds a `check` step, and makes installing wait for it:
 ```zig
     const zct = b.dependency("zct", .{});
     const check = b.addRunArtifact(zct.artifact("zct"));
-    check.addArg("check");
+    check.addArgs(&.{ "check", "--expect-digest" });
+    check.addFileArg(b.path("laws.digest"));
     check.addDirectoryArg(b.path("src"));
     const check_step = b.step("check", "Prove //@ annotations");
     check_step.dependOn(&check.step);
@@ -165,6 +187,7 @@ A passing run proves less than it seems in these cases:
 - `@memcpy` does not check that its source and destination do not overlap.
 - A call writes only what its slice and pointer arguments reach: zct does not see an unchecked callee write through a pointer it kept in a global variable.
 - zct assumes one thread: it does not see another thread change memory.
+- The laws digest does not cover a constant, a type or a function that a law or contract names, unless it is covered itself. After `const max = 10;` changes to `20`, an `assert(x < max)` means something else, but the digest stays the same.
 - Floats are opaque: zct proves nothing about them, and float literals are unsupported.
 - Neither the translation from Zig to zct's core nor the checker is verified.
 

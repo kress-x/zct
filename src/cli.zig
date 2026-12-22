@@ -8,6 +8,7 @@ const source = @import("source.zig");
 const annotations = @import("annotations.zig");
 const translate = @import("translate.zig");
 const timing = @import("timing.zig");
+const digest = @import("digest.zig");
 const build_options = @import("build_options");
 
 /// The process exit status.
@@ -20,7 +21,11 @@ pub const Status = enum(u8) {
     cannot_run = 2,
 };
 
-const usage = "usage: zct check [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>\n";
+const usage =
+    \\usage: zct check [--expect-digest <file>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
+    \\       zct laws [--module <name>=<path>]... <paths...>
+    \\
+;
 
 /// A named import passed as `--module <name>=<path>`. Provisional name.
 const Module = struct { name: []const u8, path: []const u8 };
@@ -31,6 +36,9 @@ const Loaded = struct {
     /// The path as given, or as resolved from the importing file's.
     path: []const u8,
     text: [:0]const u8,
+    /// The path that the laws digest gives the file, which does not depend
+    /// on where the project is. Provisional name.
+    label: []const u8,
     tree: std.zig.Ast = undefined,
     /// The file's index among the units of the run, if it parses.
     unit: ?u32 = null,
@@ -40,13 +48,18 @@ const Loaded = struct {
     messages: std.ArrayList(source.Message) = .empty,
 };
 
+/// What zct is asked to do: check the code, or print what the laws digest
+/// covers.
+const Command = enum { check, laws };
+
 /// Runs zct with `args`, the arguments after the program name, resolving
-/// paths against `cwd`.
-pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stderr: *Io.Writer) (Io.Writer.Error || Allocator.Error)!Status {
-    if (args.len < 1 or !std.mem.eql(u8, args[0], "check")) {
+/// paths against `cwd`. What `zct laws` is asked for goes to `stdout`, and
+/// every message to `stderr`.
+pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) (Io.Writer.Error || Allocator.Error)!Status {
+    const command = std.meta.stringToEnum(Command, if (args.len > 0) args[0] else "") orelse {
         try stderr.writeAll(usage);
         return .cannot_run;
-    }
+    };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -55,6 +68,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     // The library of the Zig that built zct, which is the project's own
     // where its build builds zct.
     var zig_lib_dir: []const u8 = build_options.zig_lib_dir;
+    var digest_path: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg: []const u8 = args[i];
@@ -65,6 +79,15 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
                 return .cannot_run;
             }
             zig_lib_dir = args[i];
+            continue;
+        }
+        if (command == .check and std.mem.eql(u8, arg, "--expect-digest")) {
+            i += 1;
+            if (i == args.len) {
+                try stderr.writeAll("zct: error: '--expect-digest' needs <file>\n" ++ usage);
+                return .cannot_run;
+            }
+            digest_path = args[i];
             continue;
         }
         const value = if (std.mem.eql(u8, arg, "--module")) value: {
@@ -93,6 +116,19 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         try stderr.writeAll(usage);
         return .cannot_run;
     }
+    const expected: ?digest.Hex = if (digest_path) |path| expected: {
+        const text = cwd.readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ path, err });
+                return .cannot_run;
+            },
+        };
+        break :expected digest.parse(text) orelse {
+            try stderr.print("zct: error: '{s}' holds no laws digest: expected the last line that 'zct laws' prints\n", .{path});
+            return .cannot_run;
+        };
+    } else null;
     var failed_path: []const u8 = "";
     const found = files.collect(arena, io, cwd, paths.items, &failed_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -102,7 +138,14 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         },
     };
     var loader: Loader = .{ .arena = arena, .io = io, .cwd = cwd };
-    for (found) |path| _ = loader.load(path) catch |err| switch (err) {
+    loader.root = commonRoot(arena, io, cwd, paths.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("zct: error: cannot find the folder of '{s}': {t}\n", .{ paths.items[0], err });
+            return .cannot_run;
+        },
+    };
+    for (found) |path| _ = loader.load(path, std.fs.path.basename(path)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ path, err });
@@ -116,7 +159,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             try stderr.print("zct: error: module '{s}' given twice\n", .{module.name});
             return .cannot_run;
         }
-        entry.value_ptr.* = loader.load(module.path) catch |err| switch (err) {
+        entry.value_ptr.* = loader.load(module.path, try std.fmt.allocPrint(arena, "module {s}/{s}", .{ module.name, std.fs.path.basename(module.path) })) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ module.path, err });
@@ -150,8 +193,10 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             if (tree.tokenTag(token + 2) != .string_literal or tree.tokenTag(token + 3) != .r_paren) continue;
             const name = translate.importString(tree.tokenSlice(token + 2));
             const imported: ?u32 = if (std.mem.endsWith(u8, name, ".zig")) imported: {
-                const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(loader.loaded.items[file].path) orelse ".", name });
-                break :imported loader.load(path) catch |err| switch (err) {
+                const importer = loader.loaded.items[file];
+                const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(importer.path) orelse ".", name });
+                const label = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(importer.label) orelse ".", name });
+                break :imported loader.load(path, label) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
                         const text = try std.fmt.allocPrint(arena, "cannot read imported file '{s}': {t}", .{ path, err });
@@ -173,6 +218,28 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             to.* = .{ .name = import.name, .unit = if (import.file) |f| loader.loaded.items[f].unit else null };
         }
         units.list.items[unit].imports = imports;
+    }
+    var broken = false;
+    var covered: std.ArrayList(digest.File) = .empty;
+    for (loader.loaded.items) |loaded| {
+        if (loaded.unit) |unit| try covered.append(arena, .{ .path = loaded.label, .unit = unit });
+        for (loaded.messages.items) |message| {
+            if (message.kind == .@"error") broken = true;
+        }
+    }
+    var text: std.ArrayList(u8) = .empty;
+    const computed = try digest.compute(gpa, arena, &units, covered.items, &text);
+    if (command == .laws) {
+        // The digest of files with an error could leave out part of a law.
+        if (broken) {
+            for (loader.loaded.items) |loaded| {
+                try source.sortByLocation(arena, loaded.messages.items);
+                for (loaded.messages.items) |message| try source.write(stderr, loaded.path, loaded.text, message);
+            }
+            return .errors;
+        }
+        try stdout.print("{s}{s}" ++ digest.label ++ "{s}\n", .{ text.items, if (text.items.len > 0) "\n" else "", computed });
+        return .ok;
     }
     var checked: u32 = 0;
     var laws: u32 = 0;
@@ -217,8 +284,13 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         const in = loader.loaded.items[note.file];
         try source.write(stderr, in.path, in.text, note.message);
     }
-    // The other counts of the diagnostics spec's summary come with the
-    // tasks that add what they count.
+    if (expected) |stored| if (!broken and !std.mem.eql(u8, &stored, &computed)) {
+        status = .errors;
+        try stderr.print("zct: error: the laws or contracts changed: '{s}' holds {s}, and the code has {s}\n", .{ digest_path.?, stored, computed });
+        try stderr.print("zct: note: if a person meant the change, review what 'zct laws' prints and save its last line in '{s}'\n", .{digest_path.?});
+    };
+    // The count of ownership gaps in the diagnostics spec's summary comes
+    // with the task that finds them.
     try stderr.print("zct: {d} function{s} checked, {d} law{s} proven, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code", .{
         checked,
         if (checked == 1) "" else "s",
@@ -231,8 +303,35 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         if (calls_from_unchecked == 1) "" else "s",
     });
     if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
-    try stderr.writeAll("\n");
+    try stderr.print(", " ++ digest.label ++ "{s}\n", .{computed[0..8]});
     return status;
+}
+
+/// The real path of the closest folder that holds all of `paths`, where a
+/// folder given holds itself.
+fn commonRoot(arena: Allocator, io: Io, cwd: Io.Dir, paths: []const []const u8) (Io.Dir.RealPathFileAllocError || Io.Dir.StatFileError)![]const u8 {
+    var root: ?[]const u8 = null;
+    for (paths) |path| {
+        const real = try cwd.realPathFileAlloc(io, path, arena);
+        var folder: []const u8 = real;
+        if ((try cwd.statFile(io, path, .{})).kind != .directory) folder = std.fs.path.dirname(real) orelse real;
+        const so_far = root orelse {
+            root = folder;
+            continue;
+        };
+        var common = so_far;
+        while (within(common, folder) == null) common = std.fs.path.dirname(common) orelse break;
+        root = common;
+    }
+    return root.?;
+}
+
+/// The path of `path` from `folder`, if it is in it. Both are absolute.
+fn within(folder: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, folder)) return null;
+    const rest = path[folder.len..];
+    if (rest.len == 0 or std.fs.path.isSep(folder[folder.len - 1])) return rest;
+    return if (std.fs.path.isSep(rest[0])) rest[1..] else null;
 }
 
 /// Reads each file of a run once, however many paths name it.
@@ -241,19 +340,22 @@ const Loader = struct {
     arena: Allocator,
     io: Io,
     cwd: Io.Dir,
+    /// The real path of the folder that holds every path given.
+    root: []const u8 = "",
     loaded: std.ArrayList(Loaded) = .empty,
     /// The index of each loaded file, by its real path.
     by_real_path: std.StringHashMapUnmanaged(u32) = .empty,
 
-    /// The index of the file at `path`, read now if it is new.
-    fn load(l: *Loader, path: []const u8) (Io.Dir.RealPathFileAllocError || Io.Dir.ReadFileAllocError)!u32 {
+    /// The index of the file at `path`, read now if it is new. Outside the
+    /// folder `root` the laws digest calls it `label`.
+    fn load(l: *Loader, path: []const u8, label: []const u8) (Io.Dir.RealPathFileAllocError || Io.Dir.ReadFileAllocError)!u32 {
         const real = try l.cwd.realPathFileAlloc(l.io, path, l.arena);
         const entry = try l.by_real_path.getOrPut(l.arena, real);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = l.by_real_path.remove(real);
         const text = try l.cwd.readFileAllocOptions(l.io, path, l.arena, .unlimited, .of(u8), 0);
         entry.value_ptr.* = @intCast(l.loaded.items.len);
-        try l.loaded.append(l.arena, .{ .path = path, .text = text });
+        try l.loaded.append(l.arena, .{ .path = path, .text = text, .label = within(l.root, real) orelse label });
         return entry.value_ptr.*;
     }
 };
@@ -291,22 +393,37 @@ fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_p
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zig", .data = "const a = ;\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "trust.zig", .data = "//@ check\nfn f(a: u8) u8 {\n    return a + 1;\n}\n//@ trusted\nfn g() void {}\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "once.zig", .data = "fn h(a: u8) u8 {\n    return a;\n}\n//@ check\nfn f(a: u8) u8 {\n    return h(a);\n}\n" });
+    var stdout: Io.Writer.Allocating = .init(testing.allocator);
+    defer stdout.deinit();
     var stderr: Io.Writer.Allocating = .init(testing.allocator);
     defer stderr.deinit();
 
-    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stderr.writer);
+    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stdout.writer, &stderr.writer);
 
     try testing.expectEqual(expected, status);
     if (whole) {
-        try testing.expectEqualStrings(stderr_part, stderr.written());
+        try testing.expectEqualStrings(stderr_part, comparable(&stderr, stderr_part));
     } else if (std.mem.indexOf(u8, stderr.written(), stderr_part) == null) {
         std.debug.print("stderr lacks '{s}':\n{s}\n", .{ stderr_part, stderr.written() });
         return error.TestExpectedStderr;
     }
 }
 
+/// `stderr` as a test that expects `expected` compares it: without the laws
+/// digest that ends the summary, unless the test expects one.
+fn comparable(stderr: *Io.Writer.Allocating, expected: []const u8) []const u8 {
+    const digested = ", " ++ digest.label;
+    if (std.mem.indexOf(u8, expected, digested) == null) {
+        if (std.mem.lastIndexOf(u8, stderr.written(), digested)) |i| {
+            stderr.shrinkRetainingCapacity(i);
+            stderr.writer.writeByte('\n') catch unreachable;
+        }
+    }
+    return stderr.written();
+}
+
 test "check on a directory exits 0 and prints only the summary" {
-    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code\n");
+    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest af1349b9\n");
 }
 
 test "check on a file that does not parse exits 1 with the parse error" {
@@ -350,16 +467,15 @@ test "bad arguments exit 2 with the usage" {
 fn expectFiles(sources: []const [2][]const u8, expected: Status, args: []const [:0]const u8, stderr_whole: []const u8) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for (sources) |s| {
-        if (std.fs.path.dirname(s[0])) |parent| try tmp.dir.createDirPath(testing.io, parent);
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = s[0], .data = s[1] });
-    }
+    try writeSources(tmp.dir, sources);
+    var stdout: Io.Writer.Allocating = .init(testing.allocator);
+    defer stdout.deinit();
     var stderr: Io.Writer.Allocating = .init(testing.allocator);
     defer stderr.deinit();
 
-    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stderr.writer);
+    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stdout.writer, &stderr.writer);
 
-    try testing.expectEqualStrings(stderr_whole, stderr.written());
+    try testing.expectEqualStrings(stderr_whole, comparable(&stderr, stderr_whole));
     try testing.expectEqual(expected, status);
 }
 
@@ -613,4 +729,228 @@ test "without the library's source, a result of an unlisted std function is opaq
         "a.zig:5:14: note: '@TypeOf(std.mem.count(u8, xs, \"a\"))' is a type zct cannot read, so it assumes that operations on its values do not trap\n" ++
         "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation\n");
     try expectFiles(sources, .cannot_run, &.{ "check", "a.zig", "--zig-lib-dir" }, "zct: error: '--zig-lib-dir' needs <path>\n" ++ usage);
+}
+
+/// The digest line that zct prints for `args` in a directory holding
+/// `sources`: the last one of `zct laws`. Allocated from the testing
+/// allocator, with what comes before it checked to be `covered`, if that is
+/// not null.
+fn lawsOf(sources: []const [2][]const u8, args: []const [:0]const u8, covered: ?[]const u8) !digest.Hex {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSources(tmp.dir, sources);
+    var stdout: Io.Writer.Allocating = .init(testing.allocator);
+    defer stdout.deinit();
+    var stderr: Io.Writer.Allocating = .init(testing.allocator);
+    defer stderr.deinit();
+
+    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stdout.writer, &stderr.writer);
+
+    try testing.expectEqualStrings("", stderr.written());
+    try testing.expectEqual(.ok, status);
+    const line = std.mem.lastIndexOf(u8, stdout.written(), digest.label).?;
+    if (covered) |text| try testing.expectEqualStrings(text, stdout.written()[0..line]);
+    return digest.parse(stdout.written()[line..]).?;
+}
+
+fn writeSources(dir: Io.Dir, sources: []const [2][]const u8) !void {
+    for (sources) |s| {
+        if (std.fs.path.dirname(s[0])) |parent| try dir.createDirPath(testing.io, parent);
+        try dir.writeFile(testing.io, .{ .sub_path = s[0], .data = s[1] });
+    }
+}
+
+/// A file with something of each kind that the digest covers or leaves out.
+const covered_zig =
+    \\//@ check
+    \\const std = @import("std");
+    \\const assert = std.debug.assert;
+    \\
+    \\/// Adds one.
+    \\//@ ensures |r| r > a
+    \\pub fn bump(a: u8) u8 {
+    \\    assert(a < 10); // Not too big.
+    \\    //@ assert(a < 11);
+    \\    const b = a + 1;
+    \\    assert(b > 0);
+    \\    return b;
+    \\}
+    \\
+    \\//@ ensures |r| r == 0
+    \\fn hidden(a: u8) u8 {
+    \\    assert(a == 0);
+    \\    return a;
+    \\}
+    \\
+    \\//@ spec
+    \\fn isSmall(a: u8) bool {
+    \\    return a < 10;
+    \\}
+    \\
+    \\const List = struct {
+    \\    //@ trusted
+    \\    fn raw(
+    \\        a: u8,
+    \\        b: u8,
+    \\    ) u8 {
+    \\        assert(a < b);
+    \\        return b - a;
+    \\    }
+    \\};
+    \\
+    \\//@ law
+    \\fn bumpGrows(a: u8, b: u8) void {
+    \\    assert(isSmall(a));
+    \\    assert(b < a);
+    \\    // One step.
+    \\    //@ assert(b < 10);
+    \\    assert(bump(a) > b);
+    \\}
+    \\
+    \\//@ lemma
+    \\fn helper(a: u8) void {
+    \\    assert(a < 10);
+    \\    assert(a < 20);
+    \\}
+    \\
+;
+
+test "zct laws prints each check, law, spec function, public contract and trusted function, and nothing else" {
+    _ = try lawsOf(&.{ .{ "src/a.zig", covered_zig }, .{ "src/b.zig", "fn f() void {}\n" } }, &.{ "laws", "src" },
+        \\// a.zig
+        \\
+        \\//@ check
+        \\
+        \\//@ ensures |r| r > a
+        \\pub fn bump(a: u8) u8 {
+        \\    assert(a < 10);
+        \\    //@ assert(a < 11);
+        \\}
+        \\
+        \\//@ spec
+        \\fn isSmall(a: u8) bool {
+        \\    return a < 10;
+        \\}
+        \\
+        \\// in List
+        \\//@ trusted
+        \\fn raw(
+        \\    a: u8,
+        \\    b: u8,
+        \\) u8 {
+        \\    assert(a < b);
+        \\}
+        \\
+        \\//@ law
+        \\fn bumpGrows(a: u8, b: u8) void {
+        \\    assert(isSmall(a));
+        \\    assert(b < a);
+        \\    // claims:
+        \\    assert(bump(a) > b);
+        \\}
+        \\
+        \\
+    );
+}
+
+test "the laws digest changes with what states intent, and with nothing else" {
+    const Case = struct { old: []const u8, new: []const u8, changes: bool };
+    const before = try lawsOf(&.{.{ "a.zig", covered_zig }}, &.{ "laws", "a.zig" }, null);
+    for ([_]Case{
+        // A public contract.
+        .{ .old = "    assert(a < 10); // Not too big.\n", .new = "", .changes = true },
+        .{ .old = "    //@ assert(a < 11);\n", .new = "", .changes = true },
+        .{ .old = "//@ ensures |r| r > a\n", .new = "", .changes = true },
+        .{ .old = "pub fn bump(a: u8)", .new = "pub fn bump(a: u16)", .changes = true },
+        // Which functions are checked, and which are trusted.
+        .{ .old = "//@ check\n", .new = "", .changes = true },
+        .{ .old = "//@ ensures |r| r == 0\n", .new = "//@ trusted\n//@ ensures |r| r == 0\n", .changes = true },
+        .{ .old = "    //@ trusted\n", .new = "", .changes = true },
+        .{ .old = "const List =", .new = "const Other =", .changes = true },
+        // Laws and spec functions.
+        .{ .old = "return a < 10;", .new = "return a < 11;", .changes = true },
+        .{ .old = "assert(bump(a) > b);", .new = "assert(bump(a) >= b);", .changes = true },
+        .{ .old = "    assert(b < a);\n    // One step.", .new = "    assert(b < a);\n    assert(b > 5);\n    // One step.", .changes = true },
+        .{ .old = "//@ law\n", .new = "//@ lemma\n", .changes = true },
+        // A step that turns a hypothesis into a claim.
+        .{ .old = "    assert(b < a);\n    // One step.", .new = "    //@ assert(isSmall(a));\n    assert(b < a);\n    // One step.", .changes = true },
+        // Proof steps, bodies, comments, and what is private.
+        .{ .old = "    //@ assert(b < 10);\n", .new = "    //@ assert(b < 10);\n    //@ assert(b < 11);\n", .changes = false },
+        .{ .old = "    const b = a + 1;\n    assert(b > 0);\n    return b;", .new = "    return a + 1;", .changes = false },
+        .{ .old = "/// Adds one.\n", .new = "/// Adds 1.\n// More.\n", .changes = false },
+        .{ .old = " // Not too big.", .new = "\n", .changes = false },
+        .{ .old = "    assert(a == 0);\n", .new = "", .changes = false },
+        .{ .old = "    assert(a < 20);\n", .new = "", .changes = false },
+        // The commas that `zig fmt` breaks lines by, and other layout.
+        .{ .old = "raw(\n        a: u8,\n        b: u8,\n    ) u8 {", .new = "raw(a: u8, b: u8) u8\n{", .changes = false },
+    }) |case| {
+        errdefer std.debug.print("for '{s}' instead of '{s}'\n", .{ case.new, case.old });
+        try testing.expectEqual(1, std.mem.count(u8, covered_zig, case.old));
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, covered_zig, case.old, case.new);
+        defer testing.allocator.free(changed);
+        const after = try lawsOf(&.{.{ "a.zig", changed }}, &.{ "laws", "a.zig" }, null);
+        try testing.expectEqual(case.changes, !std.mem.eql(u8, &before, &after));
+    }
+}
+
+test "the laws digest depends neither on the order of the paths nor on where the project is" {
+    const other = "//@ check\npub fn f() void {}\n";
+    const main = "const util = @import(\"../lib/util.zig\");\n";
+    const before = try lawsOf(&.{ .{ "src/a.zig", covered_zig }, .{ "src/sub/b.zig", other } }, &.{ "laws", "src/a.zig", "src/sub" }, null);
+    try testing.expectEqual(before, try lawsOf(&.{ .{ "src/a.zig", covered_zig }, .{ "src/sub/b.zig", other } }, &.{ "laws", "src/sub", "src/a.zig" }, null));
+    try testing.expectEqual(before, try lawsOf(&.{ .{ "x/y/a.zig", covered_zig }, .{ "x/y/sub/b.zig", other } }, &.{ "laws", "x/y" }, null));
+    // A file outside the paths has the path that its importer gives it, and
+    // a module that of its name.
+    try testing.expectEqual(
+        try lawsOf(&.{ .{ "src/main.zig", main }, util_zig }, &.{ "laws", "src" },
+            \\// ../lib/util.zig
+            \\
+            \\//@ check
+            \\pub fn small(a: u8) u8 {
+            \\    assert(a < 10);
+            \\}
+            \\
+            \\
+        ),
+        try lawsOf(&.{ .{ "p/src/main.zig", main }, .{ "p/lib/util.zig", util_zig[1] } }, &.{ "laws", "p/src" }, null),
+    );
+    _ = try lawsOf(&.{ .{ "src/main.zig", "" }, util_zig }, &.{ "laws", "--module", "util=lib/util.zig", "src" },
+        \\// module util/util.zig
+        \\
+        \\//@ check
+        \\pub fn small(a: u8) u8 {
+        \\    assert(a < 10);
+        \\}
+        \\
+        \\
+    );
+}
+
+test "zct laws on a file with an error prints the error and no digest" {
+    try expectRun(.errors, &.{ "laws", "bad.zig" }, true, "bad.zig:1:11: error: expected expression, found ';'\n");
+    try expectRun(.cannot_run, &.{ "laws", "--expect-digest", "x", "bad.zig" }, false, "'--expect-digest'");
+}
+
+test "check fails when the laws digest is not the expected one, and passes when it is" {
+    const law = "const std = @import(\"std\");\n//@ law\nfn atLeastZero(x: u8) void {\n    std.debug.assert(x >= 0);\n}\n";
+    const hex = try lawsOf(&.{.{ "a.zig", law }}, &.{ "laws", "a.zig" }, null);
+    const line: []const u8 = &("laws digest ".* ++ hex ++ "\n".*);
+    const summary = "zct: 0 functions checked, 1 law proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest ";
+    const args: []const [:0]const u8 = &.{ "check", "--expect-digest", "laws.digest", "a.zig" };
+    const passed = try std.mem.concat(testing.allocator, u8, &.{ summary, hex[0..8], "\n" });
+    defer testing.allocator.free(passed);
+    try expectFiles(&.{ .{ "a.zig", law }, .{ "laws.digest", line } }, .ok, args, passed);
+    try expectFiles(&.{ .{ "a.zig", law }, .{ "laws.digest", &hex } }, .ok, args, passed);
+
+    const zeros: digest.Hex = @splat('0');
+    const failed = try std.mem.concat(testing.allocator, u8, &.{
+        "zct: error: the laws or contracts changed: 'laws.digest' holds ",                                                    &zeros, ", and the code has ", &hex,
+        "\nzct: note: if a person meant the change, review what 'zct laws' prints and save its last line in 'laws.digest'\n", passed,
+    });
+    defer testing.allocator.free(failed);
+    try expectFiles(&.{ .{ "a.zig", law }, .{ "laws.digest", &zeros } }, .errors, args, failed);
+
+    try expectFiles(&.{ .{ "a.zig", law }, .{ "laws.digest", hex[1..] } }, .cannot_run, args, "zct: error: 'laws.digest' holds no laws digest: expected the last line that 'zct laws' prints\n");
+    try expectFiles(&.{.{ "a.zig", law }}, .cannot_run, args, "zct: error: cannot read 'laws.digest': FileNotFound\n");
+    try expectFiles(&.{.{ "a.zig", law }}, .cannot_run, &.{ "check", "a.zig", "--expect-digest" }, "zct: error: '--expect-digest' needs <file>\n" ++ usage);
 }

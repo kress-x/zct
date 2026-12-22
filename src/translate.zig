@@ -216,36 +216,12 @@ pub const Import = totality.Import;
 /// from that unit. `gpa` backs an arena for each function, freed when its
 /// check ends; the messages are allocated from `arena`.
 pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!void {
-    const tree = units.list.items[index].tree;
-    const blocks = units.list.items[index].blocks;
     var file_arena = std.heap.ArenaAllocator.init(gpa);
     defer file_arena.deinit();
     const classification = &(try units.classify())[index];
-    const table: Table = try .parse(file_arena.allocator());
-    var found: Found = .{};
-    const instances = &found.instances;
-    var visited: std.AutoHashMapUnmanaged(u32, File) = .empty;
+    const file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
+    const instances = file.instances;
     const notes = summary.notes.items.len;
-    const file: File = .{
-        .gpa = gpa,
-        .arena = arena,
-        .units = units,
-        .index = index,
-        .tree = tree,
-        .blocks = blocks,
-        .messages = messages,
-        .summary = summary,
-        .file_wide = annotations.fileWide(blocks),
-        .functions = classification.functions,
-        .by_node = &classification.by_node,
-        .instances = instances,
-        .unchecked = &found.unchecked,
-        .unresolved = &found.unresolved,
-        .unread = &found.unread,
-        .operators = try operatorsOf(file_arena.allocator(), tree),
-        .visited = &visited,
-        .table = &table,
-    };
     for (classification.endless) |call| try file.unmeasured(call.offset, call.unmeasured);
     for (0..classification.functions.len) |i| try file.function(@intCast(i));
     try file.bodiless();
@@ -258,6 +234,75 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, me
     try file.uncheckedOperations();
     try file.callsFromUnchecked();
     std.mem.sort(Message, summary.notes.items[notes..], {}, earlier);
+}
+
+/// The unit `index` of `units`, one of the run's own, ready to translate.
+/// What only this file needs is allocated from `file_arena`. Provisional
+/// name.
+fn fileAt(gpa: Allocator, arena: Allocator, file_arena: Allocator, units: *Units, index: u32, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!File {
+    const unit = units.list.items[index];
+    const classification = &(try units.classify())[index];
+    const table = try file_arena.create(Table);
+    table.* = try .parse(file_arena);
+    const found = try file_arena.create(Found);
+    found.* = .{};
+    const visited = try file_arena.create(std.AutoHashMapUnmanaged(u32, File));
+    visited.* = .empty;
+    return .{
+        .gpa = gpa,
+        .arena = arena,
+        .units = units,
+        .index = index,
+        .tree = unit.tree,
+        .blocks = unit.blocks,
+        .messages = messages,
+        .summary = summary,
+        .file_wide = annotations.fileWide(unit.blocks),
+        .functions = classification.functions,
+        .by_node = &classification.by_node,
+        .instances = &found.instances,
+        .unchecked = &found.unchecked,
+        .unresolved = &found.unresolved,
+        .unread = &found.unread,
+        .operators = try operatorsOf(file_arena, unit.tree),
+        .visited = visited,
+        .table = table,
+    };
+}
+
+/// What the function `node` states: its contract and, if it is a law or a
+/// lemma with a body, how many of its first statements are hypotheses.
+/// Provisional name.
+pub const Stated = struct { node: Node.Index, contract: Contract, hypotheses: ?usize };
+
+/// What each named function of the unit `index` of `units` states, in
+/// source order, allocated from `arena`. Provisional name.
+pub fn statedBy(gpa: Allocator, arena: Allocator, units: *Units, index: u32) Allocator.Error![]const Stated {
+    var file_arena = std.heap.ArenaAllocator.init(gpa);
+    defer file_arena.deinit();
+    var messages: std.ArrayList(Message) = .empty;
+    var summary: Summary = .{};
+    const file = try fileAt(gpa, arena, file_arena.allocator(), units, index, &messages, &summary);
+    const tree = file.tree;
+    var out: std.ArrayList(Stated) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        const body = tree.nodeTag(node) == .fn_decl;
+        if (!body) {
+            var buffer: [1]Node.Index = undefined;
+            if ((tree.fullFnProto(&buffer, node) orelse continue).name_token == null) continue;
+            // The prototype of a function with a body is a node too.
+            if (tree.tokenTag(tree.lastToken(node) + 1) == .l_brace) continue;
+        }
+        const proof = body and totality.kindOf(tree, file.blocks, node).proof();
+        try out.append(arena, .{ .node = node, .contract = try file.contract(arena, node), .hypotheses = if (proof) try file.hypotheses(node) else null });
+    }
+    std.mem.sort(Stated, out.items, tree, struct {
+        fn less(t: Ast, a: Stated, b: Stated) bool {
+            return t.firstToken(a.node) < t.firstToken(b.node);
+        }
+    }.less);
+    return out.items;
 }
 
 /// The node whose operator each token of `tree` is, for those that
@@ -1438,7 +1483,7 @@ const Status = annotations.Status;
 /// A Zig expression of the file, or of an annotation's text: its tree, the
 /// offset in the file of the tree's first byte, and its node. Provisional
 /// name.
-const Expr = struct {
+pub const Expr = struct {
     tree: Ast,
     base: usize,
     node: Node.Index,
@@ -1465,7 +1510,7 @@ const Expr = struct {
 
 /// What a function promises and requires (contracts spec, design D4).
 /// Provisional name.
-const Contract = struct {
+pub const Contract = struct {
     /// The precondition, one condition for each `assert`.
     pre: []const Expr = &.{},
     post: []const Ensures = &.{},
@@ -1489,7 +1534,7 @@ const Contract = struct {
 };
 
 /// An `ensures |capture| expr` line. Provisional name.
-const Ensures = struct { capture: ?[]const u8, expr: Expr };
+pub const Ensures = struct { capture: ?[]const u8, expr: Expr };
 
 /// The names of `a.b.c`, the tokens `first` to `last` of `tree`, if they
 /// are names joined by `.`, allocated from `arena`.

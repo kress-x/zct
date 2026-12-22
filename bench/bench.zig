@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !u8 {
     var output: Io.Writer.Allocating = .init(arena);
     timing.start(io);
     const began = Io.Clock.awake.now(io);
-    const status = try zct.cli.run(init.gpa, io, Io.Dir.cwd(), check_args.items, &output.writer);
+    const status = try zct.cli.run(init.gpa, io, Io.Dir.cwd(), check_args.items, &output.writer, &output.writer);
     const total: u64 = @intCast(began.untilNow(io, .awake).nanoseconds);
     timing.stop();
 
