@@ -22,17 +22,22 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
-    // Each case in tests/cases/ must make zct print what its comments expect.
-    const run_cases = b.addRunArtifact(b.addExecutable(.{
+    // Each case in tests/cases/ must make zct print what its comments expect,
+    // and so must each file in examples/bugs/: a buggy file its error at the
+    // seeded line, and its fixed twin nothing.
+    const run_cases = b.addExecutable(.{
         .name = "run_cases",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/run_cases.zig"),
             .target = b.graph.host,
         }),
-    }));
-    run_cases.addArtifactArg(exe);
-    run_cases.addDirectoryArg(b.path("tests/cases"));
-    test_step.dependOn(&run_cases.step);
+    });
+    for ([_][]const u8{ "tests/cases", "examples/bugs" }) |cases| {
+        const run = b.addRunArtifact(run_cases);
+        run.addArtifactArg(exe);
+        run.addDirectoryArg(b.path(cases));
+        test_step.dependOn(&run.step);
+    }
 
     // Test files reach the library as `@import("zct")`; a file outside src/
     // cannot import it by path.

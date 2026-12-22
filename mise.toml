@@ -11,6 +11,6 @@ shell = "bash -c"
 env = { OPENSPEC_NO_UPDATE_CHECK = "1" }
 run = [
   "openspec validate --all --strict",
-  "zig fmt --check src tests build.zig",
+  "zig fmt --check src tests examples build.zig",
   "zig build test",
 ]
