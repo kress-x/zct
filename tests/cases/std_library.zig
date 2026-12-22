@@ -194,10 +194,9 @@ fn largest(xs: []const u8) u8 {
     return m;
 }
 
-/// zct cannot tell whether a payload is known at compile time, so it
-/// cannot give the result type.
+/// A payload of a value known only at run time is too, so `@min` takes the
+/// type that holds every result.
 fn payload(xs: []const u8, x: u8) u8 {
-    // expect: 201:62: error: unsupported construct: operand of '@min' that zct cannot tell is known at compile time or not
     if (std.mem.indexOfScalar(u8, xs, x)) |i| return @min(x, i);
     return 0;
 }

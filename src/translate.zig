@@ -1036,6 +1036,7 @@ const File = struct {
         try t.bindings.appendSlice(c.arena, bindings);
         t.run() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Split => unreachable,
             error.Unsupported => {},
         };
     }
@@ -1345,37 +1346,56 @@ fn nullTested(tree: Ast, node: Node.Index) ?Node.Index {
     return null;
 }
 
-/// The `try`, or the `catch` or `orelse` whose right side returns,
-/// breaks, continues or is a block, at the top of the statement `node`,
-/// if there is one.
-fn exitOf(tree: Ast, node: Node.Index) ?Node.Index {
-    const top = switch (tree.nodeTag(node)) {
-        .@"return" => tree.nodeData(node).opt_node.unwrap() orelse return null,
-        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => tree.fullVarDecl(node).?.ast.init_node.unwrap() orelse return null,
-        .assign => tree.nodeData(node).node_and_node[1],
-        else => node,
-    };
-    switch (tree.nodeTag(top)) {
-        .@"try" => return top,
-        .@"catch", .@"orelse" => return switch (tree.nodeTag(tree.nodeData(top).node_and_node[1])) {
-            .@"return", .@"break", .@"continue", .block_two, .block_two_semicolon, .block, .block_semicolon => top,
-            else => null,
-        },
-        else => return null,
+/// Whether code in the statement or expression `node` may leave it, as
+/// `try`, `return`, `break` and `continue` do, or is a labeled block.
+fn mayExit(tree: Ast, node: Node.Index) bool {
+    var token = tree.firstToken(node);
+    const last = tree.lastToken(node);
+    while (token <= last) : (token += 1) {
+        switch (tree.tokenTag(token)) {
+            .keyword_try, .keyword_return, .keyword_break, .keyword_continue => return true,
+            else => {},
+        }
     }
+    return false;
 }
 
-/// Whether the statement `node` never ends normally, by its last word:
-/// a `return`, `break`, `continue` or `unreachable`, or a block whose last
-/// statement is one.
-fn endsInExit(tree: Ast, node: Node.Index) bool {
+/// The label of the block `node`, if it has one.
+fn blockLabel(tree: Ast, node: Node.Index) ?[]const u8 {
+    const lbrace = tree.nodeMainToken(node);
+    return if (tree.tokenTag(lbrace - 1) == .colon) tree.tokenSlice(lbrace - 2) else null;
+}
+
+/// Whether `node` is a block.
+fn isBlock(tree: Ast, node: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
-        .@"return", .@"break", .@"continue", .unreachable_literal => true,
-        .block_two, .block_two_semicolon, .block, .block_semicolon => {
-            var buffer: [2]Node.Index = undefined;
-            const statements = tree.blockStatements(&buffer, node).?;
-            return statements.len > 0 and endsInExit(tree, statements[statements.len - 1]);
+        .block_two, .block_two_semicolon, .block, .block_semicolon => true,
+        else => false,
+    };
+}
+
+/// Whether the expression `node` splits its statement: it is a `try`, a
+/// `return`, `break` or `continue`, a block or a loop, or a part of it may
+/// leave it on some of its paths only, or is a block that yields nothing.
+fn splits(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .@"try", .@"return", .@"break", .@"continue" => true,
+        .block_two, .block_two_semicolon, .block, .block_semicolon => true,
+        .while_simple, .while_cont, .@"while", .for_simple, .@"for" => true,
+        .@"catch", .@"orelse" => isBlock(tree, tree.nodeData(node).node_and_node[1]) or mayExit(tree, node),
+        .@"if", .if_simple => {
+            const full = tree.fullIf(node).?;
+            if (isBlock(tree, full.ast.then_expr)) return true;
+            if (full.ast.else_expr.unwrap()) |e| if (isBlock(tree, e)) return true;
+            return mayExit(tree, node);
         },
+        .@"switch", .switch_comma => {
+            for (tree.fullSwitch(node).?.ast.cases) |case| {
+                if (isBlock(tree, tree.fullSwitchCase(case).?.ast.target_expr)) return true;
+            }
+            return mayExit(tree, node);
+        },
+        .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => mayExit(tree, node),
         else => false,
     };
 }
@@ -1584,13 +1604,22 @@ const Type = union(enum) {
             .array => |a| to == .array and a.len == to.array.len and a.elem.same(to.array.elem.*),
             .void => to == .void,
             .enumeration => |a| to == .enumeration and a.same(to.enumeration),
-            .optional => |a| to == .optional and a.child.same(to.optional.child.*),
-            .error_union => |a| to == .error_union and a.payload.same(to.error_union.payload.*),
+            .optional => |a| to == .optional and a.child.becomes(to.optional.child.*),
+            .error_union => |a| to == .error_union and a.payload.becomes(to.error_union.payload.*),
             .error_set => to == .error_set,
             .structure => |a| to == .structure and a.same(to.structure),
             .tagged_union => |a| to == .tagged_union and a.same(to.tagged_union),
             .unknown => |a| to == .unknown and a.same(to.unknown),
             .pointer => |a| to == .pointer and (a.mutable or !to.pointer.mutable) and a.child.same(to.pointer.child.*),
+        };
+    }
+
+    /// Whether an optional or error union of `a` coerces to one of `b`: they
+    /// are the same, but a slice or pointer may become `const`.
+    fn becomes(a: Type, b: Type) bool {
+        return switch (a) {
+            .slice, .pointer => a.coerces(b),
+            else => a.same(b),
         };
     }
 
@@ -1813,6 +1842,10 @@ const Local = struct {
 /// known to be active. Provisional name.
 const Narrowed = struct { path: []const u8, value: Value };
 
+/// The name token of a capture, and whether Zig knows what it holds at
+/// compile time, as `Local.known`. Provisional name.
+const Capture = struct { token: Ast.TokenIndex, known: ?bool };
+
 /// A local, or a field of one at `path`, such as `.a.b` for `s.a.b`.
 /// Provisional name.
 const Place = struct { local: usize, path: []const u8 };
@@ -1922,6 +1955,51 @@ const Frame = struct {
     /// How the function returns when the statements run out: they are the
     /// deferred code of a path that leaves it.
     exit: ?*const Exit = null,
+    /// What follows the statements where that is no frame: the rest of the
+    /// statement that an expression is part of. `next` is then only where
+    /// the code is, for a path that leaves it. Provisional name.
+    then: ?*const K = null,
+    /// The labeled block or loop whose end this is, where a `break` out of
+    /// it goes.
+    block: ?Ending = null,
+};
+
+/// The end of a labeled block, or of any block or loop that yields a value,
+/// as `yields` says. Provisional name.
+const Ending = struct { label: ?[]const u8, yields: ?*const Yield = null };
+
+/// The statement being translated, what follows it, and, if some part of
+/// it may leave it, as `try` does, the values of its parts so far, since
+/// the paths after that part translate the statement again (design D2).
+/// Provisional name.
+const Step = struct {
+    s: Statement,
+    rest: *const Frame,
+    exits: bool,
+    memo: ?*const Memo = null,
+};
+
+/// The value of the expression `node`, evaluated already: as `expressionAs`
+/// gives it if `typed`, or else as `expression` does. The latest entry
+/// wins. Provisional name.
+const Memo = struct { node: Node.Index, value: Value, typed: bool, next: ?*const Memo };
+
+/// A part of a statement whose paths each translate the rest of the
+/// statement: a `try`, or an expression with a prong that leaves the
+/// statement or is a block. `ty` is the type the code expects of it, if it
+/// expects one, and `typed` says whether `expressionAs` evaluates it.
+/// Provisional name.
+const Split = struct { node: Node.Index, ty: ?Type, typed: bool, mode: Mode };
+
+/// Where the paths of the split `of` go on: each gives `of.node` its value
+/// in `step`, then goes on with `k`. Provisional name.
+const Yield = struct {
+    step: Step,
+    of: Split,
+    k: *const K,
+    /// The type of the first path's value, if `of.ty` is null: each path's
+    /// must be the same.
+    seen: *?Type,
 };
 
 /// The expression of a `defer`, or of an `errdefer` if `errors`.
@@ -1936,6 +2014,10 @@ const Exit = union(enum) { value: Returned, ok: Returned, err: Operand };
 /// The `return` at `token`, or the end of the body, and the value it
 /// returns, if any, with the expression it comes from. Provisional name.
 const Returned = struct { token: Ast.TokenIndex, result: ?struct { node: Node.Index, value: Value } = null };
+
+/// What a `break` or `continue` leaves: a loop, or a labeled block, by the
+/// frame at its end. Provisional name.
+const Exited = union(enum) { loop: *const Loop, block: *const Frame };
 
 /// The way back to the head of `loop`. Provisional name.
 const Back = struct { loop: *const Loop, via: Via };
@@ -1953,8 +2035,8 @@ const Loop = struct {
     rest: *const Frame,
     /// The continue expression of a `while`, where a `continue` goes.
     cont: []const Statement,
-    /// The loop this one is in, if any.
-    outer: ?*const Loop,
+    /// Where a loop that yields a value goes on with it.
+    yields: ?*const Yield,
     /// The level of the recursive function.
     self: u32,
     /// The locals the loop assigns, by index in `locals`.
@@ -2002,8 +2084,22 @@ const K = union(enum) {
     /// An iteration of a loop: bind the captures of a `for` loop, then run
     /// the body.
     iteration: *const Loop,
+    /// Translate the current statement, whose parts evaluated so far the
+    /// `Step` holds, and what follows it.
+    step,
+    /// The paths of a split.
+    split: *const Yield,
+    /// The prong `node` of a split: its value, or how it leaves.
+    arm: struct { node: Node.Index, to: *const Yield },
+    /// Go on after a split with its value.
+    yield: struct { value: Value, to: *const Yield },
+    /// Go on after a block that ends a prong of a split.
+    ended: *const Yield,
+    /// `if (x) |capture|`, or `while`: test the optional or error union `x`.
+    captured: struct { node: Node.Index, capture: ?Ast.TokenIndex, err: ?Ast.TokenIndex, yes: *const K, no: *const K },
 };
 
+const k_step: K = .step;
 const k_true: K = .{ .boolean = true };
 const k_false: K = .{ .boolean = false };
 
@@ -2019,8 +2115,8 @@ const Compare = struct { decide: core.Builtin, a: Value, b: Value, negate: bool 
 const Mode = union(enum) { plain, @"return": Ast.TokenIndex };
 
 /// What the prongs of an `if` or `switch` do: run statements and then
-/// those of the frame, or yield a value of type `ty`.
-const ArmMode = union(enum) { statement: *const Frame, value: struct { ty: Type, mode: Mode } };
+/// those of the frame, yield a value of type `ty`, or go on after a split.
+const ArmMode = union(enum) { statement: *const Frame, value: struct { ty: Type, mode: Mode }, split: *const Yield };
 
 /// A comparison: known, a decision on integers, or a bool to switch on.
 const Comparison = union(enum) {
@@ -2159,12 +2255,15 @@ const Translation = struct {
     /// The types with a name of their own in the core that the translation
     /// has met.
     named_types: std.ArrayList(NamedType) = .empty,
-    /// The `try`, `catch` or `orelse` at the top of the statement being
-    /// translated again in the prong where it yields `value`.
-    unwrapped: ?struct { node: Node.Index, value: Value } = null,
+    /// The statement being translated. Provisional name.
+    step: Step = .{ .s = undefined, .rest = undefined, .exits = false },
+    /// What `error.Split` splits the current statement at.
+    split: Split = undefined,
 
     /// `Unsupported` means the error is reported and the translation ends.
-    const Error = Allocator.Error || error{Unsupported};
+    /// `Split` means that the current statement goes on once for each path
+    /// of `split` (`guard`).
+    const Error = Allocator.Error || error{ Unsupported, Split };
 
     fn run(t: *Translation) Error!void {
         const tree = t.file.tree;
@@ -2196,6 +2295,7 @@ const Translation = struct {
             t.quiet = false;
             _ = try t.bind(.lambda, .zero, "_", p catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Split => unreachable,
                 error.Unsupported => if (real) continue else return error.Unsupported,
             });
         }
@@ -2325,6 +2425,7 @@ const Translation = struct {
         t.quiet = false;
         const level = try t.bind(.lambda, .many, name, ty catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Split => unreachable,
             error.Unsupported => return t.opaque_callees.append(t.c.arena, name),
         });
         try t.callees.append(t.c.arena, .{ .name = name, .level = level, .names = names.items, .params = params.items, .ret = ret, .contract = contract, .function = t.file.by_node.get(decl) });
@@ -3095,7 +3196,7 @@ const Translation = struct {
         return t.unpackBy(term, ty, &.{}, &.{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // With no postcondition, there is nothing to translate.
-            error.Unsupported => unreachable,
+            error.Split, error.Unsupported => unreachable,
         };
     }
 
@@ -3380,12 +3481,13 @@ const Translation = struct {
             if (frame.statements.len == 0) {
                 if (frame.exit) |e| return t.close(mark, try t.leave(e.*));
                 if (frame.back) |back| return t.close(mark, try t.backEdge(back.loop, back.via));
+                if (frame.then) |k| return t.close(mark, try t.guard(k));
                 const next = frame.next orelse return t.close(mark, try t.fallOff());
                 frame = next.*;
                 continue;
             }
             // The rest of a `defer`'s frame is not deferred again.
-            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back, .exit = frame.exit });
+            const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back, .exit = frame.exit, .then = frame.then, .block = frame.block });
             if (try t.statement(frame.statements[0], rest)) |term| return t.close(mark, term);
             frame = rest.*;
         }
@@ -3393,16 +3495,17 @@ const Translation = struct {
 
     /// The deferred code that a path leaving the blocks of `from` runs,
     /// innermost first: each `defer`'s, and each `errdefer`'s too if
-    /// `errors`. A path that goes back to the head of the loop `until`, or
-    /// leaves it, leaves the blocks inside its body only; with no loop, it
-    /// leaves the function.
-    fn deferredCode(t: *Translation, from: *const Frame, errors: bool, until: ?*const Loop) Allocator.Error![]const Statement {
+    /// `errors`. A path that goes back to the head of a loop, or leaves it,
+    /// leaves the blocks inside its body only, and one that leaves a block
+    /// leaves those inside it; with no target, it leaves the function.
+    fn deferredCode(t: *Translation, from: *const Frame, errors: bool, until: ?Exited) Allocator.Error![]const Statement {
         var code: std.ArrayList(Statement) = .empty;
         var f: ?*const Frame = from;
         while (f) |frame| {
             if (frame.deferred) |d| if (errors or !d.errors) try code.append(t.c.arena, d.statement);
+            if (until) |u| if (u == .block and u.block == frame) break;
             if (frame.back) |back| {
-                if (back.loop == until) break;
+                if (until) |u| if (u == .loop and u.loop == back.loop) break;
                 f = back.loop.rest;
             } else f = frame.next;
         }
@@ -3499,8 +3602,24 @@ const Translation = struct {
     /// unsupported.
     fn statement(t: *Translation, s: Statement, rest: *const Frame) Error!?Term {
         const source = t.source;
-        defer t.source = source;
+        const step = t.step;
+        defer {
+            t.source = source;
+            t.step = step;
+        }
         t.source = s.source;
+        t.step = .{ .s = s, .rest = rest, .exits = !s.source.ghost and mayExit(s.source.tree, s.node) };
+        return t.stepOn() catch |err| switch (err) {
+            error.Split => return try t.splitThen(&k_step),
+            else => |e| return e,
+        };
+    }
+
+    /// Translates the current statement, as `statement` does, whose parts
+    /// evaluated so far keep their values.
+    fn stepOn(t: *Translation) Error!?Term {
+        const s = t.step.s;
+        const rest = t.step.rest;
         const node = s.node;
         const ghost = s.source.ghost;
         const tree = t.source.tree;
@@ -3510,10 +3629,6 @@ const Translation = struct {
             else => false,
         };
         if (!ghost and !loop_tag) try t.noBlockAt(tree.firstToken(node));
-        if (exitOf(tree, node)) |e| {
-            const again = if (t.unwrapped) |u| u.node == e else false;
-            if (!again) return try t.exitStatement(s, rest, e);
-        }
         switch (tag) {
             .@"return" => {
                 const token = tree.nodeMainToken(node);
@@ -3540,6 +3655,8 @@ const Translation = struct {
                     .back = rest.back,
                     .deferred = .{ .statement = .{ .node = expr, .source = s.source }, .errors = errors },
                     .exit = rest.exit,
+                    .then = rest.then,
+                    .block = rest.block,
                 });
                 return try t.sequence(.{ .statements = rest.statements, .next = tail });
             },
@@ -3613,11 +3730,10 @@ const Translation = struct {
             },
             .if_simple, .@"if" => {
                 const full = tree.fullIf(node).?;
-                if (full.error_token) |token| return t.unsupportedAt(token, "capture", .{});
                 const yes = try t.kPointer(.{ .frame = .{ .statements = try t.one(full.ast.then_expr), .next = rest } });
                 const else_statements = if (full.ast.else_expr.unwrap()) |e| try t.one(e) else &.{};
                 const no = try t.kPointer(.{ .frame = .{ .statements = else_statements, .next = rest } });
-                if (full.payload_token) |token| return try t.nullBranch(full.ast.cond_expr, full.ast.cond_expr, token, no, yes, t.return_motive);
+                if (full.payload_token) |token| return try t.captureBranch(full.ast.cond_expr, token, full.error_token, yes, no, t.return_motive);
                 return try t.branch(.{ .expr = full.ast.cond_expr }, yes, no, t.return_motive);
             },
             .@"switch", .switch_comma => return try t.switchNode(node, .{ .statement = rest }),
@@ -3648,25 +3764,40 @@ const Translation = struct {
                 return null;
             },
             .block_two, .block_two_semicolon, .block, .block_semicolon => {
-                const lbrace = tree.nodeMainToken(node);
-                if (tree.tokenTag(lbrace - 1) == .colon) return t.unsupportedAt(lbrace - 2, "labeled block", .{});
-                return try t.sequence(.{ .statements = try t.statements(node), .next = rest });
+                const label = blockLabel(tree, node) orelse return try t.sequence(.{ .statements = try t.statements(node), .next = rest });
+                const end = try t.framePointer(.{ .statements = &.{}, .next = rest, .block = .{ .label = label } });
+                return try t.sequence(.{ .statements = try t.statements(node), .next = end });
             },
-            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => return try t.loop(node, rest),
+            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => return try t.loop(node, rest, null),
             .@"break", .@"continue" => {
                 const token = tree.nodeMainToken(node);
                 const word = tree.tokenSlice(token);
                 if (ghost) return t.failAt(token, "ghost code cannot {s}", .{word});
                 const opt_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
-                if (opt_rhs.unwrap()) |rhs| return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
-                const target = try t.targetLoop(rest, opt_label.unwrap(), node);
+                const target = try t.exited(rest, opt_label.unwrap(), node);
+                if (opt_rhs.unwrap()) |rhs| {
+                    const yields = switch (target) {
+                        .loop => |l| l.yields,
+                        .block => |frame| frame.block.?.yields,
+                    };
+                    if (tag == .@"continue") return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
+                    const y = yields orelse return t.unsupported(node);
+                    const value = if (y.of.ty) |ty| try t.expressionAs(rhs, ty, y.of.mode) else try t.expression(rhs);
+                    const k = try t.kPointer(.{ .yield = .{ .value = value, .to = y } });
+                    return try t.sequence(.{ .statements = try t.deferredCode(rest, false, target), .next = null, .then = k });
+                }
                 const code = try t.deferredCode(rest, false, target);
-                if (tag == .@"break") return try t.sequence(.{ .statements = code, .next = target.rest });
-                return try t.sequence(.{ .statements = code, .next = try t.framePointer(.{
-                    .statements = target.cont,
-                    .next = null,
-                    .back = .{ .loop = target, .via = .{ .offset = t.offset(token), .kind = .@"continue" } },
-                }) });
+                switch (target) {
+                    .block => |frame| return try t.sequence(.{ .statements = code, .next = frame }),
+                    .loop => |l| {
+                        if (tag == .@"break") return try t.sequence(.{ .statements = code, .next = l.rest });
+                        return try t.sequence(.{ .statements = code, .next = try t.framePointer(.{
+                            .statements = l.cont,
+                            .next = null,
+                            .back = .{ .loop = l, .via = .{ .offset = t.offset(token), .kind = .@"continue" } },
+                        }) });
+                    },
+                }
             },
             else => return t.unsupported(node),
         }
@@ -3786,26 +3917,24 @@ const Translation = struct {
         return t.unsupported(node);
     }
 
-    /// The innermost loop whose body `frame` is in, if any.
-    fn enclosingLoop(frame: ?*const Frame) ?*const Loop {
-        var f = frame;
-        while (f) |current| : (f = current.next) {
-            if (current.back) |back| return back.loop;
-        }
-        return null;
-    }
-
-    /// The loop that the `break` or `continue` `node`, followed by `rest`,
-    /// leaves: the innermost one, or the one called `label`.
-    fn targetLoop(t: *Translation, rest: *const Frame, label: ?Ast.TokenIndex, node: Node.Index) Error!*const Loop {
+    /// What the `break` or `continue` `node`, followed by `rest`, leaves:
+    /// the innermost loop, or the loop or block called `label`.
+    fn exited(t: *Translation, rest: *const Frame, label: ?Ast.TokenIndex, node: Node.Index) Error!Exited {
         const tree = t.source.tree;
-        var target = enclosingLoop(rest) orelse return t.unsupported(node);
-        const token = label orelse return target;
-        const name = tree.tokenSlice(token);
-        while (true) {
-            if (target.label) |l| if (std.mem.eql(u8, l, name)) return target;
-            target = target.outer orelse return t.unsupportedAt(token, "'{s}' to label '{s}'", .{ tree.tokenSlice(tree.nodeMainToken(node)), name });
+        const name = if (label) |token| tree.tokenSlice(token) else null;
+        var f: ?*const Frame = rest;
+        while (f) |frame| {
+            if (frame.block) |b| if (name != null and b.label != null and std.mem.eql(u8, b.label.?, name.?)) return .{ .block = frame };
+            const back = frame.back orelse {
+                f = frame.next;
+                continue;
+            };
+            const n = name orelse return .{ .loop = back.loop };
+            if (back.loop.label) |l| if (std.mem.eql(u8, l, n)) return .{ .loop = back.loop };
+            f = back.loop.rest;
         }
+        const token = label orelse return t.unsupported(node);
+        return t.unsupportedAt(token, "'{s}' to label '{s}'", .{ tree.tokenSlice(tree.nodeMainToken(node)), name.? });
     }
 
     /// The `while` or `for` loop `node`, followed by `rest`, as a call of a
@@ -3813,9 +3942,10 @@ const Translation = struct {
     /// D3). The function's parameters are those locals, each with the range
     /// of its type, the iteration counter, and a proof of each invariant;
     /// its body runs an iteration and calls the function again, or runs the
-    /// loop's `else` and then `rest`. So a local the loop assigns keeps only
+    /// loop's `else` and then `rest`, or, where the loop yields a value, goes
+    /// on after the split `yields`. So a local the loop assigns keeps only
     /// the range of its type and the invariants at the loop's head.
-    fn loop(t: *Translation, node: Node.Index, rest: *const Frame) Error!Term {
+    fn loop(t: *Translation, node: Node.Index, rest: *const Frame, yields: ?*const Yield) Error!Term {
         const tree = t.source.tree;
         const first = tree.firstToken(node);
         const main = tree.nodeMainToken(node);
@@ -3827,6 +3957,8 @@ const Translation = struct {
         var else_expr: ?Node.Index = null;
         var cond_expr: ?Node.Index = null;
         var cont_expr: ?Node.Index = null;
+        var cond_capture: ?Ast.TokenIndex = null;
+        var error_capture: ?Ast.TokenIndex = null;
         var for_inputs: []const Node.Index = &.{};
         var capture: Ast.TokenIndex = undefined;
         if (tree.fullFor(node)) |full| {
@@ -3839,7 +3971,8 @@ const Translation = struct {
         } else {
             const full = tree.fullWhile(node).?;
             if (full.inline_token) |token| return t.unsupportedAt(token, "'inline' loop", .{});
-            if (full.payload_token orelse full.error_token) |token| return t.unsupportedAt(token, "capture of a 'while' loop", .{});
+            cond_capture = full.payload_token;
+            error_capture = full.error_token;
             label = full.label_token;
             then_expr = full.ast.then_expr;
             else_expr = full.ast.else_expr.unwrap();
@@ -3985,7 +4118,7 @@ const Translation = struct {
             .label = if (label) |token| tree.tokenSlice(token) else null,
             .rest = rest,
             .cont = cont.statements,
-            .outer = enclosingLoop(rest),
+            .yields = yields,
             .self = self,
             .vars = vars.items,
             .counter = head_counter,
@@ -3999,11 +4132,14 @@ const Translation = struct {
         };
         t.loops += 1;
         const iterate = try t.kPointer(.{ .iteration = l });
-        const exit = try t.kPointer(.{ .frame = .{ .statements = if (else_expr) |e| try t.one(e) else &.{}, .next = rest } });
-        var body = if (cond_expr) |cond|
-            try t.branch(.{ .expr = cond }, iterate, exit, t.return_motive)
+        const exit = try t.kPointer(if (yields != null and else_expr != null)
+            .{ .arm = .{ .node = else_expr.?, .to = yields.? } }
         else
-            try t.decide(.{ .decide = .decideLt, .a = .{ .operand = .{ .level = head_counter }, .ty = usize_ty }, .b = count.? }, iterate, exit, t.return_motive);
+            .{ .frame = .{ .statements = if (else_expr) |e| try t.one(e) else &.{}, .next = rest } });
+        var body = if (cond_expr) |cond| if (cond_capture) |token|
+            try t.guard(try t.kPointer(.{ .captured = .{ .node = cond, .capture = token, .err = error_capture, .yes = iterate, .no = exit } }))
+        else
+            try t.branch(.{ .expr = cond }, iterate, exit, t.return_motive) else try t.decide(.{ .decide = .decideLt, .a = .{ .operand = .{ .level = head_counter }, .ty = usize_ty }, .b = count.? }, iterate, exit, t.return_motive);
         body = try t.close(params_end, body);
         i = t.binders.items.len;
         while (i > d + 1) {
@@ -4537,6 +4673,17 @@ const Translation = struct {
     }
 
     fn branchExpr(t: *Translation, node: Node.Index, yes: *const K, no: *const K, motive: Term) Error!Term {
+        const mark = t.binders.items.len;
+        return t.branchOnce(node, yes, no, motive) catch |err| switch (err) {
+            error.Split => {
+                const again = try t.kPointer(.{ .cond = .{ .cond = .{ .expr = node }, .then = yes, .@"else" = no } });
+                return t.close(mark, try t.splitThen(again));
+            },
+            else => |e| return e,
+        };
+    }
+
+    fn branchOnce(t: *Translation, node: Node.Index, yes: *const K, no: *const K, motive: Term) Error!Term {
         const tree = t.source.tree;
         if (nullTested(tree, node)) |x| {
             const is_null = tree.nodeTag(node) == .equal_equal;
@@ -4717,9 +4864,11 @@ const Translation = struct {
     /// assignments stay in it.
     fn arm(t: *Translation, k: *const K, motive: Term) Error!Term {
         const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const step = t.step;
         _ = try t.bind(.branch, .many, "_", undefined);
         const body = try t.runK(k, motive);
         t.pop();
+        t.step = step;
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, locals);
         return body;
@@ -4733,7 +4882,151 @@ const Translation = struct {
             .boolean => |b| t.ref(.{ .boolean = b }),
             .absurd => |a| t.absurdAt(a.token, motive, a.claim, a.kind, a.assumed, a.floor),
             .iteration => |l| t.iteration(l),
+            .step => try t.stepOn() orelse try t.sequence(t.step.rest.*),
+            .split => |y| t.splitPaths(y),
+            .arm => |a| {
+                const mark = t.binders.items.len;
+                const term = t.splitArm(a.node, a.to) catch |err| switch (err) {
+                    error.Split => try t.splitThen(k),
+                    else => |e| return e,
+                };
+                return t.close(mark, term);
+            },
+            .yield => |v| t.yielded(v.value, v.to),
+            .ended => |y| {
+                const ty = y.of.ty orelse y.seen.* orelse .void;
+                if (ty == .void) {
+                    const mark = t.binders.items.len;
+                    const nothing: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .void };
+                    return t.close(mark, try t.yielded(nothing, y));
+                }
+                // Zig checks that a block that yields nothing where a value
+                // is expected never ends.
+                return t.absurdAt(y.step.s.source.tree.lastToken(y.of.node), motive, "the block never ends", "unreachable", true, null);
+            },
+            .captured => |c| t.captureBranch(c.node, c.capture, c.err, c.yes, c.no, motive),
         };
+    }
+
+    /// Runs `k`, code of the current statement, once for each path of a
+    /// split in it.
+    fn guard(t: *Translation, k: *const K) Error!Term {
+        const mark = t.binders.items.len;
+        const term = t.runK(k, t.return_motive) catch |err| switch (err) {
+            error.Split => try t.splitThen(k),
+            else => |e| return e,
+        };
+        return t.close(mark, term);
+    }
+
+    /// The paths of the current split, each going on with `k`, which
+    /// translates again the code that the split is in.
+    fn splitThen(t: *Translation, k: *const K) Error!Term {
+        const y = try t.c.arena.create(Yield);
+        const seen = try t.c.arena.create(?Type);
+        seen.* = null;
+        y.* = .{ .step = t.step, .of = t.split, .k = k, .seen = seen };
+        return t.guard(try t.kPointer(.{ .split = y }));
+    }
+
+    /// Splits the current statement at its part `node`, of which the code
+    /// expects the type `ty`, if it is given.
+    fn splitAt(t: *Translation, node: Node.Index, ty: ?Type, typed: bool, mode: Mode) Error {
+        // An expression that joins its paths has no split in it.
+        if (t.joining > 0 or !t.step.exits) {
+            const main = t.source.tree.nodeMainToken(node);
+            return t.unsupportedAt(main, "'{s}' inside an expression", .{t.source.tree.tokenSlice(main)});
+        }
+        t.split = .{ .node = node, .ty = ty, .typed = typed, .mode = mode };
+        t.expected = null;
+        return error.Split;
+    }
+
+    /// Records the value of `node`, evaluated in the current statement.
+    fn remember(t: *Translation, node: Node.Index, value: Value, typed: bool) Allocator.Error!void {
+        if (!t.step.exits or t.joining > 0) return;
+        const memo = try t.c.arena.create(Memo);
+        memo.* = .{ .node = node, .value = value, .typed = typed, .next = t.step.memo };
+        t.step.memo = memo;
+    }
+
+    /// The value of `node`, if the current statement evaluated it already.
+    fn remembered(t: *Translation, node: Node.Index, typed: bool) ?Value {
+        var memo = t.step.memo;
+        while (memo) |m| : (memo = m.next) {
+            if (m.node == node and m.typed == typed) return m.value;
+        }
+        return null;
+    }
+
+    /// Goes on after the split `y` with its value.
+    fn yielded(t: *Translation, value: Value, y: *const Yield) Error!Term {
+        const step = t.step;
+        const source = t.source;
+        defer {
+            t.step = step;
+            t.source = source;
+        }
+        t.step = y.step;
+        t.source = y.step.s.source;
+        if (y.of.ty == null) {
+            if (y.seen.*) |ty| {
+                if (!ty.coerces(value.ty) or !value.ty.coerces(ty)) return t.unsupportedAt(t.source.tree.firstToken(y.of.node), "an expression that is '{s}' on one path and '{s}' on another", .{ ty.name(), value.ty.name() });
+            } else y.seen.* = value.ty;
+        }
+        try t.remember(y.of.node, value, y.of.typed);
+        return t.guard(y.k);
+    }
+
+    /// The paths of the split `y`: each gives `y.of.node` a value and goes
+    /// on after it, or leaves the statement.
+    fn splitPaths(t: *Translation, y: *const Yield) Error!Term {
+        const tree = t.source.tree;
+        const node = y.of.node;
+        switch (tree.nodeTag(node)) {
+            .@"try", .@"catch", .@"orelse" => return t.unwrapPaths(y),
+            .@"return", .@"break", .@"continue", .@"if", .if_simple, .@"switch", .switch_comma, .block_two, .block_two_semicolon, .block, .block_semicolon => return t.splitArm(node, y),
+            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
+                const end = try t.framePointer(.{ .statements = &.{}, .next = t.step.rest, .then = try t.kPointer(.{ .ended = y }) });
+                return t.loop(node, end, y);
+            },
+            else => {
+                const yes = try t.kPointer(.{ .yield = .{ .value = .{ .operand = .{ .boolean = true }, .ty = .bool }, .to = y } });
+                const no = try t.kPointer(.{ .yield = .{ .value = .{ .operand = .{ .boolean = false }, .ty = .bool }, .to = y } });
+                return t.branch(.{ .expr = node }, yes, no, t.return_motive);
+            },
+        }
+    }
+
+    /// The prong `node` of the split `y`: a value, after which the path goes
+    /// on after the split, or code that leaves the statement or is a block.
+    fn splitArm(t: *Translation, node: Node.Index, y: *const Yield) Error!Term {
+        const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .grouped_expression => return t.splitArm(tree.nodeData(node).node_and_token[0], y),
+            .@"return", .@"break", .@"continue" => return t.sequence(.{ .statements = try t.one(node), .next = t.step.rest }),
+            .unreachable_literal => return t.impossible(tree.nodeMainToken(node), t.return_motive),
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                const end = try t.framePointer(.{
+                    .statements = &.{},
+                    .next = t.step.rest,
+                    .then = try t.kPointer(.{ .ended = y }),
+                    .block = .{ .label = blockLabel(tree, node), .yields = y },
+                });
+                return t.sequence(.{ .statements = try t.statements(node), .next = end });
+            },
+            .@"if", .if_simple => if (splits(tree, node) and t.remembered(node, y.of.typed) == null) {
+                const full = tree.fullIf(node).?;
+                const yes = try t.kPointer(.{ .arm = .{ .node = full.ast.then_expr, .to = y } });
+                const no = try t.kPointer(if (full.ast.else_expr.unwrap()) |e| .{ .arm = .{ .node = e, .to = y } } else .{ .ended = y });
+                if (full.payload_token) |token| return t.captureBranch(full.ast.cond_expr, token, full.error_token, yes, no, t.return_motive);
+                return t.branch(.{ .expr = full.ast.cond_expr }, yes, no, t.return_motive);
+            },
+            .@"switch", .switch_comma => if (splits(tree, node) and t.remembered(node, y.of.typed) == null) return t.switchNode(node, .{ .split = y }),
+            else => {},
+        }
+        const value = if (y.of.ty) |ty| try t.expressionAs(node, ty, y.of.mode) else try t.expression(node);
+        return t.yielded(value, y);
     }
 
     /// The `if` or `switch` `node`, or a prong of one, as a value of type
@@ -4744,10 +5037,9 @@ const Translation = struct {
             .grouped_expression => return t.joinArm(tree.nodeData(node).node_and_token[0], ty, mode),
             .@"if" => {
                 const full = tree.fullIf(node).?;
-                if (full.error_token) |token| return t.unsupportedAt(token, "capture", .{});
                 const yes = try t.kPointer(.{ .value = .{ .node = full.ast.then_expr, .ty = ty, .mode = mode } });
                 const no = try t.kPointer(.{ .value = .{ .node = full.ast.else_expr.unwrap().?, .ty = ty, .mode = mode } });
-                if (full.payload_token) |token| return t.nullBranch(full.ast.cond_expr, full.ast.cond_expr, token, no, yes, try t.refined(ty));
+                if (full.payload_token) |token| return t.captureBranch(full.ast.cond_expr, token, full.error_token, yes, no, try t.refined(ty));
                 return t.branch(.{ .expr = full.ast.cond_expr }, yes, no, try t.refined(ty));
             },
             .if_simple => return t.unsupported(node),
@@ -4791,7 +5083,21 @@ const Translation = struct {
 
     /// `node` as a value of type `ty`, which Zig must coerce it to.
     fn expressionAs(t: *Translation, node: Node.Index, ty: Type, mode: Mode) Error!Value {
+        if (t.remembered(node, true)) |value| return value;
+        const value = try t.evaluateAs(node, ty, mode);
+        try t.remember(node, value, true);
+        return value;
+    }
+
+    fn evaluateAs(t: *Translation, node: Node.Index, ty: Type, mode: Mode) Error!Value {
         const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .@"if", .if_simple, .@"switch", .switch_comma, .block_two, .block_two_semicolon, .block, .block_semicolon, .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
+                if (t.remembered(node, false)) |value| return t.coerced(node, value, ty, mode);
+                if (splits(tree, node)) return t.splitAt(node, ty, true, mode);
+            },
+            else => {},
+        }
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.expressionAs(tree.nodeData(node).node_and_token[0], ty, mode),
             .@"if", .if_simple, .@"switch", .switch_comma => {
@@ -4957,10 +5263,11 @@ const Translation = struct {
             return t.mismatch(node, opt.ty, .{ .optional = .{ .name = "null", .child = &.void } });
         }
         const child = opt.ty.optional.child.*;
+        const captured = try t.captureOf(capture, x);
         const narrow: ?Narrowing = if (try t.placeOf(x)) |place| .{ .place = place, .value = opt } else null;
-        if (opt.payload) |p| return t.close(mark, try t.withPayload(some, motive, .{ .operand = p, .ty = child }, null, capture));
+        if (opt.payload) |p| return t.close(mark, try t.withPayload(some, motive, .{ .operand = p, .ty = child }, null, captured));
         const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.?", .{try operandText(t.file.arena, tree, x)});
-        const some_body = try t.armWith(some, motive, child, name, narrow, capture, opt.promised);
+        const some_body = try t.armWith(some, motive, child, name, narrow, captured, opt.promised);
         const branches = try t.c.arena.dupe(core.Branch, &.{
             .{ .name = "none", .binder = "_", .body = try t.arm(none, motive) },
             .{ .name = "some", .binder = "_", .body = some_body },
@@ -4968,16 +5275,42 @@ const Translation = struct {
         return t.close(mark, try t.c.match(.many, try t.ref(opt.operand), "_", motive, branches));
     }
 
+    /// `if (x) |capture| yes else no`, or `while`, where `no` captures the
+    /// error at `err` if `x` is an error union.
+    fn captureBranch(t: *Translation, x: Node.Index, capture: ?Ast.TokenIndex, err: ?Ast.TokenIndex, yes: *const K, no: *const K, motive: Term) Error!Term {
+        const tree = t.source.tree;
+        const error_token = err orelse return t.nullBranch(x, x, capture, no, yes, motive);
+        if (capture) |token| if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
+        const mark = t.binders.items.len;
+        const unwraps: ?CallValue = switch (tree.nodeTag(x)) {
+            .call_one, .call_one_comma, .call, .call_comma => try t.callValue(x),
+            else => null,
+        };
+        const value = if (unwraps) |c| c.value else try t.expression(x);
+        if (value.ty != .error_union) return t.unsupportedAt(error_token, "capture of '{s}'", .{value.ty.name()});
+        const failed = try t.armWith(no, motive, try t.errorSetOf(value.ty), "_", null, try t.captureOf(error_token, x), null);
+        const promised: ?Promised = if (unwraps) |c| .{ .post = c.post, .scope = c.scope, .at = t.offset(tree.firstToken(x)) } else null;
+        const name = if (capture) |token| tree.tokenSlice(token) else "_";
+        const succeeded = try t.armWith(yes, motive, value.ty.error_union.payload.*, name, null, try t.captureOf(capture, x), if (promised) |*p| p else null);
+        const branches = try t.c.arena.dupe(core.Branch, &.{
+            .{ .name = "err", .binder = "_", .body = failed },
+            .{ .name = "ok", .binder = "_", .body = succeeded },
+        });
+        return t.close(mark, try t.c.match(.many, try t.ref(value.operand), "_", motive, branches));
+    }
+
     /// A prong that binds a payload of type `ty`, which the notes call
     /// `name`, and goes on with `k` as `withPayload` does. The payload
     /// meets what a callee `promised` of it, if given.
-    fn armWith(t: *Translation, k: *const K, motive: Term, ty: Type, name: []const u8, narrow: ?Narrowing, capture: ?Ast.TokenIndex, promised: ?*const Promised) Error!Term {
+    fn armWith(t: *Translation, k: *const K, motive: Term, ty: Type, name: []const u8, narrow: ?Narrowing, capture: ?Capture, promised: ?*const Promised) Error!Term {
+        const step = t.step;
         const level = try t.bind(.branch, .many, name, undefined);
         const inner = t.binders.items.len;
         const payload = try t.unpack(try t.ref(.{ .level = level }), ty);
         if (promised) |p| try t.assumeEnsures(p.post, p.scope, payload, p.at);
         const body = try t.close(inner, try t.withPayload(k, motive, payload, narrow, capture));
         t.pop();
+        t.step = step;
         return body;
     }
 
@@ -5006,7 +5339,7 @@ const Translation = struct {
         const motive = try t.refined(payload);
         const w = t.writes;
         t.joining += 1;
-        const err_body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, capture, null);
+        const err_body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, try t.captureOf(capture, lhs), null);
         t.leaveJoin(w);
         const branches = try t.c.arena.dupe(core.Branch, &.{
             .{ .name = "err", .binder = "_", .body = err_body },
@@ -5019,15 +5352,14 @@ const Translation = struct {
         return value;
     }
 
-    /// The statement `s`, followed by `rest`, whose `try`, `catch` or
-    /// `orelse` `e` may leave the function or loop: a prong for each
-    /// variant of `e`'s operand, where the one with the payload translates
-    /// `s` again with `e` as the payload. Where `try` or `catch` unwraps a
+    /// The paths of the `try`, `catch` or `orelse` `y`, whose right side may
+    /// leave the statement: a prong for each variant of its operand, where
+    /// the one with the payload yields it. Where `try` or `catch` unwraps a
     /// call of a function whose contract supports it, its postcondition
     /// holds of the payload.
-    fn exitStatement(t: *Translation, s: Statement, rest: *const Frame, e: Node.Index) Error!Term {
+    fn unwrapPaths(t: *Translation, y: *const Yield) Error!Term {
         const tree = t.source.tree;
-        const mark = t.binders.items.len;
+        const e = y.of.node;
         const tag = tree.nodeTag(e);
         const main = tree.nodeMainToken(e);
         const operand = if (tag == .@"try") tree.nodeData(e).node else tree.nodeData(e).node_and_node[0];
@@ -5041,25 +5373,28 @@ const Translation = struct {
             .@"orelse" => if (value.ty == .optional) value.ty.optional.child.* else return t.unsupportedAt(main, "'orelse' on '{s}'", .{value.ty.name()}),
             else => if (value.ty == .error_union) value.ty.error_union.payload.* else return t.unsupportedAt(main, "'{s}' on '{s}'", .{ word, value.ty.name() }),
         };
+        if (tag == .@"orelse") if (value.payload) |p| return t.yielded(.{ .operand = p, .ty = payload_ty }, y);
         const failed = failed: switch (tag) {
             .@"try" => {
                 if (t.source.ghost) return t.failAt(main, "ghost code cannot return", .{});
                 if (t.return_type != .error_union) return t.unsupportedAt(main, "'try' in a function returning '{s}'", .{t.return_type.name()});
                 const level = try t.bind(.branch, .many, "_", undefined);
-                const body = try t.exitAfter(rest, true, .{ .err = .{ .level = level } });
+                const body = try t.exitAfter(t.step.rest, true, .{ .err = .{ .level = level } });
                 t.pop();
                 break :failed body;
             },
             else => {
-                const rhs = tree.nodeData(e).node_and_node[1];
-                if (payload_ty != .void and !endsInExit(tree, rhs)) return t.unsupportedAt(main, "'{s}' whose block may end", .{word});
-                const k = try t.kPointer(.{ .frame = .{ .statements = try t.one(rhs), .next = rest } });
+                // The right side gives a value of the payload's type.
+                const typed = try t.c.arena.create(Yield);
+                typed.* = y.*;
+                typed.of.ty = payload_ty;
+                const k = try t.kPointer(.{ .arm = .{ .node = tree.nodeData(e).node_and_node[1], .to = typed } });
                 if (tag == .@"orelse") break :failed try t.arm(k, t.return_motive);
                 const capture: ?Ast.TokenIndex = if (tree.tokenTag(main + 1) == .pipe) main + 2 else null;
-                break :failed try t.armWith(k, t.return_motive, try t.errorSetOf(value.ty), "_", null, capture, null);
+                break :failed try t.armWith(k, t.return_motive, try t.errorSetOf(value.ty), "_", null, try t.captureOf(capture, operand), null);
             },
         };
-        const name = constNamed(tree, s.node, e) orelse try std.fmt.allocPrint(t.file.arena, "({s})", .{try collapsed(t.file.arena, t.text(e))});
+        const name = constNamed(tree, y.step.s.node, e) orelse try std.fmt.allocPrint(t.file.arena, "({s})", .{try collapsed(t.file.arena, t.text(e))});
         const level = try t.bind(.branch, .many, name, undefined);
         const inner = t.binders.items.len;
         const payload = try t.unpack(try t.ref(.{ .level = level }), payload_ty);
@@ -5070,10 +5405,7 @@ const Translation = struct {
         if (tag == .@"orelse") if (try t.placeOf(operand)) |place| {
             try t.narrowTo(place, .{ .operand = value.operand, .ty = value.ty, .payload = payload.operand });
         };
-        const unwrapped = t.unwrapped;
-        t.unwrapped = .{ .node = e, .value = payload };
-        const continued = try t.statement(s, rest) orelse try t.sequence(rest.*);
-        t.unwrapped = unwrapped;
+        const continued = try t.yielded(payload, y);
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, locals);
         const succeeded = try t.close(inner, continued);
@@ -5083,7 +5415,7 @@ const Translation = struct {
             .{ .name = names[0], .binder = "_", .body = failed },
             .{ .name = names[1], .binder = "_", .body = succeeded },
         });
-        return t.close(mark, try t.c.match(.many, try t.ref(value.operand), "_", t.return_motive, branches));
+        return t.c.match(.many, try t.ref(value.operand), "_", t.return_motive, branches);
     }
 
     /// Binds the postcondition `post` of a call, with the callee's names of
@@ -5124,7 +5456,8 @@ const Translation = struct {
         switch (value.ty) {
             .error_set => return t.exitAfter(rest, true, .{ .err = value.operand }),
             .error_union => {
-                if (!value.coerces(ty)) return t.mismatchAs(operand, value.ty, ty, mode);
+                // Its payload may coerce, as `[]u8` to `[]const u8` does.
+                if (!value.ty.error_union.payload.coerces(payload_ty)) return t.mismatchAs(operand, value.ty, ty, mode);
                 const err_level = try t.bind(.branch, .many, "_", undefined);
                 const err = try t.exitAfter(rest, true, .{ .err = .{ .level = err_level } });
                 t.pop();
@@ -5181,15 +5514,21 @@ const Translation = struct {
         return .{ .operand = .{ .level = level }, .ty = ty };
     }
 
+    /// The capture at `token`, if there is one, of what `x` holds.
+    fn captureOf(t: *Translation, token: ?Ast.TokenIndex, x: Node.Index) Error!?Capture {
+        // What a value known only at run time holds is too.
+        return .{ .token = token orelse return null, .known = if (try t.comptimeKnown(x) == false) false else null };
+    }
+
     /// Goes on with `k`, where `narrow`, if given, says what `payload`
     /// shows about a place, and `capture`, if given, names it. The locals
     /// are as before afterwards.
-    fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?Narrowing, capture: ?Ast.TokenIndex) Error!Term {
+    fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?Narrowing, capture: ?Capture) Error!Term {
         const locals = try t.c.arena.dupe(Local, t.locals.items);
         if (narrow) |n| try t.narrowTo(n.place, .{ .operand = n.value.operand, .ty = n.value.ty, .payload = payload.operand, .variant = n.variant });
-        if (capture) |token| {
-            const name = t.source.tree.tokenSlice(token);
-            if (!std.mem.eql(u8, name, "_")) try t.locals.append(t.c.arena, .{ .name = name, .value = payload, .mutable = false, .ghost = t.source.ghost });
+        if (capture) |c| {
+            const name = t.source.tree.tokenSlice(c.token);
+            if (!std.mem.eql(u8, name, "_")) try t.locals.append(t.c.arena, .{ .name = name, .value = payload, .mutable = false, .ghost = t.source.ghost, .known = c.known });
         }
         const body = try t.runK(k, motive);
         t.locals.clearRetainingCapacity();
@@ -5287,11 +5626,21 @@ const Translation = struct {
     }
 
     fn expression(t: *Translation, node: Node.Index) Error!Value {
+        if (t.remembered(node, false)) |value| return value;
+        const value = try t.evaluate(node);
+        try t.remember(node, value, false);
+        return value;
+    }
+
+    fn evaluate(t: *Translation, node: Node.Index) Error!Value {
         const tree = t.source.tree;
-        if (t.unwrapped) |u| if (u.node == node) {
-            t.unwrapped = null;
-            return u.value;
-        };
+        if (splits(tree, node)) {
+            const ty = switch (tree.nodeTag(node)) {
+                .@"if", .if_simple, .@"switch", .switch_comma => try t.joinOf(node),
+                else => null,
+            };
+            return t.splitAt(node, ty, false, .plain);
+        }
         switch (tree.nodeTag(node)) {
             .number_literal, .char_literal => return t.literal(node),
             .negation => switch (tree.nodeTag(tree.nodeData(node).node)) {
@@ -5352,6 +5701,7 @@ const Translation = struct {
                     if (std.mem.eql(u8, name, builtin) and params.len == 2) return t.divisionBuiltin(node, name, params[0], params[1]);
                 }
                 if ((std.mem.eql(u8, name, "@min") or std.mem.eql(u8, name, "@max")) and params.len >= 2) return t.extremum(node, params);
+                if (std.mem.eql(u8, name, "@as") and params.len == 2) return t.expressionAs(params[1], try t.typeOf(params[0]), .plain);
                 return t.unsupported(node);
             },
             .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => {
@@ -5376,7 +5726,6 @@ const Translation = struct {
             },
             .@"catch" => return t.catchValue(node),
             .address_of => return t.addressValue(node),
-            .@"try" => return t.unsupportedAt(tree.nodeMainToken(node), "'try' inside an expression", .{}),
             .error_value => {
                 const name = try std.fmt.allocPrint(t.file.arena, "error{{{s}}}", .{tree.tokenSlice(tree.nodeMainToken(node) + 2)});
                 return .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .{ .error_set = .{ .name = name } } };
@@ -5583,25 +5932,54 @@ const Translation = struct {
 
     fn joinOf(t: *Translation, node: Node.Index) Error!?Type {
         const tree = t.source.tree;
-        var prongs: std.ArrayList(Node.Index) = .empty;
+        const Prong = struct { node: Node.Index, capture: ?Ast.TokenIndex = null, ty: ?Type = null };
+        var prongs: std.ArrayList(Prong) = .empty;
         switch (tree.nodeTag(node)) {
-            .@"if" => {
+            .@"if", .if_simple => {
                 const full = tree.fullIf(node).?;
-                try prongs.appendSlice(t.c.arena, &.{ full.ast.then_expr, full.ast.else_expr.unwrap().? });
+                const tested = if (full.payload_token != null) try t.prongType(full.ast.cond_expr) else null;
+                try prongs.append(t.c.arena, .{ .node = full.ast.then_expr, .capture = full.payload_token, .ty = if (tested) |ty| switch (ty) {
+                    .optional => |o| o.child.*,
+                    .error_union => |e| e.payload.*,
+                    else => null,
+                } else null });
+                if (full.ast.else_expr.unwrap()) |e| try prongs.append(t.c.arena, .{ .node = e, .capture = full.error_token, .ty = if (tested) |ty| if (ty == .error_union) try t.errorSetOf(ty) else null else null });
             },
-            .@"switch", .switch_comma => for (tree.fullSwitch(node).?.ast.cases) |case| {
-                try prongs.append(t.c.arena, tree.fullSwitchCase(case).?.ast.target_expr);
+            .@"switch", .switch_comma => {
+                const full = tree.fullSwitch(node).?;
+                var scrutinee: ?Type = null;
+                for (full.ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node).?;
+                    var prong: Prong = .{ .node = case.ast.target_expr, .capture = case.payload_token };
+                    if (case.payload_token != null) {
+                        if (scrutinee == null) scrutinee = try t.prongType(full.ast.condition);
+                        prong.ty = scrutinee;
+                        if (scrutinee) |u| if (u == .tagged_union and case.ast.values.len > 0) {
+                            prong.ty = if (memberNamed(try t.membersOf(u), tree.tokenSlice(tree.lastToken(case.ast.values[0])))) |m| m.ty.* else null;
+                        };
+                    }
+                    try prongs.append(t.c.arena, prong);
+                }
             },
             else => return t.unsupported(node),
         }
         var joined: ?Type = null;
         for (prongs.items) |prong| {
-            const ty = try t.prongType(prong) orelse continue;
+            const locals = t.locals.items.len;
+            const binders = t.binders.items.len;
+            // Any value of the capture's type will do.
+            if (prong.ty) |ty| if (tree.tokenTag(prong.capture.?) == .identifier) {
+                try t.locals.append(t.c.arena, .{ .name = tree.tokenSlice(prong.capture.?), .value = try t.anyValue(ty, "_"), .mutable = false });
+            };
+            const found = try t.prongType(prong.node);
+            t.locals.shrinkRetainingCapacity(locals);
+            t.binders.shrinkRetainingCapacity(binders);
+            const ty = found orelse continue;
             const j = joined orelse {
                 joined = ty;
                 continue;
             };
-            joined = if (ty.coerces(j)) j else if (j.coerces(ty)) ty else return t.mismatch(node, j, ty);
+            joined = if (ty.coerces(j)) j else if (j.coerces(ty)) ty else return t.mismatch(prong.node, j, ty);
         }
         return joined;
     }
@@ -5614,18 +5992,52 @@ const Translation = struct {
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.prongType(tree.nodeData(node).node_and_token[0]),
             .enum_literal, .unreachable_literal => return null,
+            .@"return", .@"break", .@"continue" => return null,
+            .block_two, .block_two_semicolon, .block, .block_semicolon => if (blockLabel(tree, node) == null) return null,
             .identifier => if (isNull(tree, node)) return null,
             .@"if", .if_simple, .@"switch", .switch_comma => return t.joinOf(node),
             else => {},
         }
+        const step = t.step;
+        defer t.step = step;
         const binders = t.binders.items.len;
         const obligations = t.obligations.items.len;
         const holes = t.c.holes;
-        const value = try t.expression(node);
+        const value = while (true) {
+            break t.expression(node) catch |err| switch (err) {
+                error.Split => {
+                    // Any value of its type will do.
+                    const at = t.split;
+                    const ty = at.ty orelse try t.splitType(at.node) orelse return null;
+                    try t.remember(at.node, try t.anyValue(ty, "_"), at.typed);
+                    continue;
+                },
+                else => |e| return e,
+            };
+        };
         t.binders.shrinkRetainingCapacity(binders);
         t.obligations.shrinkRetainingCapacity(obligations);
         t.c.holes = holes;
         return value.ty;
+    }
+
+    /// The type of the split `node`, as `prongType` gives it.
+    fn splitType(t: *Translation, node: Node.Index) Error!?Type {
+        const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .@"return", .@"break", .@"continue" => return null,
+            .@"try", .@"catch", .@"orelse" => |tag| {
+                const operand = if (tag == .@"try") tree.nodeData(node).node else tree.nodeData(node).node_and_node[0];
+                const ty = try t.prongType(operand) orelse return null;
+                return switch (ty) {
+                    .optional => |o| o.child.*,
+                    .error_union => |e| e.payload.*,
+                    else => t.unsupported(node),
+                };
+            },
+            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => return .bool,
+            else => return t.unsupported(node),
+        }
     }
 
     /// The `switch` `node`, whose prongs are statements or values as
@@ -5642,7 +6054,7 @@ const Translation = struct {
             if (case.ast.values.len == 0) default = case.ast.target_expr;
         }
         const motive = switch (arm_mode) {
-            .statement => t.return_motive,
+            .statement, .split => t.return_motive,
             .value => |v| try t.refined(v.ty),
         };
         const mark = t.binders.items.len;
@@ -5695,11 +6107,11 @@ const Translation = struct {
             const case = try t.prongFor(cases, variant.name);
             const target = if (case) |c| c.ast.target_expr else default orelse
                 return t.unsupportedAt(full.ast.switch_token, "'switch' without a prong for '.{s}'", .{variant.name});
-            const capture = if (case) |c| c.payload_token else null;
+            const capture = try t.captureOf(if (case) |c| c.payload_token else null, full.ast.condition);
             const narrow: ?Narrowing = if (place) |p| .{ .place = p, .value = scrutinee, .variant = variant.name } else null;
             const k = try t.prongK(target, arm_mode);
             if (scrutinee.variant != null) return t.withPayload(k, motive, .{ .operand = scrutinee.payload.?, .ty = variant.ty.* }, narrow, capture);
-            const name = if (capture) |token| tree.tokenSlice(token) else try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, variant.name });
+            const name = if (capture) |c| tree.tokenSlice(c.token) else try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, variant.name });
             b.* = .{ .name = variant.name, .binder = "_", .body = try t.armWith(k, motive, variant.ty.*, name, narrow, capture, null) };
         }
         return t.c.match(.many, try t.ref(scrutinee.operand), "_", motive, branches);
@@ -5787,6 +6199,7 @@ const Translation = struct {
         return t.kPointer(switch (arm_mode) {
             .statement => |rest| .{ .frame = .{ .statements = try t.one(target), .next = rest } },
             .value => |v| .{ .value = .{ .node = target, .ty = v.ty, .mode = v.mode } },
+            .split => |y| .{ .arm = .{ .node = target, .to = y } },
         });
     }
 
@@ -6055,6 +6468,7 @@ const Translation = struct {
         t.quiet = quiet;
         t.binders.items[site.level].term = ty catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Split => unreachable,
             error.Unsupported => return t.unsupportedAt(first, "call of '{s}', whose contract zct cannot translate", .{name}),
         };
         // Facts print a call as the source spells it.
@@ -6418,6 +6832,7 @@ const Translation = struct {
         const probe = t.atom(gm, scope, t.depth());
         t.quiet = quiet;
         const a = probe catch |err| switch (err) {
+            error.Split => unreachable,
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => return,
         };
@@ -6741,7 +7156,9 @@ const Translation = struct {
                 return null;
             },
             .grouped_expression => return t.comptimeKnown(tree.nodeData(node).node_and_token[0]),
-            .negation, .negation_wrap => return t.comptimeKnown(tree.nodeData(node).node),
+            .negation, .negation_wrap, .@"try" => return t.comptimeKnown(tree.nodeData(node).node),
+            .unwrap_optional => return t.comptimeKnown(tree.nodeData(node).node_and_token[0]),
+            .@"catch", .@"orelse" => return t.comptimeKnown(tree.nodeData(node).node_and_node[0]),
             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .div, .mod, .shl, .shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
                 return knownBoth(try t.comptimeKnown(lhs), try t.comptimeKnown(rhs));
@@ -7071,8 +7488,12 @@ const Translation = struct {
             ty = (memberNamed(try t.membersOf(ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
         }
         const value = if (op) |o| value: {
-            var leaf = try t.unpack(old, root_ty);
-            for (names.items, structs) |name, st| leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
+            // Zig reads the old value before it evaluates `rhs`.
+            var leaf = t.remembered(lhs, false) orelse try t.unpack(old, root_ty);
+            if (t.remembered(lhs, false) == null) for (names.items, structs) |name, st| {
+                leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
+            };
+            try t.remember(lhs, leaf, false);
             const operator = tree.tokenSlice(tree.nodeMainToken(node));
             const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
             const result = try t.operationOn(node, o, leaf, lhs, rhs, claim);

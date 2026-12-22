@@ -13,6 +13,13 @@ zct SHALL translate these constructs in checked functions: `const` and `var`, as
 - **WHEN** a checked function allocates a buffer, fills it in a `for` loop, switches on a tagged union and returns an error union, with `defer` freeing the buffer
 - **THEN** zct checks it without an unsupported-construct error
 
+### Requirement: Expressions that leave their statement
+A `try`, a `return`, `break` or `continue`, a labeled block or a loop that yields a value SHALL be usable anywhere in a statement. On each path, zct SHALL check the parts of the statement in the order Zig evaluates them, and a part evaluated before the path splits SHALL keep its value.
+
+#### Scenario: Operand read before a call changes it
+- **WHEN** a checked function holds 5 in `x`, and `bump`, which adds 1 to `x`, returns 1
+- **THEN** zct proves that `x + try bump(&x)` is 6, and not that it is 7
+
 ### Requirement: Unsupported code is an error
 A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include async, threads, inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a union with no tag, SHALL be opaque.
 
