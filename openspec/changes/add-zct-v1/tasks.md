@@ -59,11 +59,12 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 - [x] 4.15 Translate method calls on the containers of the checked files, `x.f(...)`, `T.f(...)` and `a.b.f(...)`, with Zig's rules for the receiver; verify a contract used through a method and a method that writes through its receiver (70 of 515 functions have no error, some of them with calls among the 178 unchecked ones; a call of a function zct has no declaration or contract for became an unchecked call here, not in 4.17)
 - [x] 4.16 Support integers of up to 128 bits; verify overflow and range cases for `i128`, `u128` and `u65` (still 70 of 515: the few functions with wide integers have other errors)
 - [x] 4.17 Read the standard library's own source for the types and signatures the table lacks, or record why not; verify a call of a function outside the table counts as an unchecked call (87 of 530 functions have no error, with 322 unchecked calls; the run takes 0.29 s, up from 0.13 s)
-- [ ] 4.18 Translate the constructs that stop the most functions of `src/`, by the count measured after 4.17, listing each here as it lands
+- [x] 4.18 Translate the constructs that stop the most functions of `src/`, by the count measured after 4.17, listing each here as it lands
   - `try` and other code that leaves a statement anywhere inside it, labeled blocks, loops that yield a value, `while` captures, `else |err|`, and `@as`; 127 of 547 functions have no error
   - tests and captures of opaque values and errors, `switch` captures of any kind but by pointer, `inline` prongs, `x catch null`, `x orelse error.E`, and tests that hold for fields, pointer targets, enums and bools; 156 of 571 functions have no error
   - string and array literals, `undefined`, arrays as slices, writes to array items and `for (xs) |*x|`; 223 of 586 functions have no error
   - constants and variables of a file or type, `comptime` parameters, and paths that merge past 200 statements; 266 of 609 functions have no error
+  - operations on opaque values as counted assumptions, preconditions zct cannot state, destructuring, saturating and bitwise operators, writes through pointer fields and captures, types declared in a body, labeled `switch`, and more built-ins; 362 of 645 functions have no error, with 1456 unchecked calls and 378 unchecked operations; 17 errors left are about constructs, no kind more than 3 times, so this task ends here
 - [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget
 
 ## 5. M4: Laws, proofs and ownership

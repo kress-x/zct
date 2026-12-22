@@ -178,6 +178,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     var trusted: u32 = 0;
     var unchecked_calls: u32 = 0;
     var calls_from_unchecked: u32 = 0;
+    var unchecked_operations: u32 = 0;
     // The summary notes of every file, such as each trusted function,
     // printed after all other messages, each once: two files may name the
     // same unchecked function of a third.
@@ -194,6 +195,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         trusted += summary.trusted;
         unchecked_calls += summary.unchecked_calls;
         calls_from_unchecked += summary.calls_from_unchecked;
+        unchecked_operations += summary.unchecked_operations;
         for (summary.notes.items) |message| {
             const in: u32 = if (message.unit) |u| unit_files.items[u] else @intCast(own);
             const key = try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ in, message.offset, message.text });
@@ -215,7 +217,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     }
     // The other counts of the diagnostics spec's summary come with the
     // tasks that add what they count.
-    try stderr.print("zct: {d} function{s} checked, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code\n", .{
+    try stderr.print("zct: {d} function{s} checked, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code", .{
         checked,
         if (checked == 1) "" else "s",
         trusted,
@@ -224,6 +226,8 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
         calls_from_unchecked,
         if (calls_from_unchecked == 1) "" else "s",
     });
+    if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
+    try stderr.writeAll("\n");
     return status;
 }
 
@@ -601,6 +605,8 @@ test "without the library's source, a result of an unlisted std function is opaq
     const note = "a.zig:4:15: note: 'std.mem.count' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it\n";
     const summary = "zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code\n";
     try expectFiles(sources, .ok, &.{ "check", "a.zig" }, note ++ summary);
-    try expectFiles(sources, .errors, &.{ "check", "--zig-lib-dir", "nowhere", "a.zig" }, "a.zig:5:14: error: unsupported construct: '/' on '@TypeOf(std.mem.count(u8, xs, \"a\"))' and 'comptime_int'\n" ++ note ++ summary);
+    try expectFiles(sources, .ok, &.{ "check", "--zig-lib-dir", "nowhere", "a.zig" }, note ++
+        "a.zig:5:14: note: '@TypeOf(std.mem.count(u8, xs, \"a\"))' is a type zct cannot read, so it assumes that operations on its values do not trap\n" ++
+        "zct: 1 function checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation\n");
     try expectFiles(sources, .cannot_run, &.{ "check", "a.zig", "--zig-lib-dir" }, "zct: error: '--zig-lib-dir' needs <path>\n" ++ usage);
 }

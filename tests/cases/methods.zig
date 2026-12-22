@@ -291,9 +291,9 @@ fn ranges(a: Range(u8), b: *Range(u16)) u32 {
     return n + a.size() + b.next() + a.as(u32, 7);
 }
 
-/// zct does not check a function in the body of another.
+/// zct does not check a function in the body of another, so the overflow
+/// goes unseen: calls of it count as unchecked.
 fn local(x: u8) u8 {
-    // expect: 297:15: error: unsupported construct: 'struct'
     const S = struct {
         fn wild(y: u8) u8 {
             return y + 1;
@@ -375,8 +375,9 @@ test "each function runs on values that do not trap" {
 }
 // expect: 274:9: note: 'idle' is unchecked: no checked code calls this generic function
 // expect: 298:9: note: 'wild' is unchecked: zct does not check a function declared in the body of another
+// expect: 298:9: note: 'wild' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 343:19: note: 'f' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: lib/geometry.zig:16:9: note: 'origin' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:34:9: note: 'reset' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:45:13: note: 'at' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 38 functions checked, 0 trusted, 5 unchecked calls, 0 calls from unchecked code
+// expect: zct: 38 functions checked, 0 trusted, 6 unchecked calls, 0 calls from unchecked code

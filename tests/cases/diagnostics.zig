@@ -46,14 +46,14 @@ fn at(xs: []const u8, i: usize) u8 {
 }
 
 fn doubled(x: u8) u8 {
-    // expect: 51:12: error: unsupported construct: call to 'scaled'
+    // expect: 51:12: error: unsupported construct: call of 'scaled', whose return type 'if (wide) u16 else u8' needs comptime evaluation
     // expect: 51:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
-    return scaled(2, x);
+    return scaled(false, x);
 }
 
 //@ trusted
-fn scaled(comptime by: u8, x: u8) u8 {
-    return x *% by;
+fn scaled(comptime wide: bool, x: u8) if (wide) u16 else u8 {
+    return x *% 2;
 }
 
 /// A call bound to a `const` goes by that name in the facts.

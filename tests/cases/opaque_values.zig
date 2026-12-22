@@ -4,12 +4,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// zct does not read untagged unions.
-const Bits = union { small: u8, large: u64 };
-
 /// Nothing says which path is taken, so both are checked.
 fn compared(a: *anyopaque, b: *anyopaque) u32 {
-    // expect: 15:5: error: cannot prove n == 1 (assert)
+    // expect: 12:5: error: cannot prove n == 1 (assert)
     var n: u32 = 1;
     if (a == b) n = 2;
     assert(n == 1);
@@ -44,15 +41,9 @@ fn parsed(text: []const u8) u32 {
 
 /// What it gives has no known bound.
 fn unbounded(text: []const u8) u32 {
-    // expect: 49:14: error: cannot prove n + 1 <= 4294967295 (u32 overflow)
+    // expect: 46:14: error: cannot prove n + 1 <= 4294967295 (u32 overflow)
     const n = std.fmt.parseInt(u32, text, 10) catch return 0;
     return n + 1;
-}
-
-/// zct does not know which field holds a value.
-fn untagged(b: Bits) u8 {
-    // expect: 55:13: error: unsupported construct: field access
-    return b.small;
 }
 
 /// `catch null` and `orelse error.X` turn one kind of value into the other.
@@ -85,7 +76,6 @@ test {
     try std.testing.expectEqual(0, captured(&map, "b"));
     try std.testing.expectEqual(2, parsed("x"));
     try std.testing.expectEqual(2, unbounded("1"));
-    try std.testing.expectEqual(1, untagged(.{ .small = 1 }));
     try std.testing.expectEqual(null, asOptional("x"));
     try std.testing.expectError(error.None, asError(null));
     try std.testing.expectEqual(null, halfOrNull(3));

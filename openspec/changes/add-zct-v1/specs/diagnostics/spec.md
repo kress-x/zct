@@ -43,14 +43,14 @@ An overflow, bounds, division or unwrap error SHALL end with a note suggesting a
 - **THEN** the last note suggests asserting a bound at the start of the function or using `+%`
 
 ### Requirement: Summary line
-As its last line, `zct check` SHALL print one summary line with the number of functions checked, laws proven, trusted functions, unchecked calls, calls from unchecked code, ownership trust gaps, and the laws digest.
+As its last line, `zct check` SHALL print one summary line with the number of functions checked, laws proven, trusted functions, unchecked calls, calls from unchecked code, ownership trust gaps, and the laws digest. It SHALL also give the number of unchecked operations when there are any.
 
 #### Scenario: Summary of a run
 - **WHEN** `zct check src` finishes
 - **THEN** its last line has the form `zct: 14 functions checked, 3 laws proven, 1 trusted, 2 unchecked calls, 1 call from unchecked code, 0 ownership gaps, laws digest 3f2a9c1e`
 
 ### Requirement: Trust gaps are named
-Before the summary line, zct SHALL print one note per trusted function, unchecked callee, unchecked generic and ownership trust gap, each at its source location, so every assumption made on trust is listed. Calls from unchecked code are already warnings at the call.
+Before the summary line, zct SHALL print one note per trusted function, unchecked callee, unchecked generic, type with unchecked operations and ownership trust gap, each at its source location, so every assumption made on trust is listed. Calls from unchecked code are already warnings at the call.
 
 #### Scenario: Listing trusted functions
 - **WHEN** `zct check src` runs on code with one `trusted` function
@@ -59,6 +59,6 @@ Before the summary line, zct SHALL print one note per trusted function, unchecke
 ### Requirement: Unsupported constructs are named
 An unsupported-construct error SHALL name the construct and, where one exists, the way around it, such as a `trusted` wrapper.
 
-#### Scenario: Unsupported std call
-- **WHEN** a checked function calls a standard library function outside the contract table
+#### Scenario: Unsupported call
+- **WHEN** a checked function calls a function whose return type is `if (wide) u16 else u8`
 - **THEN** the error names the function and suggests a `trusted` wrapper with a contract

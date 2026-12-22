@@ -515,7 +515,7 @@ fn sameMatch(c: *Core, depth: u32, a: anytype, b: @TypeOf(a)) Allocator.Error!bo
 }
 
 /// `b` without its borrow tag.
-fn untagged(b: core.Builtin) core.Builtin {
+pub fn untagged(b: core.Builtin) core.Builtin {
     return switch (b) {
         .SliceConst => .Slice,
         .PtrConst => .Ptr,

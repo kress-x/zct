@@ -91,30 +91,31 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
 
     const negated = try p.formula(goal, false);
-    const translated = try p.arena.alloc(Formula, facts.len);
-    for (facts, translated) |fact, *f| f.* = try p.formula(fact, true);
-    var related_list: std.ArrayList(bool) = .empty;
-    try related_list.appendNTimes(p.arena, false, p.atoms.items.len);
-    const related = related_list.items;
-    const taken = try p.arena.alloc(bool, facts.len);
-    @memset(taken, false);
+    var graph = try p.connections(facts);
 
     // The negated goal comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
     try parts.append(p.arena, negated);
-    mark(negated, related);
-    if (std.mem.indexOfScalar(bool, related, true) != null) {
-        try connect(p.arena, translated, taken, related, &parts);
-        const values = switch (try p.decide(parts.items, related, limits)) {
+    try graph.mark(negated);
+    if (graph.related.items.len > 0) {
+        // The facts about the goal's own atoms prove most goals, and are few.
+        try graph.follow(&parts, graph.related.items.len);
+        const near = p.decide(parts.items, graph.related.items, limits) catch |err| switch (err) {
+            error.GaveUp => null,
+            else => |other| return other,
+        };
+        if (near) |outcome| if (outcome == .refuted) return .proven;
+        try graph.connect(&parts);
+        const values = switch (try p.decide(parts.items, graph.related.items, limits)) {
             .refuted => return .proven,
             .open => |values| values,
         };
         // The verdict also lists the facts about the operands of a product
         // in the goal, which the decision does not need, since it treats
         // the product as an atom of its own.
-        try p.markOperands(&related_list);
-        try connect(p.arena, translated, taken, related_list.items, &parts);
-        return unproven(c, facts, taken, values);
+        try graph.markOperands();
+        try graph.connect(&parts);
+        return unproven(c, facts, graph.taken, values);
     }
 
     // A goal with no atoms, such as `Empty` on a path that must be
@@ -124,24 +125,22 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     var gave_up = false;
     var seed: usize = 0;
     while (true) {
-        if (p.decide(parts.items, related, limits)) |outcome| {
+        if (p.decide(parts.items, graph.related.items, limits)) |outcome| {
             if (outcome == .refuted) return .proven;
         } else |err| switch (err) {
             error.GaveUp => gave_up = true,
             else => |other| return other,
         }
-        while (seed < taken.len and taken[seed]) seed += 1;
-        if (seed == taken.len) break;
-        @memset(related, false);
+        while (seed < facts.len and graph.taken[seed]) seed += 1;
+        if (seed == facts.len) break;
+        graph.unmark();
         parts.clearRetainingCapacity();
         try parts.append(p.arena, negated);
-        taken[seed] = true;
-        mark(translated[seed], related);
-        try parts.append(p.arena, translated[seed]);
-        try connect(p.arena, translated, taken, related, &parts);
+        try graph.take(seed, &parts);
+        try graph.connect(&parts);
     }
     if (gave_up) return error.GaveUp;
-    return unproven(c, facts, taken, null);
+    return unproven(c, facts, graph.taken, null);
 }
 
 /// The facts of `facts` that share an atom with `goal`, or with the
@@ -160,22 +159,17 @@ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const 
         error.GaveUp => return all,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    const translated = try p.arena.alloc(Formula, facts.len);
-    for (facts, translated) |fact, *f| f.* = p.formula(fact, true) catch |err| switch (err) {
+    var graph = p.connections(facts) catch |err| switch (err) {
         error.GaveUp => return all,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    var marked: std.ArrayList(bool) = .empty;
-    try marked.appendNTimes(p.arena, false, p.atoms.items.len);
-    mark(negated, marked.items);
-    if (std.mem.indexOfScalar(bool, marked.items, true) == null) return all;
-    try p.markOperands(&marked);
-    const taken = try p.arena.alloc(bool, facts.len);
-    @memset(taken, false);
+    try graph.mark(negated);
+    if (graph.related.items.len == 0) return all;
+    try graph.markOperands();
     var parts: std.ArrayList(Formula) = .empty;
-    try connect(p.arena, translated, taken, marked.items, &parts);
+    try graph.connect(&parts);
     var kept: std.ArrayList(*const Value) = .empty;
-    for (facts, taken) |f, t| if (t) try kept.append(c.arena, f);
+    for (facts, graph.taken) |f, t| if (t) try kept.append(c.arena, f);
     return kept.items;
 }
 
@@ -192,53 +186,117 @@ pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
-    const translated = try p.arena.alloc(Formula, facts.len);
-    for (facts, translated) |fact, *f| f.* = p.formula(fact, true) catch |err| switch (err) {
+    var graph = p.connections(facts) catch |err| switch (err) {
         error.GaveUp => return .{ .facts = facts[0..floor], .values = null },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    var related: std.ArrayList(bool) = .empty;
-    try related.appendNTimes(p.arena, false, p.atoms.items.len);
-    const taken = try p.arena.alloc(bool, facts.len);
-    @memset(taken, false);
 
     // The denial comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
-    for (translated[floor..], taken[floor..]) |f, *t| {
-        t.* = true;
-        mark(f, related.items);
-        try parts.append(p.arena, f);
-    }
-    try connect(p.arena, translated, taken, related.items, &parts);
-    const values = if (p.decide(parts.items, related.items, limits)) |outcome| switch (outcome) {
+    for (floor..facts.len) |i| try graph.take(i, &parts);
+    try graph.connect(&parts);
+    const values = if (p.decide(parts.items, graph.related.items, limits)) |outcome| switch (outcome) {
         .refuted => null,
         .open => |values| values,
     } else |err| switch (err) {
         error.GaveUp => null,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    try p.markOperands(&related);
-    try connect(p.arena, translated, taken, related.items, &parts);
+    try graph.markOperands();
+    try graph.connect(&parts);
     var kept: std.ArrayList(*const Value) = .empty;
-    for (facts[0..floor], taken[0..floor]) |f, t| if (t) try kept.append(c.arena, f);
+    for (facts[0..floor], graph.taken[0..floor]) |f, t| if (t) try kept.append(c.arena, f);
     return .{ .facts = kept.items, .values = values };
 }
 
-/// Appends to `parts` each fact of `translated` not yet `taken` that shares
-/// a `related` atom, directly or through other facts, marking its atoms.
-fn connect(arena: Allocator, translated: []const Formula, taken: []bool, related: []bool, parts: *std.ArrayList(Formula)) Allocator.Error!void {
-    var grew = true;
-    while (grew) {
-        grew = false;
-        for (translated, taken) |f, *t| {
-            if (t.* or !touches(f, related)) continue;
-            t.* = true;
-            mark(f, related);
-            try parts.append(arena, f);
-            grew = true;
+/// The facts of a goal, and the atoms related to it so far. Finding the
+/// facts that share an atom takes a step for each, instead of a pass over
+/// all facts: a long function has a thousand, few of them about any one
+/// goal. Provisional name.
+const Graph = struct {
+    p: *Prover,
+    facts: []const *const Fact,
+    /// The facts related to the goal.
+    taken: []bool,
+    /// The atoms related to the goal, in the order they were met, and
+    /// whether each atom is one.
+    related: std.ArrayList(u32) = .empty,
+    marked: std.ArrayList(bool),
+    /// How many of `related` have had their facts taken.
+    followed: usize = 0,
+    /// For each atom that had a number when the facts were read, the last
+    /// link of a list of the facts that mention it.
+    heads: []?u32,
+    links: []const Link,
+
+    const Link = struct { fact: u32, next: ?u32 };
+
+    fn markAtom(g: *Graph, atom: u32) Allocator.Error!void {
+        if (g.marked.items.len <= atom) try g.marked.appendNTimes(g.p.arena, false, g.p.c.atoms.items.len - g.marked.items.len);
+        if (g.marked.items[atom]) return;
+        g.marked.items[atom] = true;
+        try g.related.append(g.p.arena, atom);
+    }
+
+    fn mark(g: *Graph, f: Formula) Allocator.Error!void {
+        switch (f) {
+            .leaf => |l| for (l.coefs) |cf| try g.markAtom(cf.atom),
+            .any, .all => |parts| for (parts) |part| try g.mark(part),
         }
     }
-}
+
+    /// Marks the atoms of the operands of each related product, quotient or
+    /// shift, and theirs in turn. A product is an atom of its own, which
+    /// shares no atom with the facts about its operands, though those are
+    /// about the same variables.
+    fn markOperands(g: *Graph) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < g.related.items.len) : (i += 1) {
+            for (operands(g.p.value(g.related.items[i])) orelse continue) |operand| {
+                var sum: Linear = .{};
+                g.p.linear(&sum, operand, 1) catch |err| switch (err) {
+                    error.GaveUp => continue,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                for (sum.coefs.items) |cf| try g.markAtom(cf.atom);
+            }
+        }
+    }
+
+    fn unmark(g: *Graph) void {
+        for (g.related.items) |atom| g.marked.items[atom] = false;
+        g.related.clearRetainingCapacity();
+        g.followed = 0;
+    }
+
+    fn take(g: *Graph, i: usize, parts: *std.ArrayList(Formula)) Allocator.Error!void {
+        g.taken[i] = true;
+        for (g.facts[i].atoms) |atom| try g.markAtom(atom);
+        try parts.append(g.p.arena, g.facts[i].formula);
+    }
+
+    /// Appends to `parts` each fact not yet taken that shares a related
+    /// atom, directly or through other facts, marking its atoms.
+    fn connect(g: *Graph, parts: *std.ArrayList(Formula)) Allocator.Error!void {
+        while (g.followed < g.related.items.len) try g.follow(parts, g.related.items.len);
+    }
+
+    /// Appends to `parts` each fact not yet taken that mentions one of the
+    /// first `end` related atoms.
+    fn follow(g: *Graph, parts: *std.ArrayList(Formula), end: usize) Allocator.Error!void {
+        while (g.followed < end) : (g.followed += 1) {
+            const atom = g.related.items[g.followed];
+            if (atom >= g.heads.len) continue;
+            var link = g.heads[atom];
+            while (link) |l| : (link = g.links[l].next) {
+                if (!g.taken[g.links[l].fact]) try g.take(g.links[l].fact, parts);
+            }
+        }
+    }
+};
+
+/// What a fact says, and the atoms it mentions, each once.
+const Fact = struct { formula: Formula, atoms: []const u32 };
 
 /// Whether some formulas have no solution, and if they have one, the values
 /// that satisfy them when the procedure finds them.
@@ -280,10 +338,47 @@ const Prover = struct {
     c: *Core,
     arena: Allocator,
     depth: u32,
-    /// Each atom met so far, once, by index.
-    atoms: std.ArrayList(*const Value) = .empty,
-    /// The index of each atom by its number in the core.
-    indices: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    /// What the fact `ty` says. Each obligation reads the facts of those
+    /// before it again, so this is kept for all of them.
+    fn fact(p: *Prover, ty: *const Value) Error!*const Fact {
+        if (p.c.facts.get(ty)) |f| return @ptrCast(@alignCast(f));
+        var kept: Prover = .{ .c = p.c, .arena = p.c.arena, .depth = p.depth };
+        const f = try p.c.arena.create(Fact);
+        const says = try kept.formula(ty, true);
+        var atoms: std.ArrayList(u32) = .empty;
+        try mentioned(p.c.arena, &atoms, says);
+        f.* = .{ .formula = says, .atoms = atoms.items };
+        try p.c.facts.put(p.c.arena, ty, f);
+        return f;
+    }
+
+    /// What each of `types` says, with no atom related to a goal yet.
+    fn connections(p: *Prover, types: []const *const Value) Error!Graph {
+        const facts = try p.arena.alloc(*const Fact, types.len);
+        var count: usize = 0;
+        for (types, facts) |ty, *f| {
+            f.* = try p.fact(ty);
+            count += f.*.atoms.len;
+        }
+        const heads = try p.arena.alloc(?u32, p.c.atoms.items.len);
+        @memset(heads, null);
+        const links = try p.arena.alloc(Graph.Link, count);
+        var next: u32 = 0;
+        // Backward, so that each list has the first fact first.
+        var i = facts.len;
+        while (i > 0) {
+            i -= 1;
+            for (facts[i].atoms) |atom| {
+                links[next] = .{ .fact = @intCast(i), .next = heads[atom] };
+                heads[atom] = next;
+                next += 1;
+            }
+        }
+        const taken = try p.arena.alloc(bool, types.len);
+        @memset(taken, false);
+        return .{ .p = p, .facts = facts, .taken = taken, .marked = .empty, .heads = heads, .links = links };
+    }
 
     /// What type `ty` says, or its negation when `positive` is false.
     fn formula(p: *Prover, ty: *const Value, positive: bool) Error!Formula {
@@ -342,7 +437,7 @@ const Prover = struct {
             if (a[0].* == .int) return p.linear(sum, a[1], try mul(k, a[0].int));
             if (a[1].* == .int) return p.linear(sum, a[0], try mul(k, a[1].int));
         }
-        const id = try p.atom(v);
+        const id = try p.number(v);
         for (sum.coefs.items) |*cf| if (cf.atom == id) {
             cf.value = try add(cf.value, k);
             return;
@@ -350,67 +445,37 @@ const Prover = struct {
         try sum.coefs.append(p.arena, .{ .atom = id, .value = k });
     }
 
-    /// Marks in `marked` the atoms of the operands of each marked product,
-    /// quotient or shift, and theirs in turn, adding the atoms that are new.
-    /// A product is an atom of its own, which shares no atom with the facts
-    /// about its operands, though those are about the same variables.
-    fn markOperands(p: *Prover, marked: *std.ArrayList(bool)) Allocator.Error!void {
-        var work: std.ArrayList(u32) = .empty;
-        for (marked.items, 0..) |m, i| if (m) try work.append(p.arena, @intCast(i));
-        while (work.pop()) |i| {
-            for (operands(p.atoms.items[i]) orelse continue) |operand| {
-                var sum: Linear = .{};
-                p.linear(&sum, operand, 1) catch |err| switch (err) {
-                    error.GaveUp => continue,
-                    error.OutOfMemory => return error.OutOfMemory,
-                };
-                try marked.appendNTimes(p.arena, false, p.atoms.items.len - marked.items.len);
-                for (sum.coefs.items) |cf| if (!marked.items[cf.atom]) {
-                    marked.items[cf.atom] = true;
-                    try work.append(p.arena, cf.atom);
-                };
-            }
-        }
-    }
-
-    fn atom(p: *Prover, v: *const Value) Allocator.Error!u32 {
-        const n = try p.number(v);
-        const found = try p.indices.getOrPut(p.arena, n);
-        if (!found.found_existing) {
-            found.value_ptr.* = @intCast(p.atoms.items.len);
-            try p.atoms.append(p.arena, v);
-        }
-        return found.value_ptr.*;
-    }
-
-    /// The number of `v` in the core, which convertible values share.
-    /// Whether two values are convertible does not depend on the facts, and
-    /// each obligation reads the facts of those before it again, so this is
-    /// kept for all the obligations of a function.
+    /// The number of the atom `v`, which convertible values share. Whether
+    /// two values are convertible does not depend on the facts, so the
+    /// numbers are kept for all the obligations of a function.
     fn number(p: *Prover, v: *const Value) Allocator.Error!u32 {
         if (p.c.numbered.get(v)) |n| return n;
         const like = try p.c.like.getOrPutValue(p.c.arena, shape(v), .empty);
-        const n = for (like.value_ptr.items) |x| {
-            if (try check.convertible(p.c, p.depth, @ptrCast(@alignCast(x.value)), v)) break x.number;
+        const n = for (like.value_ptr.items) |n| {
+            if (try check.convertible(p.c, p.depth, p.value(n), v)) break n;
         } else n: {
-            defer p.c.numbers += 1;
-            try like.value_ptr.append(p.c.arena, .{ .value = v, .number = p.c.numbers });
-            break :n p.c.numbers;
+            const n: u32 = @intCast(p.c.atoms.items.len);
+            try p.c.atoms.append(p.c.arena, v);
+            try like.value_ptr.append(p.c.arena, n);
+            break :n n;
         };
         try p.c.numbered.put(p.c.arena, v, n);
         return n;
     }
 
+    /// The first value met of the atom numbered `n`.
+    fn value(p: *const Prover, n: u32) *const Value {
+        return @ptrCast(@alignCast(p.c.atoms.items[n]));
+    }
+
     /// Whether `parts`, which read only the `related` atoms, have no
     /// solution.
-    fn decide(p: *Prover, parts: []const Formula, related: []const bool, limits: Limits) Error!Outcome {
+    fn decide(p: *Prover, parts: []const Formula, related: []const u32, limits: Limits) Error!Outcome {
         // Constraints hold one column per related atom.
-        const column = try p.arena.alloc(u32, related.len);
-        var columns: u32 = 0;
-        for (related, column) |r, *col| if (r) {
-            col.* = columns;
-            columns += 1;
-        };
+        const columns: u32 = @intCast(related.len);
+        const column = try p.arena.alloc(?u32, p.c.atoms.items.len);
+        @memset(column, null);
+        for (related, 0..) |atom, i| column[atom] = @intCast(i);
         var search: Search = .{ .p = p, .column = column, .columns = columns, .limits = limits };
         var case: Case = .{};
         if (!try search.include(&case, .{ .all = parts })) return .refuted;
@@ -418,26 +483,26 @@ const Prover = struct {
             .refuted => return .refuted,
             .open => |values| values orelse return .{ .open = null },
         };
-        var e: Evaluation = .{ .p = p, .related = related, .column = column, .values = values };
+        var e: Evaluation = .{ .p = p, .column = column, .values = values };
         const holds = e.holds(.{ .all = parts }) catch |err| switch (err) {
             error.GaveUp => false,
             else => |other| return other,
         };
         if (!holds) return .{ .open = null };
         const out = try p.c.arena.alloc(Assignment, e.read.items.len);
-        for (e.read.items, out) |a, *o| o.* = .{ .atom = p.atoms.items[a], .value = e.free(a) };
+        for (e.read.items, out) |a, *o| o.* = .{ .atom = p.value(a), .value = e.free(a) };
         return .{ .open = out };
     }
 
     /// Whether `leaves` have no solution, by Fourier-Motzkin elimination.
     /// Each step eliminates the atom that leaves the fewest constraints, and
     /// is added to `steps`.
-    fn refute(p: *Prover, leaves: []const Leaf, column: []const u32, columns: u32, limit: usize, steps: *std.ArrayList(Step)) Error!bool {
+    fn refute(p: *Prover, leaves: []const Leaf, column: []const ?u32, columns: u32, limit: usize, steps: *std.ArrayList(Step)) Error!bool {
         var rows: std.ArrayList(Row) = .empty;
         for (leaves) |leaf| {
             const coefs = try p.arena.alloc(Number, columns);
             @memset(coefs, 0);
-            for (leaf.coefs) |cf| coefs[column[cf.atom]] = cf.value;
+            for (leaf.coefs) |cf| coefs[column[cf.atom].?] = cf.value;
             if (!try keep(p.arena, &rows, .{ .coefs = coefs, .bound = leaf.bound })) return true;
         }
         while (true) {
@@ -506,7 +571,7 @@ const Case = struct {
 /// already impossible is left at once. Provisional name.
 const Search = struct {
     p: *Prover,
-    column: []const u32,
+    column: []const ?u32,
     columns: u32,
     limits: Limits,
     /// The conjunctions tried so far.
@@ -558,7 +623,7 @@ const Search = struct {
         switch (f) {
             .leaf => |l| {
                 var sum: Number = 0;
-                for (l.coefs) |cf| sum = add(sum, mul(cf.value, values[s.column[cf.atom]]) catch return false) catch return false;
+                for (l.coefs) |cf| sum = add(sum, mul(cf.value, values[s.column[cf.atom].?]) catch return false) catch return false;
                 return sum <= l.bound;
             },
             .all => |parts| {
@@ -577,8 +642,7 @@ const Search = struct {
 /// columns for the free atoms, which are those that are not products.
 const Evaluation = struct {
     p: *Prover,
-    related: []const bool,
-    column: []const u32,
+    column: []const ?u32,
     values: []const Number,
     /// The free atoms read so far, by index, each once.
     read: std.ArrayList(u32) = .empty,
@@ -587,7 +651,7 @@ const Evaluation = struct {
         switch (f) {
             .leaf => |l| {
                 var sum: Number = 0;
-                for (l.coefs) |cf| sum = try add(sum, try mul(cf.value, try e.term(e.p.atoms.items[cf.atom])));
+                for (l.coefs) |cf| sum = try add(sum, try mul(cf.value, try e.term(e.p.value(cf.atom))));
                 return sum <= l.bound;
             },
             .all => |parts| {
@@ -606,7 +670,7 @@ const Evaluation = struct {
         if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .mul, 2)) |a| return mul(try e.term(a[0]), try e.term(a[1]));
-        const i = try e.p.atom(v);
+        const i = try e.p.number(v);
         if (std.mem.indexOfScalar(u32, e.read.items, i) == null) try e.read.append(e.p.arena, i);
         return e.free(i);
     }
@@ -614,7 +678,7 @@ const Evaluation = struct {
     /// The value of free atom `i`: its column's, or 0 when it has none,
     /// as for an atom met only inside a product.
     fn free(e: *const Evaluation, i: u32) Number {
-        return if (i < e.related.len and e.related[i]) e.values[e.column[i]] else 0;
+        return if (i < e.column.len) e.values[e.column[i] orelse return 0] else 0;
     }
 };
 
@@ -661,15 +725,29 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 /// others: what the value is a variable of, a field of or a call of. Most
 /// atoms differ there, and comparing them in full takes most of the time.
 fn shape(v: *const Value) u64 {
-    if (v.* != .neutral) return 0;
+    switch (v.*) {
+        .neutral => {},
+        .int => |n| return std.hash.int(@as(u64, @truncate(@as(u256, @bitCast(n))))),
+        .inject => |n| return std.hash.Wyhash.hash(0, n.name) +% shape(n.payload),
+        .record => |entries| {
+            var sum: u64 = entries.len;
+            for (entries) |e| sum = sum *% 31 +% shape(e.value);
+            return sum;
+        },
+        // A definition and what it stands for are convertible, and only
+        // types have names.
+        else => return 0,
+    }
     const own: u64 = @backingInt(std.meta.activeTag(v.neutral.head));
     const inner: u64 = switch (v.neutral.head) {
         .level => |l| l,
         .builtin => |b| builtin: {
-            var sum: u64 = @backingInt(b);
-            // The last arguments of these are proofs, which may differ.
-            if (b == .at or b == .atArray) break :builtin sum;
+            var sum: u64 = @backingInt(check.untagged(b));
             var spine = v.neutral.spine;
+            // The last two arguments of a read are proofs, which may differ.
+            if (b == .at or b == .atArray) for (0..2) |_| {
+                spine = (spine orelse break).next;
+            };
             while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% shape(cell.value);
             break :builtin sum;
         },
@@ -704,24 +782,14 @@ fn builtinArgs(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const V
     return out;
 }
 
-fn mark(f: Formula, related: []bool) void {
+/// Adds to `atoms` those that `f` mentions, each once.
+fn mentioned(arena: Allocator, atoms: *std.ArrayList(u32), f: Formula) Allocator.Error!void {
     switch (f) {
         .leaf => |l| for (l.coefs) |cf| {
-            related[cf.atom] = true;
+            if (std.mem.indexOfScalar(u32, atoms.items, cf.atom) == null) try atoms.append(arena, cf.atom);
         },
-        .any, .all => |parts| for (parts) |part| mark(part, related),
+        .any, .all => |parts| for (parts) |part| try mentioned(arena, atoms, part),
     }
-}
-
-fn touches(f: Formula, related: []const bool) bool {
-    return switch (f) {
-        .leaf => |l| for (l.coefs) |cf| {
-            if (related[cf.atom]) break true;
-        } else false,
-        .any, .all => |parts| for (parts) |part| {
-            if (touches(part, related)) break true;
-        } else false,
-    };
 }
 
 /// Adds `row` to `rows`, divided by the common factor of its coefficients

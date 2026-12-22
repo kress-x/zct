@@ -128,11 +128,9 @@ fn times(comptime n: u8, x: u8) u8 {
 }
 
 /// A comptime parameter alone does not make the return type unreadable:
-/// the call of `times` gets the plain error.
+/// `times` is like any other callee.
 //@ check
 fn double(x: u8) u8 {
-    // expect: 136:12: error: unsupported construct: call to 'times'
-    // expect: 136:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return times(2, x);
 }
 
@@ -154,7 +152,7 @@ fn initial(p: [*]const u8) u8 {
 /// cannot read, keeps the plain one.
 //@ check
 fn opening(s: []const u8, big: bool) u64 {
-    // expect: 159:21: error: unsupported construct: field access
+    // expect: 157:21: error: unsupported construct: field access
     if (big) return pick(true);
     return initial(s.ptr);
 }
@@ -164,8 +162,9 @@ fn opening(s: []const u8, big: bool) u64 {
 // expect: 78:1: note: 'digit' is trusted: zct does not check its body
 // expect: 90:1: note: 'half' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 103:1: note: 'pairOf' is unchecked: zct assumes only its signature where checked code calls it
-// expect: 139:1: note: 'pairFrom' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 13 functions checked, 1 trusted, 10 unchecked calls, 0 calls from unchecked code
+// expect: 126:1: note: 'times' is unchecked: zct assumes only its signature where checked code calls it
+// expect: 137:1: note: 'pairFrom' is unchecked: zct assumes only its signature where checked code calls it
+// expect: zct: 13 functions checked, 1 trusted, 11 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const items = [_][]const u8{ "ab", "c" };

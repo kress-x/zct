@@ -210,10 +210,11 @@ pub const Core = struct {
     /// value of each number, by a key that convertible values share.
     /// Provisional names.
     numbered: std.AutoHashMapUnmanaged(*const anyopaque, u32) = .empty,
-    like: std.AutoHashMapUnmanaged(u64, std.ArrayList(Numbered)) = .empty,
-    numbers: u32 = 0,
-
-    pub const Numbered = struct { value: *const anyopaque, number: u32 };
+    like: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    /// The first value of each number.
+    atoms: std.ArrayList(*const anyopaque) = .empty,
+    /// What the procedure read each fact it met as.
+    facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };

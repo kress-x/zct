@@ -106,9 +106,10 @@ fn wrapped(x: u128) u128 {
     return y;
 }
 
-/// zct reads no type wider than 128 bits, so its values are opaque.
+/// zct reads no type wider than 128 bits, so it assumes that what this does
+/// to such values does not trap.
 fn wider(x: u129) u129 {
-    // expect: 113:14: error: unsupported construct: '+' on 'u129' and 'comptime_int'
+    // expect: 114:14: note: 'u129' is a type zct cannot read, so it assumes that operations on its values do not trap
     const y = x;
     return y + 1;
 }

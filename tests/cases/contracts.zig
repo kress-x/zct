@@ -107,14 +107,14 @@ fn isAscii(c: u8) bool {
     return c < 128;
 }
 
-/// A precondition zct cannot state yet, because it calls a function.
+/// A precondition zct cannot state, because it calls a function: calls of
+/// it count as unchecked.
 fn asciiOnly(c: u8) u8 {
     assert(isAscii(c));
     return c;
 }
 
 fn callsAsciiOnly() u8 {
-    // expect: 118:12: error: unsupported construct: call of 'asciiOnly', whose contract zct cannot translate
     return asciiOnly('a');
 }
 

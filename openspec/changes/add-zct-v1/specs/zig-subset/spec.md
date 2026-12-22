@@ -32,13 +32,13 @@ A construct zct cannot translate in a checked function SHALL be an error at that
 - **THEN** zct reports no error for it, because it does not check trusted bodies
 
 ### Requirement: Opaque types
-A value of an opaque type SHALL be usable where only its type matters: as a parameter, a local, a field, an argument, a return value or a payload. A comparison of one SHALL give any bool, and `if`, `switch`, `try`, `catch` and `orelse` on one SHALL check every path. Any other operation on it SHALL be an unsupported-construct error. zct SHALL assume that an opaque value may hold or point at a value of any type, so code that may write through one makes zct forget all of memory.
+A value of an opaque type SHALL be usable where only its type matters: as a parameter, a local, a field, an argument, a return value or a payload. A comparison of one SHALL give any bool, and `if`, `switch`, `try`, `catch` and `orelse` on one SHALL check every path. zct SHALL assume that an opaque value may hold or point at a value of any type, so code that may write through one makes zct forget all of memory.
 
 #### Scenario: Opaque field left alone
 - **WHEN** a checked function reads the `usize` field of a struct whose other field is a `[*]u8`
 - **THEN** zct checks it without an unsupported-construct error
 
-#### Scenario: Operation on an opaque value
+#### Scenario: Index of a many-item pointer
 - **WHEN** a checked function indexes a `[*]u8`
 - **THEN** zct reports an unsupported-construct error at the index
 
@@ -49,6 +49,31 @@ A value of an opaque type SHALL be usable where only its type matters: as a para
 #### Scenario: Comparison of opaque values
 - **WHEN** a checked function sets `n` from 1 to 2 if two `*anyopaque` are equal, then asserts `n == 1`
 - **THEN** zct reports that it cannot prove the assert
+
+### Requirement: Unchecked operations
+zct SHALL assume that an operation on an opaque value does not trap, count each place in the code where it assumes so, and name each such type in a note. The result SHALL be any value of the type that a declaration gives it, or opaque. An index or a slice of a `[*]T` SHALL be an unsupported-construct error instead.
+
+#### Scenario: Field of an untagged union
+- **WHEN** a checked function returns `b.small`, a `u8` field of an untagged union
+- **THEN** zct reports no error, and its summary counts 1 unchecked operation
+
+#### Scenario: Claim about the result
+- **WHEN** a checked function returns `b.small + 1` as a `u8`
+- **THEN** zct reports that it cannot prove `b.small + 1 <= 255`
+
+### Requirement: Destructuring
+A destructuring SHALL assign the items of a tuple literal in order, each read after the item before it was stored, as Zig does. It SHALL also take the items of an array, and the parts of an opaque value as opaque values.
+
+#### Scenario: Swap that does not swap
+- **WHEN** a checked function runs `a, b = .{ b, a };` and asserts that `b` holds what `a` held before
+- **THEN** zct reports that it cannot prove the assert
+
+### Requirement: Operators with bounds
+A saturating operator SHALL give the exact result, or the bound of its type that the result passed. The bitwise operators on unsigned integers SHALL give a result within the bounds that their operands set. `@divExact` SHALL have the obligation that nothing remains.
+
+#### Scenario: Masked index
+- **WHEN** a checked function reads `table[x & 0x0f]` from a `*const [16]u8`
+- **THEN** zct reports no error, and it reports one if the array has 15 items
 
 ### Requirement: Tests hold until a write
 What a test shows about a value SHALL hold for each later read of the same local, field, pointer target or element on that path, until code may write there. This SHALL cover the active variant of a union, the payload of an optional, and the variant that an enum has or does not have.
@@ -134,6 +159,13 @@ A call from checked code to an unchecked function SHALL return any value of its 
 - **WHEN** a checked function calls an unchecked `fn parse(s: []const u8) u32`
 - **THEN** zct assumes only that the result is a `u32`, and the summary names `parse` as an unchecked call
 
+### Requirement: Preconditions zct cannot state
+A call of a function with a leading `assert` that zct cannot state SHALL count as an unchecked call, with a note that names the function. Its other leading asserts SHALL stay obligations of the caller.
+
+#### Scenario: Precondition that calls a function
+- **WHEN** a checked function calls `asciiOnly('a')`, which starts with `assert(isAscii(c))`
+- **THEN** zct reports no error, and its summary counts 1 unchecked call
+
 ### Requirement: Declared functions that are not checked
 A call of a generic function of another file, or of a function declared in the body of another, SHALL keep the function's precondition as an obligation, assume nothing of its result but the type, and count as a call to an unchecked function.
 
@@ -175,7 +207,7 @@ After a write through a slice or pointer that is not unique, such as `xs[i] = v`
 - **THEN** zct proves the index still in bounds
 
 ### Requirement: Soundness gaps are documented
-The README SHALL list every known soundness gap: trusted functions, unchecked calls and the standard library table are assumed correct; calls from unchecked code are warnings, and calls zct cannot see are not checked; a call writes only what its arguments reach; `usize` and `isize` are 64-bit; aliased slice writes forget contents; semantics are single-threaded; floats are opaque; and the translation and checker are not verified.
+The README SHALL list every known soundness gap: trusted functions, unchecked calls, unchecked operations and the standard library table are assumed correct; calls from unchecked code are warnings, and calls zct cannot see are not checked; a call writes only what its arguments reach; `usize` and `isize` are 64-bit; aliased slice writes forget contents; semantics are single-threaded; floats are opaque; and the translation and checker are not verified.
 
 #### Scenario: README review
 - **WHEN** v1 is reviewed for completion
