@@ -51,8 +51,8 @@ fn oppositeOrZero(x: i8) i8 {
 }
 
 fn takeAway(a: u8, b: u8) u8 {
-    var r = a;
     // expect: 56:7: error: cannot prove r - b >= 0 (u8 overflow)
+    var r = a;
     r -= b;
     return r;
 }
@@ -105,15 +105,15 @@ fn lastDigit(a: u32) u8 {
 }
 
 fn floorRatio(a: i32, d: i32) i32 {
-    if (a == -2147483648) return 0;
     // expect: 110:12: error: cannot prove d != 0 (division by zero)
+    if (a == -2147483648) return 0;
     return @divFloor(a, d);
 }
 
 /// The minimum divided by -1 does not fit an `i32`.
 fn truncRatio(a: i32, b: i32) i32 {
-    if (b == 0) return 0;
     // expect: 117:12: error: cannot prove a != -2147483648 or b != -1 (i32 overflow)
+    if (b == 0) return 0;
     return @divTrunc(a, b);
 }
 
@@ -128,13 +128,25 @@ fn signedRemainders(a: i32, b: i32) i32 {
     return @rem(a, b) +% @mod(a, b);
 }
 
+/// `@mod` by a positive literal is never negative, and less than it.
+fn clockHour(x: i32) u8 {
+    return @intCast(@mod(x, 12));
+}
+
+/// `@rem` takes the sign of `x`.
+fn signedHour(x: i32) u8 {
+    // expect: 140:12: error: cannot prove @rem(x, 12) <= 255 (u8 cast)
+    // expect: 140:12: error: cannot prove @rem(x, 12) >= 0 (u8 cast)
+    return @intCast(@rem(x, 12));
+}
+
 fn unsignedBuiltins(a: u32, d: u32) u32 {
     if (d == 0) return 0;
     return @divTrunc(a, d) +% @divFloor(a, d) +% @rem(a, d) +% @mod(a, d);
 }
 
 fn narrow(x: usize) u8 {
-    // expect: 138:12: error: cannot prove x <= 255 (u8 cast)
+    // expect: 150:12: error: cannot prove x <= 255 (u8 cast)
     return @intCast(x);
 }
 
@@ -144,7 +156,7 @@ fn narrowSmall(x: usize) u8 {
 }
 
 fn toUnsigned(x: i8) u8 {
-    // expect: 148:12: error: cannot prove x >= 0 (u8 cast)
+    // expect: 160:12: error: cannot prove x >= 0 (u8 cast)
     return @intCast(x);
 }
 
@@ -179,6 +191,8 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqual(-3, truncRatio(-7, 2));
     try std.testing.expectEqual(0, truncRatioSafe(-2147483648, -1));
     try std.testing.expectEqual(0, signedRemainders(-2147483648, -1));
+    try std.testing.expectEqual(11, clockHour(-1));
+    try std.testing.expectEqual(1, signedHour(13));
     try std.testing.expectEqual(8, unsignedBuiltins(7, 2));
     try std.testing.expectEqual(7, narrow(7));
     try std.testing.expectEqual(0, narrowSmall(300));

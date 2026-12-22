@@ -1565,10 +1565,17 @@ const Int = struct {
     max: Number,
 
     /// The integer type called `name`, if it has at most 128 bits. `usize`
-    /// and `isize` have 64.
+    /// and `isize` have 64, and C's types what they have on every target
+    /// with a 64-bit `usize`. `c_long` has 32 on some, and is not read.
     fn named(name: []const u8) ?Int {
         if (std.mem.eql(u8, name, "usize")) return .bits(name, false, 64);
         if (std.mem.eql(u8, name, "isize")) return .bits(name, true, 64);
+        const c_types = [_]struct { []const u8, u8 }{ .{ "short", 16 }, .{ "int", 32 }, .{ "longlong", 64 } };
+        if (std.mem.startsWith(u8, name, "c_")) {
+            const signed = name.len > 2 and name[2] != 'u';
+            const rest = name[if (signed or name.len == 2) 2 else 3..];
+            for (c_types) |c| if (std.mem.eql(u8, rest, c[0])) return .bits(name, signed, c[1]);
+        }
         if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return null;
         const n = std.fmt.parseInt(u8, name[1..], 10) catch return null;
         if (n == 0 or n > max_bits or name[1] == '0') return null;
@@ -2054,14 +2061,20 @@ const Callee = struct {
 /// A call in the body of a function whose type is found where the call is
 /// translated, bound by a lambda of its own, since each call may pass other
 /// types: a generic function, one of another file or of the std table, or a
-/// method (design D4). Provisional name.
+/// method (design D4). A call in an `inline` prong, which Zig compiles once
+/// for each variant, has `max_inlined` of them, one for each function or
+/// instance it calls. Provisional name.
 const Site = struct {
     /// The callee's name token, and its binder's level.
     token: Ast.TokenIndex,
     level: u32,
-    /// Once the call is translated: the callee, and the bindings of its
-    /// generic parameters, which each path through the body must repeat.
+    /// Whether it is one of the several of a call in an `inline` prong.
+    inlined: bool,
+    /// Once the call is translated: the callee, its declaration, and the
+    /// bindings of its generic parameters, which each path through the body
+    /// that takes this site must repeat.
     callee: ?Callee = null,
+    decl: Target.Function = undefined,
     key: []const TypeBinding = &.{},
 };
 
@@ -2304,6 +2317,10 @@ const Jump = struct { level: u32, vars: []const usize = &.{} };
 /// before the paths of a function merge after an `if` or `switch`.
 /// Provisional name.
 const max_statements = 200;
+
+/// How many functions, or instances of a generic one, a call in an `inline`
+/// prong may call. Provisional name.
+const max_inlined = 8;
 
 /// How many prongs of a `switch` go on with the same code before zct
 /// translates it once for all of them. Provisional name.
@@ -2612,7 +2629,10 @@ const Translation = struct {
         const tree = t.file.tree;
         var token = tree.firstToken(body);
         const last = tree.lastToken(body);
+        // The last token of the `inline` prong that `token` is in, if any.
+        var inlined: Ast.TokenIndex = 0;
         while (token < last) : (token += 1) {
+            if (tree.tokenTag(token) == .keyword_inline) inlined = @max(inlined, inlineProngEnd(tree, token, last));
             if (tree.tokenTag(token) != .identifier or tree.tokenTag(token + 1) != .l_paren) continue;
             const before = tree.tokenTag(token - 1);
             if (before == .keyword_fn) continue;
@@ -2622,9 +2642,32 @@ const Translation = struct {
                 continue;
             };
             if (try t.file.stdFunction(t.c.arena, tree, token, t.container)) |decl| if (t.file.table.evaluated(decl)) continue;
-            const level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int));
-            try t.sites.append(t.c.arena, .{ .token = token, .level = level });
+            for (0..if (token < inlined) max_inlined else 1) |_| {
+                const level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int));
+                try t.sites.append(t.c.arena, .{ .token = token, .level = level, .inlined = token < inlined });
+            }
         }
+    }
+
+    /// Where the prong of a `switch` whose `inline` is `token` ends, or
+    /// `token` if it is another `inline`, such as a loop's.
+    fn inlineProngEnd(tree: Ast, token: Ast.TokenIndex, last: Ast.TokenIndex) Ast.TokenIndex {
+        switch (tree.tokenTag(token + 1)) {
+            .keyword_for, .keyword_while, .keyword_fn => return token,
+            else => {},
+        }
+        var end = token;
+        while (end < last and tree.tokenTag(end) != .equal_angle_bracket_right) end += 1;
+        var open: usize = 0;
+        while (end < last) : (end += 1) switch (tree.tokenTag(end)) {
+            .l_paren, .l_brace, .l_bracket => open += 1,
+            .r_paren, .r_brace, .r_bracket => if (open == 0) return end else {
+                open -= 1;
+            },
+            .comma => if (open == 0) return end,
+            else => {},
+        };
+        return end;
     }
 
     /// Binds the function `decl` called `name` by a lambda of its type
@@ -3947,9 +3990,9 @@ const Translation = struct {
             .@"if", .if_simple, .@"switch", .switch_comma => true,
             else => false,
         };
-        // If the condition splits, the paths merge once it did.
-        const merge = branches and !ghost and t.crowded() and pathsThrough(tree, node) > 1 and !guards(tree, node) and
-            (t.step.memo != null or !mayExit(tree, if (tree.fullIf(node)) |full| full.ast.cond_expr else tree.fullSwitch(node).?.ast.condition));
+        const merge = branches and !ghost and pathsThrough(tree, node) > 1 and
+            t.crowded() and
+            (t.step.memo != null or !splitsFirst(tree, node));
         const rest = if (merge) try t.merged(t.step.rest, tree.firstToken(node), tree.lastToken(node)) else t.step.rest;
         const loop_tag = switch (tag) {
             .while_simple, .while_cont, .@"while", .for_simple, .@"for" => true,
@@ -4876,12 +4919,12 @@ const Translation = struct {
     /// whose type zct cannot tell, `anytype` included. A method whose
     /// receiver's type is not yet known may write.
     fn siteMayWrite(t: *Translation, site: *const Site) Allocator.Error!bool {
-        if (site.callee) |f| {
+        for (t.sites.items) |other| if (other.token == site.token) if (other.callee) |f| {
             for (f.params) |ty| {
                 if (try t.mayWrite(ty)) return true;
             }
-            return false;
-        }
+            if (!site.inlined) return false;
+        };
         const tree = t.file.tree;
         const node = t.file.operators[site.token + 1].unwrap() orelse return true;
         var call_buffer: [1]Node.Index = undefined;
@@ -5783,11 +5826,13 @@ const Translation = struct {
         }
     }
 
-    /// Whether `node` is `if (...) return ...;` or alike, whose test the code
-    /// after it relies on, so merging its few paths would lose it.
-    fn guards(tree: Ast, node: Node.Index) bool {
-        const full = tree.fullIf(node) orelse return false;
-        return full.ast.else_expr == .none and pathsThrough(tree, full.ast.then_expr) == 0;
+    /// Whether the branch `node` splits before its first test, so that its
+    /// paths merge once it did, and the code after it knows more. After a
+    /// first test, as in `a and try b()`, each path splits on its own.
+    fn splitsFirst(tree: Ast, node: Node.Index) bool {
+        const cond = if (tree.fullIf(node)) |full| full.ast.cond_expr else tree.fullSwitch(node).?.ast.condition;
+        const holds, const fails = condPaths(tree, cond);
+        return holds == 1 and fails == 1 and mayExit(tree, cond);
     }
 
     /// Runs `k`, code of the current statement, once for each path of a
@@ -7296,11 +7341,23 @@ const Translation = struct {
             .@"switch", .switch_comma => {
                 const full = tree.fullSwitch(node).?;
                 var scrutinee: ?Type = null;
-                for (full.ast.cases) |case_node| {
-                    const case = tree.fullSwitchCase(case_node).?;
+                const cases = try t.c.arena.alloc(Ast.full.SwitchCase, full.ast.cases.len);
+                for (full.ast.cases, cases) |case_node, *case| case.* = tree.fullSwitchCase(case_node).?;
+                for (cases) |case| {
                     var prong: Typed = .{ .node = case.ast.target_expr, .capture = case.payload_token };
                     if (case.payload_token != null) {
                         if (scrutinee == null) scrutinee = try t.prongType(full.ast.condition);
+                        // An `inline` prong is one for each of its variants.
+                        if (scrutinee) |u| if (u == .tagged_union and case.inline_token != null) {
+                            for (try t.membersOf(u)) |m| {
+                                if (try t.prongFor(cases, m.name)) |named| {
+                                    if (named.ast.target_expr != prong.node) continue;
+                                } else if (case.ast.values.len > 0) continue;
+                                prong.ty = m.ty.*;
+                                try prongs.append(t.c.arena, prong);
+                            }
+                            continue;
+                        };
                         prong.ty = scrutinee;
                         if (scrutinee) |u| if (u == .tagged_union and case.ast.values.len > 0) {
                             prong.ty = if (memberNamed(try t.membersOf(u), tree.tokenSlice(tree.lastToken(case.ast.values[0])))) |m| m.ty.* else null;
@@ -7529,6 +7586,13 @@ const Translation = struct {
         return list.items;
     }
 
+    /// Whether the capture of `case`, a prong of a `switch` on a union, is
+    /// the active payload: a prong for named variants captures it, and so
+    /// does `inline else`, but `else` captures the union itself.
+    fn capturesPayload(case: Ast.full.SwitchCase) bool {
+        return case.ast.values.len > 0 or case.inline_token != null;
+    }
+
     /// A `switch` on a value of the union `u`: each variant goes on with
     /// the prong that names it, or with `else`, where the scrutinee's place,
     /// if it has one, is known to hold that variant, and the capture, if
@@ -7541,9 +7605,7 @@ const Translation = struct {
         const taken = try t.prongsTaken(full, scrutinee, cases, default, variants);
         const ks = try t.c.arena.alloc(*const K, taken.len);
         for (taken, ks) |p, *k| {
-            // A prong for named variants captures a payload, and `else` the
-            // union itself.
-            const own = p.case.payload_token != null and p.case.ast.values.len > 0;
+            const own = p.case.payload_token != null and capturesPayload(p.case);
             k.* = if (own) try t.prongK(p.case.ast.target_expr, arm_mode) else try t.prongNaming(p.case, scrutinee, full, arm_mode);
             if (!own and scrutinee.variant == null) k.* = try t.shared(if (p.count == 1) k.* else try t.notingProng(k.*, scrutinee.operand, p, variants), p.count, motive);
         }
@@ -7556,7 +7618,7 @@ const Translation = struct {
                 b.* = .{ .name = variant.name, .binder = "_", .body = try t.excludedArm(motive) };
                 continue;
             };
-            const capture = try t.captureOf(if (case.ast.values.len > 0) case.payload_token else null, full.ast.condition);
+            const capture = try t.captureOf(if (capturesPayload(case)) case.payload_token else null, full.ast.condition);
             const narrow: Narrowing = .{ .place = place, .value = scrutinee, .variant = variant.name };
             if (scrutinee.variant != null) return t.withPayload(k, motive, .{ .operand = scrutinee.payload.?, .ty = variant.ty.* }, narrow, capture);
             const name = if (capture) |c| tree.tokenSlice(c.token) else try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, variant.name });
@@ -7837,14 +7899,14 @@ const Translation = struct {
     /// (`File.instance`); another path must pass the same types. A method's
     /// first argument is its `receiver`, and its container's type arguments
     /// bind its types.
-    fn instantiate(t: *Translation, node: Node.Index, params_: []const Node.Index, site: *Site, f: Target.Function, receiver: ?Receiver) Error!Arguments {
+    fn instantiate(t: *Translation, node: Node.Index, params_: []const Node.Index, first_site: *Site, f: Target.Function, receiver: ?Receiver) Error!Arguments {
         const tree = t.file.tree;
         const decl_source = try t.sourceOf(f.unit);
         const decl_tree = decl_source.tree;
         const table = f.unit == Table.std_unit;
         var buffer: [1]Node.Index = undefined;
         const proto = decl_tree.fullFnProto(&buffer, f.decl).?;
-        const name = tree.tokenSlice(site.token);
+        const name = tree.tokenSlice(first_site.token);
         const first = tree.firstToken(node);
         const args = if (receiver) |r| try std.mem.concat(t.c.arena, Node.Index, &.{ &.{r.node}, params_ }) else params_;
         // The callee's bindings, and those of its generic parameters.
@@ -7894,8 +7956,11 @@ const Translation = struct {
         }
         if (i != args.len) return t.unsupported(node);
         const result: Arguments = .{ .callee = undefined, .scope = scope.items, .texts = texts.items, .addressed = addressed.items };
+        const site = for (t.sites.items) |*site| {
+            if (site.token != first_site.token) continue;
+            if (site.callee == null or (site.decl.unit == f.unit and site.decl.decl == f.decl and site.key.len == key.items.len and sameBindings(site.key, key.items))) break site;
+        } else return t.unsupportedAt(first, "call of '{s}' with other types on another path", .{name});
         if (site.callee) |known| {
-            if (site.key.len != key.items.len or !sameBindings(site.key, key.items)) return t.unsupportedAt(first, "call of '{s}' with other types on another path", .{name});
             var same = result;
             same.callee = known;
             return same;
@@ -7946,6 +8011,7 @@ const Translation = struct {
         };
         const unchecked: ?Unchecked = if (index != null or (held and (status == .checked or status == .trusted))) null else .{ .unit = f.unit, .decl = f.decl };
         site.callee = .{ .name = name, .level = site.level, .names = names.items, .params = params.items, .ret = ret, .contract = contract, .function = index, .unchecked = unchecked, .table = table, .unstated = unstated };
+        site.decl = f;
         site.key = key.items;
         var fresh = result;
         fresh.callee = site.callee.?;
@@ -8476,9 +8542,7 @@ const Translation = struct {
         const shifted: Operand = if (int.min == 0) x else .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x), try t.c.int(int.min) })) };
         const q = try t.hole(node, "{d} > 0", .{m}, "internal");
         const k = try t.quotient(.floorDiv, shifted, .{ .int = m }, &.{q});
-        const product = try t.call(.mul, &.{ try t.ref(k), try t.c.int(m) });
-        const r = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x), product }));
-        return .{ .operand = .{ .level = r }, .ty = .{ .int = int } };
+        return .{ .operand = try t.remaining(x, k, .{ .int = m }), .ty = .{ .int = int } };
     }
 
     /// `b(x, d, proofs...)`, a `div` or `floorDiv`, unpacked into its value
@@ -8555,17 +8619,20 @@ const Translation = struct {
         const p = try t.hole(node, "{s} >= 0", .{t.text(lhs)}, "negative dividend");
         const q = try t.hole(node, "{s} != 0", .{t.text(rhs)}, "division by zero");
         const k = try t.quotient(.div, x.operand, d.operand, &.{ p, q });
-        if (!remainder) return .{ .operand = k, .ty = ty };
-        // The product as the type of `div` spells it, so that its bounds
-        // apply to the remainder.
-        const product = try t.call(.mul, &.{ try t.ref(k), try t.ref(d.operand) });
-        const r = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x.operand), product }));
-        return .{ .operand = .{ .level = r }, .ty = ty };
+        return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty };
+    }
+
+    /// `x - k * d`, with the product as the type of the quotient `k` spells
+    /// it, so that its bounds apply to the remainder.
+    fn remaining(t: *Translation, x: Operand, k: Operand, d: Operand) Allocator.Error!Operand {
+        const product = try t.call(.mul, &.{ try t.ref(k), try t.ref(d) });
+        return .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.ref(x), product })) };
     }
 
     /// `@divTrunc`, `@divFloor`, `@divExact`, `@rem` or `@mod`, as `name`
     /// says, of `lhs` and `rhs`. On signed integers its result is only known
-    /// to fit its type.
+    /// to fit its type, but for `@divFloor` and `@mod` by a positive literal,
+    /// which are the same `floorDiv` as `>>`.
     fn divisionBuiltin(t: *Translation, node: Node.Index, name: []const u8, lhs: Node.Index, rhs: Node.Index) Error!Value {
         const x = try t.expression(lhs);
         const d = try t.expression(rhs);
@@ -8600,9 +8667,13 @@ const Translation = struct {
             });
             try t.obligation(node, try t.c.pi(.many, "_", try t.c.recordType(both), empty), "{s} != {d} or {s} != -1", .{ t.text(lhs), int.min, t.text(rhs) }, kind);
         }
+        const floor = std.mem.eql(u8, name, "@divFloor") or std.mem.eql(u8, name, "@mod");
+        if (floor and d.operand == .int and d.operand.int > 0) {
+            const k = try t.quotient(.floorDiv, x.operand, d.operand, &.{try t.hole(node, "{s} > 0", .{t.text(rhs)}, "internal")});
+            return .{ .operand = if (remainder) try t.remaining(x.operand, k, d.operand) else k, .ty = ty };
+        }
         const a = try t.ref(x.operand);
         const b = try t.ref(d.operand);
-        const floor = std.mem.eql(u8, name, "@divFloor") or std.mem.eql(u8, name, "@mod");
         const q = try t.call(if (floor) .divFloor else .divTrunc, &.{ a, b });
         // The remainder as a term of its own, so that it is not equal to the
         // quotient.
@@ -9436,11 +9507,12 @@ const Translation = struct {
             try t.file.note(o.offset, "known facts: {s}", .{try std.mem.join(arena, ", ", known)});
         }
         if (u.why.values) |values| if (values.len > 0) {
-            const parts = try arena.alloc([]const u8, values.len);
-            for (values, parts) |a, *part| {
-                part.* = try std.fmt.allocPrint(arena, "{s} = {d}", .{ try explain.value(t.c, arena, u.depth, names, a.atom), a.value });
+            // Older reads of one place all print alike.
+            var parts: std.StringArrayHashMapUnmanaged(void) = .empty;
+            for (values) |a| {
+                try parts.put(arena, try std.fmt.allocPrint(arena, "{s} = {d}", .{ try explain.value(t.c, arena, u.depth, names, a.atom), a.value }), {});
             }
-            try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts)});
+            try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts.keys())});
         };
         if (o.origin) |origin| try t.file.noteIn(o.origin_unit, origin, "{s} of '{s}' declared here", .{ o.origin_kind, o.callee });
         // Inside a loop, the facts may be missing for want of an invariant.

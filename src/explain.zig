@@ -190,6 +190,17 @@ const Printer = struct {
             };
         }
 
+        fn holds(o: Operator, a: Number, b: Number) bool {
+            return switch (o) {
+                .le => a <= b,
+                .lt => a < b,
+                .gt => a > b,
+                .ge => a >= b,
+                .eq => a == b,
+                .ne => a != b,
+            };
+        }
+
         /// The operator of `b o a`, which says what `a o b` says.
         fn swapped(o: Operator) Operator {
             return switch (o) {
@@ -202,12 +213,18 @@ const Printer = struct {
         }
     };
 
-    /// `a o b`, with a literal on the right.
+    /// `a o b`, with a literal on the right, or whether it holds if both
+    /// are literals.
     fn compare(p: *Printer, a: *const Value, o: Operator, b: *const Value) Allocator.Error!Prop {
+        if (a.* == .int and b.* == .int) return if (o.holds(a.int, b.int)) .{ .all = &.{} } else .{ .any = &.{} };
         const left, const op, const right = if (a.* == .int and b.* != .int) .{ b, o.swapped(), a } else .{ a, o, b };
         var out: Writer.Allocating = .init(p.arena);
         const w = &out.writer;
-        w.print("{s} {s} {s}", .{ try p.short(left, .shift), op.text(), try p.short(right, .shift) }) catch return error.OutOfMemory;
+        const left_text = try p.short(left, .shift);
+        const right_text = try p.short(right, .shift);
+        // Two older reads of one place print alike, and say nothing.
+        if (op == .eq and std.mem.eql(u8, left_text, right_text)) return .{ .all = &.{} };
+        w.print("{s} {s} {s}", .{ left_text, op.text(), right_text }) catch return error.OutOfMemory;
         return .{ .comparison = out.written() };
     }
 

@@ -32,7 +32,7 @@ fn literal() u8 {
 /// The same literal, one too many.
 fn literalOver() u8 {
     // expect: 38:22: error: cannot prove p.x + p.y + 249 <= 255 (u8 overflow)
-    // expect: 38:22: note: known facts: 0 <= 3, 3 <= 255, 0 <= 4, 4 <= 255, 7 <= 255
+    // expect: 38:22: note: no known facts share a variable with the claim
     // expect: 38:22: note: to fix: assert a bound at the start of the function, or use '+%'
     const p: Point = .{ .x = 3, .y = 4 };
     return p.x + p.y + 249;
@@ -66,7 +66,7 @@ fn growChecked(p: Point) Point {
 /// A field of a field.
 fn nested(b: Box) u8 {
     // expect: 73:20: error: cannot prove c.min.x + 252 <= 255 (u8 overflow)
-    // expect: 73:20: note: known facts: 0 <= 4, 4 <= 255
+    // expect: 73:20: note: no known facts share a variable with the claim
     // expect: 73:20: note: to fix: assert a bound at the start of the function, or use '+%'
     var c = b;
     c.min.x = 4;

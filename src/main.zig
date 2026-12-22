@@ -7,7 +7,9 @@ pub fn main(init: std.process.Init) !u8 {
     // Streaming, not positional: a positional writer starts at offset 0 and
     // overwrites what a redirected stderr file already holds.
     var stderr = std.Io.File.Writer.initStreaming(.stderr(), init.io, &stderr_buffer);
-    const status = try cli.run(init.gpa, init.io, std.Io.Dir.cwd(), args[1..], &stderr.interface);
+    // A program can be started with no arguments, not even its own name.
+    const own = if (args.len > 0) args[1..] else args;
+    const status = try cli.run(init.gpa, init.io, std.Io.Dir.cwd(), own, &stderr.interface);
     try stderr.interface.flush();
     return @backingInt(status);
 }
