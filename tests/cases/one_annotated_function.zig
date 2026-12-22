@@ -1,8 +1,7 @@
 //! Without a `check` at the top, only annotated functions are checked.
 const std = @import("std");
 
-// expect: 6:5: error: unsupported construct: 'ensures'
-// expect: 8:14: error: cannot prove a + b <= 255 (u8 overflow)
+// expect: 7:14: error: cannot prove a + b <= 255 (u8 overflow)
 //@ ensures |r| r >= a
 fn sum(a: u8, b: u8) u8 {
     return a + b;
@@ -15,7 +14,7 @@ fn sameSum(a: u8, b: u8) u8 {
 
 //@ check
 fn ratio(a: u32, d: u32) u32 {
-    // expect: 19:14: error: cannot prove d != 0 (division by zero)
+    // expect: 18:14: error: cannot prove d != 0 (division by zero)
     return a / d;
 }
 

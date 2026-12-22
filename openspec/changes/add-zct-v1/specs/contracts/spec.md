@@ -29,15 +29,19 @@ At every call to a checked function that zct sees in checked code, zct SHALL pro
 - **THEN** zct reports at the call that it cannot prove `xs.len < xs.len`
 
 ### Requirement: Postconditions
-`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value. Callers SHALL get `P` as a fact after the call.
+`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value. Callers SHALL get `P` as a fact after the call. Each call SHALL give a new value: zct SHALL NOT assume that two calls with the same arguments return the same value, since a Zig function may read memory that changed between them.
 
 #### Scenario: Return that breaks the postcondition
 - **WHEN** a function with `//@ ensures |r| r <= xs.len` returns `xs.len + 1` on some path
 - **THEN** zct reports an error at that `return`
 
 #### Scenario: Caller uses the postcondition
-- **WHEN** checked code indexes `xs[count(xs, v) - 1]` after proving `count(xs, v) > 0`, and `count` ensures `r <= xs.len`
+- **WHEN** checked code sets `const n = count(xs, v);`, proves `n > 0` and indexes `xs[n - 1]`, and `count` ensures `r <= xs.len`
 - **THEN** zct proves the index in bounds
+
+#### Scenario: Two calls are two values
+- **WHEN** checked code calls `f(xs)` twice, writes `xs[0]` between the calls, and asserts that the results are equal
+- **THEN** zct reports an error at the assert
 
 ### Requirement: Comptime asserts are facts
 A `comptime assert(c)` SHALL be taken as a fact, because the Zig compiler proves it.

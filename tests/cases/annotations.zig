@@ -8,8 +8,7 @@ const std = @import("std");
 //@
 const assert = std.debug.assert;
 
-// expect: 13:5: error: unsupported construct: 'ensures'
-// expect: 17:9: error: unsupported construct: 'invariant'
+// expect: 16:9: error: unsupported construct: 'invariant'
 //@ ensures |r| r <= xs.len
 /// Counts the bytes of `xs` equal to `v`.
 fn count(xs: []const u8, v: u8) usize {
@@ -21,7 +20,7 @@ fn count(xs: []const u8, v: u8) usize {
     return r;
 }
 
-// expect: 26:5: error: unsupported construct: 'decreases'
+// expect: 25:5: error: unsupported construct: 'decreases'
 /// Whether `xs` holds `v`.
 //@ decreases xs.len
 fn contains(xs: []const u8, v: u8) bool {
@@ -29,7 +28,7 @@ fn contains(xs: []const u8, v: u8) bool {
     return xs[0] == v or contains(xs[1..], v);
 }
 
-// expect: 36:9: error: unsupported construct: 'decreases'
+// expect: 35:9: error: unsupported construct: 'decreases'
 fn last(xs: []const u8) u8 {
     assert(xs.len > 0);
     var i: usize = 0;
@@ -41,14 +40,14 @@ fn last(xs: []const u8) u8 {
     return xs[i];
 }
 
-// expect: 46:5: error: unsupported construct: 'spec'
+// expect: 45:5: error: unsupported construct: 'spec'
 /// Whether `x` is the value of a decimal digit.
 //@ spec
 fn check(x: u8) bool {
     return x < 10;
 }
 
-// expect: 54:9: error: unsupported construct: ghost code
+// expect: 53:9: error: unsupported construct: ghost code
 fn digit(x: u8) u8 {
     assert(x < 10);
     //@ if (x < 10) {
@@ -64,32 +63,29 @@ fn someDigit() u8 {
     return 7;
 }
 
-// expect: 69:5: error: unsupported construct: 'ensures'
 //@ check
 //@ ensures |r| r == x
 pub inline fn same(x: u8) u8 {
     return x;
 }
 
-// expect: 75:5: error: unsupported construct: 'ensures'
 //@ ensures |r| r == 0
 export fn zero() u8 {
     return 0;
 }
 
-// expect: 81:5: error: unsupported construct: 'ensures'
 //@ ensures |r| r == 1
 noinline fn one() u8 {
     return 1;
 }
 
-// expect: 87:5: error: unsupported construct: 'lemma'
+// expect: 83:5: error: unsupported construct: 'lemma'
 //@ lemma
 fn countOfNothing(v: u8) void {
     assert(count(&.{}, v) == 0);
 }
 
-// expect: 93:5: error: unsupported construct: 'law'
+// expect: 89:5: error: unsupported construct: 'law'
 //@ law
 fn countIsBounded(xs: []const u8, v: u8) void {
     assert(count(xs, v) <= xs.len);
