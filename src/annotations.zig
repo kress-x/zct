@@ -89,7 +89,8 @@ pub fn fileWide(blocks: []const Block) bool {
 /// in a file that starts with `//@ check` if `file_wide`. A `trusted`
 /// function is not checked, whatever else annotates it, and neither is one
 /// with a malformed block before or in it, since its parse error is
-/// reported and what depends on it cannot be checked.
+/// reported and what depends on it cannot be checked. A function without a
+/// body, such as an `extern` one, is trusted or unchecked.
 pub fn status(tree: Ast, blocks: []const Block, file_wide: bool, node: Ast.Node.Index) Status {
     const first = tree.firstToken(node);
     const last = tree.lastToken(node);
@@ -107,7 +108,7 @@ pub fn status(tree: Ast, blocks: []const Block, file_wide: bool, node: Ast.Node.
             result = .checked;
         }
     }
-    return result;
+    return if (result == .checked and tree.nodeTag(node) != .fn_decl) .unchecked else result;
 }
 
 /// A `//@` comment: where it starts, and the range of its text after `//@`.
@@ -264,7 +265,7 @@ const Scanner = struct {
     fn isFunction(s: *Scanner, token: Ast.TokenIndex) bool {
         var t = token;
         while (true) : (t += 1) switch (s.tree.tokenTag(t)) {
-            .keyword_pub, .keyword_export, .keyword_inline, .keyword_noinline => {},
+            .keyword_pub, .keyword_export, .keyword_extern, .string_literal, .keyword_inline, .keyword_noinline => {},
             .keyword_fn => return true,
             else => return false,
         };

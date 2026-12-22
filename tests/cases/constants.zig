@@ -190,7 +190,47 @@ fn manyLeave(a: u8, b: u8) u8 {
     return a / b;
 }
 
+/// Nor do the paths that pass a test which leaves: the code after it relies
+/// on what each of them knows.
+fn manyGuarded(a: u8, b: bool, xs: []const u8) u8 {
+    var n: u8 = 0;
+    if (a == 1) n +%= 1;
+    if (a == 2) n +%= 2;
+    if (a == 3) n +%= 3;
+    if (a == 4) n +%= 4;
+    if (a == 5) n +%= 5;
+    if (a == 6) n +%= 6;
+    if (a == 7) n +%= 7;
+    if (a == 8) n +%= 8;
+    if (a == 9) n +%= 9;
+    if (a == 10) n +%= 10;
+    if (a == 11) n +%= 11;
+    if (a == 12) n +%= 12;
+    if (b or xs.len != 2) return n;
+    return xs[1];
+}
+
+fn manyGuardedWrong(a: u8, b: bool, xs: []const u8) u8 {
+    // expect: 229:14: error: cannot prove 1 < xs.len (index out of bounds)
+    var n: u8 = 0;
+    if (a == 1) n +%= 1;
+    if (a == 2) n +%= 2;
+    if (a == 3) n +%= 3;
+    if (a == 4) n +%= 4;
+    if (a == 5) n +%= 5;
+    if (a == 6) n +%= 6;
+    if (a == 7) n +%= 7;
+    if (a == 8) n +%= 8;
+    if (a == 9) n +%= 9;
+    if (a == 10) n +%= 10;
+    if (a == 11) n +%= 11;
+    if (a == 12) n +%= 12;
+    if (b and xs.len != 2) return n;
+    return xs[1];
+}
+
 test {
+    try std.testing.expectEqual(2, manyGuarded(1, false, &.{ 1, 2 }));
     try std.testing.expectEqual(3, lengths(0));
     try std.testing.expectEqual(16, lengths(16));
     try std.testing.expectEqual(5, same());

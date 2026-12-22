@@ -24,21 +24,21 @@ fn atOrEnd(xs: []const u8, i: usize) u8 {
 
 /// An array's length is part of its type.
 fn digit(digits: [10]u8, d: u8) u8 {
-    if (d < 10) return digits[d];
     // expect: 29:18: error: cannot prove d < 10 (index out of bounds)
+    if (d < 10) return digits[d];
     return digits[d];
 }
 
 fn put(xs: []u8, i: usize, x: u8) void {
-    if (i < xs.len) xs[i] = x;
     // expect: 35:7: error: cannot prove i < xs.len (index out of bounds)
+    if (i < xs.len) xs[i] = x;
     xs[i] = x;
 }
 
 fn middle(xs: []const u8, a: usize, b: usize) []const u8 {
-    if (a <= b and b <= xs.len) return xs[a..b];
     // expect: 42:14: error: cannot prove a <= b (slice start after end)
     // expect: 42:14: error: cannot prove b <= xs.len (index out of bounds)
+    if (a <= b and b <= xs.len) return xs[a..b];
     return xs[a..b];
 }
 
@@ -93,4 +93,23 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, &ys);
     copyPrefix(&ys, xs[2..3]);
     try std.testing.expectEqualSlices(u8, &.{ 3, 2 }, &ys);
+}
+
+/// An index, a slice or a `.?` that zct cannot prove is one error: the code
+/// after it relies on it, since the program would have stopped there.
+fn repeated(xs: []const u8, i: usize, x: ?u8) u8 {
+    // expect: 104:19: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 106:25: error: cannot prove 2 <= xs[1..].len (index out of bounds)
+    // expect: 107:51: error: cannot prove x != null (null unwrap)
+    const one = xs[i];
+    const tail = xs[i..];
+    const more = xs[1..][0..2];
+    return one +% tail[0] +% more[1] +% xs[2] +% x.? +% x.?;
+}
+
+/// Another index is another claim.
+fn repeatedWrong(xs: []const u8, i: usize) u8 {
+    // expect: 114:14: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 114:23: error: cannot prove i + 1 < xs.len (index out of bounds)
+    return xs[i] +% xs[i + 1];
 }

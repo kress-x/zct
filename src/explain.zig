@@ -14,6 +14,10 @@
 //! or the proofs, and the value of an `if` or `switch` as its source. An
 //! element read prints as `xs[i]` and a pointer read as `p.*`, without the
 //! memory version, and a read through the address of local `x` as `x`.
+//!
+//! Values share their parts, so one written in twenty lines of Zig can be
+//! a million parts long as text. A value longer than `longest` prints only
+//! its outer parts, with `...` for each inner one.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,8 +62,7 @@ pub fn newest(c: *Core, arena: Allocator, depth: u32, names: Names, props: []con
     var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names, .record = &record };
     p.names.newest = null;
     for (props) |v| _ = try p.render(try p.prop(v, true), false);
-    var out: Writer.Allocating = .init(arena);
-    for (atoms) |v| p.expr(&out.writer, v, .lowest) catch return error.OutOfMemory;
+    for (atoms) |v| _ = try p.short(v, .lowest);
     return record;
 }
 
@@ -88,9 +91,7 @@ pub fn facts(c: *Core, arena: Allocator, depth: u32, names: Names, values: []con
 /// The `Int` value `v` as a Zig expression, allocated from `arena`.
 pub fn value(c: *Core, arena: Allocator, depth: u32, names: Names, v: *const Value) Allocator.Error![]const u8 {
     var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names };
-    var out: Writer.Allocating = .init(arena);
-    p.expr(&out.writer, v, .lowest) catch return error.OutOfMemory;
-    return out.written();
+    return p.short(v, .lowest);
 }
 
 /// A proposition in negation normal form: a comparison, or all or any of
@@ -104,6 +105,11 @@ const Prop = union(enum) {
 /// How tightly an expression binds, as Zig's operator precedence.
 const Precedence = enum(u8) { lowest, comparison, shift, additive, multiplicative, primary };
 
+/// The most parts of a value that print in full, and how deep the parts are
+/// that print when it has more.
+const longest = 64;
+const deepest = 4;
+
 const Printer = struct {
     c: *Core,
     depth: u32,
@@ -111,6 +117,26 @@ const Printer = struct {
     names: Names,
     /// Where `newest` notes the version of each read it prints.
     record: ?*std.StringHashMapUnmanaged(Number) = null,
+    /// How many more parts of a value to print, and how deep.
+    parts: u32 = longest,
+    depth_left: u32 = longest,
+
+    /// The value `v` as `expr` prints it, or only its outer parts when it
+    /// is longer than `longest`.
+    fn short(p: *Printer, v: *const Value, min: Precedence) Allocator.Error![]const u8 {
+        var full = p.*;
+        full.parts = longest;
+        full.depth_left = longest;
+        var out: Writer.Allocating = .init(p.arena);
+        full.expr(&out.writer, v, min) catch return error.OutOfMemory;
+        if (full.parts > 0) return out.written();
+        var outer = p.*;
+        outer.parts = std.math.maxInt(u32);
+        outer.depth_left = deepest;
+        out.clearRetainingCapacity();
+        outer.expr(&out.writer, v, min) catch return error.OutOfMemory;
+        return out.written();
+    }
 
     /// What the type `ty` says, or its negation when `positive` is false.
     fn prop(p: *Printer, ty: *const Value, positive: bool) Allocator.Error!Prop {
@@ -181,9 +207,7 @@ const Printer = struct {
         const left, const op, const right = if (a.* == .int and b.* != .int) .{ b, o.swapped(), a } else .{ a, o, b };
         var out: Writer.Allocating = .init(p.arena);
         const w = &out.writer;
-        p.expr(w, left, .shift) catch return error.OutOfMemory;
-        w.print(" {s} ", .{op.text()}) catch return error.OutOfMemory;
-        p.expr(w, right, .shift) catch return error.OutOfMemory;
+        w.print("{s} {s} {s}", .{ try p.short(left, .shift), op.text(), try p.short(right, .shift) }) catch return error.OutOfMemory;
         return .{ .comparison = out.written() };
     }
 
@@ -209,6 +233,10 @@ const Printer = struct {
     /// The value `v` as a Zig expression, in parentheses if it binds less
     /// tightly than `min`.
     fn expr(p: *Printer, w: *Writer, v: *const Value, min: Precedence) (Writer.Error || Allocator.Error)!void {
+        if (p.parts == 0 or p.depth_left == 0) return w.writeAll("...");
+        p.parts -= 1;
+        p.depth_left -= 1;
+        defer p.depth_left += 1;
         switch (v.*) {
             .int => |n| return w.print("{d}", .{n}),
             .inject => |i| return if (std.mem.eql(u8, i.name, "true") or std.mem.eql(u8, i.name, "false"))
@@ -281,6 +309,8 @@ const Printer = struct {
         var plain = p.*;
         plain.record = null;
         plain.names.newest = null;
+        plain.parts = longest;
+        plain.depth_left = longest;
         var key: Writer.Allocating = .init(p.arena);
         plain.place(&key.writer, v) catch return error.OutOfMemory;
         const text = key.written();

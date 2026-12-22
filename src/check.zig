@@ -154,6 +154,9 @@ pub const Unfilled = struct {
     /// The type of each binder in scope, by level: the facts the procedure
     /// was given.
     scope: []const *const Value,
+    /// Whether each binder stands for a hole: its fact is a claim of the
+    /// program, such as an index in bounds, and not one that a test shows.
+    claims: []const bool,
     /// What the procedure knew about the goal. When it gave up, the facts
     /// related to the goal, and no values.
     why: arith.Unproven,
@@ -326,6 +329,19 @@ pub fn checkDefinitions(c: *Core) Error!void {
     }
 }
 
+/// `Unfilled.claims` for a hole in `ctx`.
+fn claims(c: *Core, ctx: Context) Allocator.Error![]const bool {
+    const out = try c.arena.alloc(bool, ctx.depth);
+    var cell = ctx.env;
+    var i = out.len;
+    while (i > 0) : (cell = cell.?.next) {
+        i -= 1;
+        const value = cell.?.value;
+        out[i] = value.* == .neutral and value.neutral.head == .hole;
+    }
+    return out;
+}
+
 pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
     switch (c.get(t)) {
         .lambda => |n| {
@@ -354,7 +370,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 error.GaveUp => {
                     const out = ctx.unfilled orelse return error.GaveUp;
                     const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, facts, ty), .values = null };
-                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .why = why, .gave_up = true });
+                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .claims = try claims(c, ctx), .why = why, .gave_up = true });
                 },
             };
             const why = switch (verdict) {
@@ -362,7 +378,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 .unproven => |why| why,
             };
             const out = ctx.unfilled orelse return error.UnfilledHole;
-            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .why = why });
+            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .claims = try claims(c, ctx), .why = why });
         },
         .record => |fields| {
             const record = try expose(c, ty);
@@ -410,6 +426,9 @@ fn sortOf(c: *Core, ctx: Context, t: Term) Error!core.Sort {
 /// type with a name of its own is the same as itself and as its definition,
 /// not as another name's, as in Zig, so comparing never unfolds without end.
 pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Allocator.Error!bool {
+    // Values share their parts, and one that mentions another twice, as
+    // each `x +% y` does, would take exponential time to compare as a tree.
+    if (a == b) return true;
     if (a.* == .named and b.* == .named) return a.named == b.named;
     if (b.* == .named) {
         const definition = try expose(c, b);

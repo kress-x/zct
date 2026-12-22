@@ -174,13 +174,14 @@ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const 
 }
 
 /// What the facts below `floor` say about a claim that the facts from
-/// `floor` up deny, as on the failing path of an `assert`: the facts below
+/// `floor` up deny, as on the failing path of an `assert`, but for the
+/// `claims` among them, such as an index of it in bounds: the facts below
 /// `floor` that share an atom with the denial, or with the operands of a
 /// product, quotient or shift in it, directly or through other facts, in
 /// the order given, and values that satisfy all of them, when the procedure
 /// finds them. Never gives up: at a limit, it gives every fact below
 /// `floor` and no values. Allocated from the core's arena.
-pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, floor: u32, limits: Limits) Allocator.Error!Unproven {
+pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, claims: []const bool, floor: u32, limits: Limits) Allocator.Error!Unproven {
     const outer = timing.enter(.arith);
     defer timing.leave(outer);
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -193,7 +194,7 @@ pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
 
     // The denial comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
-    for (floor..facts.len) |i| try graph.take(i, &parts);
+    for (floor..facts.len) |i| if (!claims[i]) try graph.take(i, &parts);
     try graph.connect(&parts);
     const values = if (p.decide(parts.items, graph.related.items, limits)) |outcome| switch (outcome) {
         .refuted => null,
@@ -425,24 +426,49 @@ const Prover = struct {
             sum.constant = try add(sum.constant, try mul(k, v.int));
             return;
         }
-        if (builtinArgs(v, .add, 2)) |a| {
-            try p.linear(sum, a[0], k);
-            return p.linear(sum, a[1], k);
+        if (try p.form(v)) |f| {
+            sum.constant = try add(sum.constant, try mul(k, f.constant));
+            for (f.coefs.items) |cf| try p.term(sum, cf.atom, try mul(k, cf.value));
+            return;
         }
-        if (builtinArgs(v, .sub, 2)) |a| {
-            try p.linear(sum, a[0], k);
-            return p.linear(sum, a[1], try sub(0, k));
-        }
-        if (builtinArgs(v, .mul, 2)) |a| {
-            if (a[0].* == .int) return p.linear(sum, a[1], try mul(k, a[0].int));
-            if (a[1].* == .int) return p.linear(sum, a[0], try mul(k, a[1].int));
-        }
-        const id = try p.number(v);
-        for (sum.coefs.items) |*cf| if (cf.atom == id) {
+        return p.term(sum, try p.number(v), k);
+    }
+
+    fn term(p: *Prover, sum: *Linear, atom: u32, k: Number) Error!void {
+        for (sum.coefs.items) |*cf| if (cf.atom == atom) {
             cf.value = try add(cf.value, k);
             return;
         };
-        try sum.coefs.append(p.arena, .{ .atom = id, .value = k });
+        try sum.coefs.append(p.arena, .{ .atom = atom, .value = k });
+    }
+
+    /// The linear form of `v`, if it is a sum, a difference or a product by
+    /// a number. It is kept for the function's other obligations: values
+    /// share their parts, and `x` twice in each `y = x +% x` of a chain
+    /// would take exponential time to read as a tree.
+    fn form(p: *Prover, v: *const Value) Error!?*const Linear {
+        if (v.* != .neutral or v.neutral.head != .builtin) return null;
+        switch (v.neutral.head.builtin) {
+            .add, .sub, .mul => {},
+            else => return null,
+        }
+        if (p.c.linear.get(v)) |f| return @ptrCast(@alignCast(f));
+        var kept: Prover = .{ .c = p.c, .arena = p.c.arena, .depth = p.depth };
+        var sum: Linear = .{};
+        if (builtinArgs(v, .add, 2)) |a| {
+            try kept.linear(&sum, a[0], 1);
+            try kept.linear(&sum, a[1], 1);
+        } else if (builtinArgs(v, .sub, 2)) |a| {
+            try kept.linear(&sum, a[0], 1);
+            try kept.linear(&sum, a[1], -1);
+        } else if (builtinArgs(v, .mul, 2)) |a| {
+            const n, const x = if (a[0].* == .int) .{ a[0].int, a[1] } else if (a[1].* == .int) .{ a[1].int, a[0] } else return null;
+            try kept.linear(&sum, x, n);
+        } else return null;
+        const f = try p.c.arena.create(Linear);
+        f.* = sum;
+        try p.c.linear.put(p.c.arena, v, f);
+        return f;
     }
 
     /// The number of the atom `v`, which convertible values share. Whether
@@ -450,7 +476,7 @@ const Prover = struct {
     /// numbers are kept for all the obligations of a function.
     fn number(p: *Prover, v: *const Value) Allocator.Error!u32 {
         if (p.c.numbered.get(v)) |n| return n;
-        const like = try p.c.like.getOrPutValue(p.c.arena, shape(v), .empty);
+        const like = try p.c.like.getOrPutValue(p.c.arena, try shape(p.c, v), .empty);
         const n = for (like.value_ptr.items) |n| {
             if (try check.convertible(p.c, p.depth, p.value(n), v)) break n;
         } else n: {
@@ -724,19 +750,31 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 /// A number that is the same for values that are convertible, and seldom for
 /// others: what the value is a variable of, a field of or a call of. Most
 /// atoms differ there, and comparing them in full takes most of the time.
-fn shape(v: *const Value) u64 {
+fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
     switch (v.*) {
-        .neutral => {},
         .int => |n| return std.hash.int(@as(u64, @truncate(@as(u256, @bitCast(n))))),
-        .inject => |n| return std.hash.Wyhash.hash(0, n.name) +% shape(n.payload),
-        .record => |entries| {
-            var sum: u64 = entries.len;
-            for (entries) |e| sum = sum *% 31 +% shape(e.value);
-            return sum;
-        },
+        .neutral, .inject, .record => {},
         // A definition and what it stands for are convertible, and only
         // types have names.
         else => return 0,
+    }
+    // Kept for each value, since values share their parts.
+    if (c.shapes.get(v)) |n| return n;
+    const n = try shapeOf(c, v);
+    try c.shapes.put(c.arena, v, n);
+    return n;
+}
+
+fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
+    switch (v.*) {
+        .neutral => {},
+        .inject => |n| return std.hash.Wyhash.hash(0, n.name) +% try shape(c, n.payload),
+        .record => |entries| {
+            var sum: u64 = entries.len;
+            for (entries) |e| sum = sum *% 31 +% try shape(c, e.value);
+            return sum;
+        },
+        else => unreachable,
     }
     const own: u64 = @backingInt(std.meta.activeTag(v.neutral.head));
     const inner: u64 = switch (v.neutral.head) {
@@ -748,11 +786,11 @@ fn shape(v: *const Value) u64 {
             if (b == .at or b == .atArray) for (0..2) |_| {
                 spine = (spine orelse break).next;
             };
-            while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% shape(cell.value);
+            while (spine) |cell| : (spine = cell.next) sum = sum *% 31 +% try shape(c, cell.value);
             break :builtin sum;
         },
-        .field => |f| shape(f.record) +% std.hash.Wyhash.hash(0, f.name),
-        .match => |m| shape(m.scrutinee),
+        .field => |f| try shape(c, f.record) +% std.hash.Wyhash.hash(0, f.name),
+        .match => |m| try shape(c, m.scrutinee),
         .hole, .rec => 0,
     };
     return (inner *% 31 +% own) *% 0x9e3779b97f4a7c15;

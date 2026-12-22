@@ -23,7 +23,7 @@ fn sum(xs: []const u8) u32 {
 fn remaining(xs: []const u8) usize {
     // expect: 29:23: error: cannot prove left + n == xs.len (loop invariant)
     // expect: 32:5: note: after an iteration that ends here
-    // expect: 29:23: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, left >= 0, left <= 18446744073709551615, n >= 0, n <= xs.len, left + n == xs.len, n < xs.len
+    // expect: 29:23: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, left >= 0, left <= 18446744073709551615, n >= 0, n <= xs.len, left <= xs.len, left + n == xs.len, n < xs.len
     // expect: 29:23: note: the facts allow xs.len = 1, left = 1, n = 0
     var left: usize = xs.len;
     //@ invariant |n| left + n == xs.len
@@ -37,7 +37,7 @@ fn remaining(xs: []const u8) usize {
 fn skipZeros(xs: []const u8) usize {
     // expect: 43:23: error: cannot prove left + n == xs.len (loop invariant)
     // expect: 45:21: note: after an iteration that continues here
-    // expect: 43:23: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, left >= 0, left <= 18446744073709551615, n >= 0, n <= xs.len, left + n == xs.len, n < xs.len
+    // expect: 43:23: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, left >= 0, left <= 18446744073709551615, n >= 0, n <= xs.len, left <= xs.len, left + n == xs.len, n < xs.len
     // expect: 43:23: note: the facts allow xs.len = 1, left = 1, n = 0
     var left: usize = xs.len;
     //@ invariant |n| left + n == xs.len
@@ -52,7 +52,7 @@ fn skipZeros(xs: []const u8) usize {
 fn search(xs: []const u8, v: u8) bool {
     // expect: 60:19: error: cannot prove hi - lo decreases (loop measure)
     // expect: 69:5: note: after an iteration that ends here
-    // expect: 60:19: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, lo >= 0, lo <= 18446744073709551615, hi >= 0, hi <= 18446744073709551615, lo <= hi, hi <= xs.len, lo < hi, hi - lo >= 0, (hi - lo) / 2 >= 0, (hi - lo) / 2 <= hi - lo, (hi - lo) / 2 * 2 <= hi - lo, hi - lo < (hi - lo) / 2 * 2 + 2, lo + (hi - lo) / 2 <= 18446744073709551615
+    // expect: 60:19: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, lo >= 0, lo <= 18446744073709551615, hi >= 0, hi <= 18446744073709551615, lo <= hi, hi <= xs.len, lo < hi, hi - lo >= 0, (hi - lo) / 2 >= 0, (hi - lo) / 2 <= hi - lo, (hi - lo) / 2 * 2 <= hi - lo, hi - lo < (hi - lo) / 2 * 2 + 2, lo + (hi - lo) / 2 <= 18446744073709551615, lo + (hi - lo) / 2 < xs.len
     // expect: 60:19: note: the facts allow hi = 1, lo = 0, (hi - lo) / 2 = 0, xs.len = 1
     var lo: usize = 0;
     var hi: usize = xs.len;
@@ -247,12 +247,12 @@ fn hasZero(xs: []const u8) bool {
 /// `n2` and on when the function uses `n`, as an outer loop's counter or a
 /// local does.
 fn nestedCounters(xs: []const u8, ys: []const u8) u8 {
+    // expect: 256:19: error: cannot prove x + y <= 255 (u8 overflow)
+    // expect: 256:19: note: known facts: xs[n] >= 0, xs[n] <= 255, ys[n2] >= 0, ys[n2] <= 255
+    // expect: 256:19: note: the facts allow xs[n] = 255, ys[n2] = 1
+    // expect: 256:19: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%'
     for (xs) |x| {
         for (ys) |y| {
-            // expect: 256:19: error: cannot prove x + y <= 255 (u8 overflow)
-            // expect: 256:19: note: known facts: xs[n] >= 0, xs[n] <= 255, ys[n2] >= 0, ys[n2] <= 255
-            // expect: 256:19: note: the facts allow xs[n] = 255, ys[n2] = 1
-            // expect: 256:19: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%'
             if (x + y > 9) return 1;
         }
     }
@@ -260,13 +260,13 @@ fn nestedCounters(xs: []const u8, ys: []const u8) u8 {
 }
 
 fn counterBesideLocal(xs: []const u8, i: usize) usize {
+    // expect: 270:11: error: cannot prove n + xs[k] <= 18446744073709551615 (usize overflow)
+    // expect: 270:11: note: known facts: n >= 0, n <= 18446744073709551615, xs[i + n2] >= 0, xs[i + n2] <= 255
+    // expect: 270:11: note: the facts allow n = 18446744073709551615, xs[i + n2] = 1
+    // expect: 270:11: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%='
     assert(i <= xs.len);
     var n: usize = 0;
     for (i..xs.len) |k| {
-        // expect: 270:11: error: cannot prove n + xs[k] <= 18446744073709551615 (usize overflow)
-        // expect: 270:11: note: known facts: n >= 0, n <= 18446744073709551615, xs[i + n2] >= 0, xs[i + n2] <= 255
-        // expect: 270:11: note: the facts allow n = 18446744073709551615, xs[i + n2] = 1
-        // expect: 270:11: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%='
         n += xs[k];
     }
     return n;

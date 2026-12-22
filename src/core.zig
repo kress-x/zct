@@ -213,6 +213,10 @@ pub const Core = struct {
     like: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
     /// The first value of each number.
     atoms: std.ArrayList(*const anyopaque) = .empty,
+    /// The key in `like` of each value met, and the linear form of each sum
+    /// and difference. Provisional names.
+    shapes: std.AutoHashMapUnmanaged(*const anyopaque, u64) = .empty,
+    linear: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
     /// What the procedure read each fact it met as.
     facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
 

@@ -24,14 +24,10 @@ fn firstByte(gpa: Allocator, n: usize) !u8 {
 
 /// ... which may be empty.
 fn unguarded(gpa: Allocator, n: usize) !u8 {
-    // expect: 36:7: error: cannot prove 0 < xs.len (index out of bounds)
-    // expect: 36:7: note: known facts: n >= 0, n <= 18446744073709551615, xs.len >= 0, xs.len <= 18446744073709551615, xs.len == n
-    // expect: 36:7: note: the facts allow xs.len = 0, n = 0
-    // expect: 36:7: note: to fix: test 'if (0 < xs.len)' first, or assert it at the start of the function
-    // expect: 37:17: error: cannot prove 0 < xs.len (index out of bounds)
-    // expect: 37:17: note: known facts: n >= 0, n <= 18446744073709551615, xs.len >= 0, xs.len <= 18446744073709551615, xs.len == n
-    // expect: 37:17: note: the facts allow xs.len = 0, n = 0
-    // expect: 37:17: note: to fix: test 'if (0 < xs.len)' first, or assert it at the start of the function
+    // expect: 32:7: error: cannot prove 0 < xs.len (index out of bounds)
+    // expect: 32:7: note: known facts: n >= 0, n <= 18446744073709551615, xs.len >= 0, xs.len <= 18446744073709551615, xs.len == n
+    // expect: 32:7: note: the facts allow xs.len = 0, n = 0
+    // expect: 32:7: note: to fix: test 'if (0 < xs.len)' first, or assert it at the start of the function
     const xs = try gpa.alloc(u8, n);
     xs[0] = 1;
     const r = xs[0];
@@ -69,10 +65,10 @@ fn filled(gpa: Allocator) !usize {
 /// ... so zct knows nothing about the list after either, not even that
 /// `append` made it longer, ...
 fn appended(gpa: Allocator) !u32 {
-    // expect: 78:25: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 78:25: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 78:25: note: the facts allow list.items.len = 0
-    // expect: 78:25: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
+    // expect: 74:25: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 74:25: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 74:25: note: the facts allow list.items.len = 0
+    // expect: 74:25: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
     var list: ArrayList(u32) = .empty;
     try list.append(gpa, 1);
     const v = list.items[0];
@@ -94,10 +90,10 @@ fn guarded(gpa: Allocator) !u32 {
 /// What zct knew about the list before `deinit` does not hold after it,
 /// on the path that calls it, ...
 fn maybeDropped(gpa: Allocator, drop: bool) !u32 {
-    // expect: 105:22: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 105:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 105:22: note: the facts allow list.items.len = 0
-    // expect: 105:22: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
+    // expect: 101:22: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 101:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 101:22: note: the facts allow list.items.len = 0
+    // expect: 101:22: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
     var list: ArrayList(u32) = .empty;
     try list.append(gpa, 1);
     if (list.items.len == 0) return 0;
@@ -108,10 +104,10 @@ fn maybeDropped(gpa: Allocator, drop: bool) !u32 {
 /// ... or after a loop that may call it. The file's own function `deinit`
 /// is another function, and changes nothing.
 fn droppedInLoop(gpa: Allocator, given: ArrayList(u32), n: u32) !u32 {
-    // expect: 121:22: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 121:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 121:22: note: the facts allow list.items.len = 0
-    // expect: 121:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
+    // expect: 117:22: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 117:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 117:22: note: the facts allow list.items.len = 0
+    // expect: 117:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
     var list = given;
     if (list.items.len == 0) return 0;
     var i: u32 = 0;
@@ -165,7 +161,7 @@ fn inBranch(gpa: Allocator, c: bool) void {
 
 /// An `ArrayList` has no literal: its fields are not all in the table.
 fn literal() usize {
-    // expect: 169:33: error: unsupported construct: 'std.ArrayList(u8)' literal
+    // expect: 165:33: error: unsupported construct: 'std.ArrayList(u8)' literal
     const list: ArrayList(u8) = .{ .items = &.{}, .capacity = 0, .pointer_stability = .{} };
     return list.items.len;
 }
@@ -188,7 +184,7 @@ fn undeclared(gpa: Allocator) !void {
     try list.ensureTotalCapacityPrecise(gpa, 4);
     list.deinit(gpa);
 }
-// expect: 188:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 184:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: zct: 19 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
