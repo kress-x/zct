@@ -41,7 +41,7 @@ test "pivot" {
 }
 ```
 
-This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted, 0 unchecked calls`, and exits with status 1.
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code`, and exits with status 1.
 
 - `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
 - `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
@@ -82,7 +82,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. The last line counts the functions checked and trusted, and the calls from checked code to functions zct does not check.
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked and trusted, the calls from checked code to functions zct does not check, and the calls that zct warns about.
 
 ## Checking a project
 
@@ -112,7 +112,7 @@ Its `build.zig` adds a `check` step, and makes installing wait for it:
     b.getInstallStep().dependOn(&install.step);
 ```
 
-`zig build check` runs zct on `src/`, and plain `zig build` fails too when zct finds an error, so a program zct rejects is never installed. `mise run ci` builds this project.
+`zig build check` runs zct on `src/`, and plain `zig build` fails too when zct finds an error, so a program zct rejects is never installed. zct warns at `main`'s call of `middle`, since it does not check `main`, and a warning does not stop the build. `mise run ci` builds this project.
 
 ## Known gaps
 
@@ -120,7 +120,7 @@ A passing run proves less than it seems in these cases:
 
 - zct assumes that `trusted` functions meet their contracts.
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
-- Code zct does not check, such as a `test` block, may call a checked function without meeting its precondition. zct does not warn about these calls yet (task 4.10); the example's `test` block is one.
+- Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()` or calls through an alias such as `const fetch = get;`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
 - zct takes `usize` and `isize` as 64 bits wide.
 - zct checks a generic function only for the types that checked code calls it with. It lists a generic function that no checked code calls as unchecked.
 - `@memcpy` does not check that its source and destination do not overlap.

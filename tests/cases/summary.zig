@@ -27,7 +27,7 @@ fn sum(a: u8, b: u8) u8 {
 }
 
 // expect: 11:1: note: 'zeroAt' is trusted: zct does not check its body
-// expect: zct: 2 functions checked, 1 trusted, 0 unchecked calls
+// expect: zct: 2 functions checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 0 };

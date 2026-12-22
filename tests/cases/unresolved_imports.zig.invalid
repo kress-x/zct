@@ -89,4 +89,4 @@ fn ghostly(a: u8) u8 {
 // expect: 31:5: note: 'extra.touch' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
 // expect: 39:5: note: 'extra.fill' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
 // expect: 69:12: note: 'extra.sub.pick' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
-// expect: zct: 9 functions checked, 0 trusted, 7 unchecked calls
+// expect: zct: 9 functions checked, 0 trusted, 7 unchecked calls, 0 calls from unchecked code

@@ -239,7 +239,7 @@ fn user(a: u8, b: u8, c: i32, d: i32, e: u16, xs: []const u8) i32 {
 // expect: 175:1: note: 'atMost' is trusted: zct does not check its body
 // expect: 180:1: note: 'idle' is unchecked: no checked code calls this generic function
 // expect: 186:1: note: 'fill' is unchecked: no checked code calls this generic function
-// expect: zct: 19 functions checked, 1 trusted, 0 unchecked calls
+// expect: zct: 19 functions checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 2 };

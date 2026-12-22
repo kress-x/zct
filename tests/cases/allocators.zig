@@ -196,7 +196,7 @@ fn undeclared(gpa: Allocator) !void {
     try list.ensureTotalCapacity(gpa, 4);
     list.deinit(gpa);
 }
-// expect: zct: 19 functions checked, 0 trusted, 0 unchecked calls
+// expect: zct: 19 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);

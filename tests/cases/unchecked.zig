@@ -168,7 +168,7 @@ fn opening(s: []const u8, big: bool) u64 {
 // expect: 65:1: note: 'first' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 78:1: note: 'digit' is trusted: zct does not check its body
 // expect: 90:1: note: 'half' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 13 functions checked, 1 trusted, 8 unchecked calls
+// expect: zct: 13 functions checked, 1 trusted, 8 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     const items = [_][]const u8{ "ab", "c" };

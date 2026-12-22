@@ -154,6 +154,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, units: []const Unit, index: u
     while (i < instances.items.len) : (i += 1) try file.instance(i);
     try file.uncalled();
     try file.uncheckedCallees();
+    try file.callsFromUnchecked();
     std.mem.sort(Message, summary.notes.items[notes..], {}, earlier);
 }
 
@@ -169,6 +170,41 @@ pub fn importArgument(tree: Ast, node: Node.Index) ?[]const u8 {
     const params = tree.builtinCallParams(&buffer, node).?;
     if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return null;
     return importString(tree.tokenSlice(tree.nodeMainToken(params[0])));
+}
+
+/// The declaration that the name `name` at `token` of `tree` refers to:
+/// the member called `name` of one of `containers` that holds `token`,
+/// and that container. Zig rejects a name that two such containers
+/// declare as ambiguous, and a local that shadows one.
+fn memberAt(tree: Ast, containers: []const Node.Index, token: Ast.TokenIndex, name: []const u8) ?struct { decl: Node.Index, container: Node.Index } {
+    for (containers) |container| {
+        if (token < tree.firstToken(container) or token > tree.lastToken(container)) continue;
+        var buffer: [2]Node.Index = undefined;
+        for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+            if (std.mem.eql(u8, memberName(tree, member) orelse continue, name)) return .{ .decl = member, .container = container };
+        }
+    }
+    return null;
+}
+
+/// The name that the container member `member` of `tree` declares, if it
+/// is a function or a `const` or `var`.
+fn memberName(tree: Ast, member: Node.Index) ?[]const u8 {
+    if (tree.nodeTag(member) == .fn_decl) {
+        var buffer: [1]Node.Index = undefined;
+        const token = tree.fullFnProto(&buffer, member).?.name_token orelse return null;
+        return tree.tokenSlice(token);
+    }
+    const decl = tree.fullVarDecl(member) orelse return null;
+    return tree.tokenSlice(decl.ast.mut_token + 1);
+}
+
+/// Whether `node` of `tree` is `@This()`.
+fn isThis(tree: Ast, node: Node.Index) bool {
+    if (tree.nodeTag(node) != .builtin_call_two) return false;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This")) return false;
+    var buffer: [2]Node.Index = undefined;
+    return tree.builtinCallParams(&buffer, node).?.len == 0;
 }
 
 /// The bytes of the string literal `literal` between its quotes.
@@ -236,6 +272,9 @@ pub const Summary = struct {
     /// The calls from checked code to functions zct does not check, each
     /// counted once, however many paths or instances translate it.
     unchecked_calls: u32 = 0,
+    /// The calls from unchecked code to checked functions with a
+    /// precondition, each a warning at the call. Provisional name.
+    calls_from_unchecked: u32 = 0,
     /// One note per trusted function, per generic function that no
     /// checked code calls and per unchecked function that checked code
     /// calls, at its `fn` token, in the order of the file.
@@ -586,6 +625,130 @@ const File = struct {
         for (first.keys(), first.values()) |callee_, at| {
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: zct cannot resolve @import(\"{s}\"), so it assumes only its result's type where checked code calls it", .{ callee_, at.import });
             try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = at.offset, .text = text });
+        }
+    }
+
+    /// Warns at each call from unchecked code to a checked function with a
+    /// precondition, which nothing then checks, and counts these calls in
+    /// the summary (zig-subset spec, "Calls from unchecked code").
+    /// Unchecked code is the body of a function that zct does not check: an
+    /// unchecked or trusted one, a checked generic one that no checked code
+    /// calls, and one declared in a function's body. A call in a `test`
+    /// block, or in a function declared in one, is exempt. Only calls whose
+    /// callee zct can name without type inference are seen
+    /// (`calleeOf`).
+    fn callsFromUnchecked(f: File) Allocator.Error!void {
+        const tree = f.tree;
+        var scratch = std.heap.ArenaAllocator.init(f.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        // The innermost function or test block that each token of a body
+        // belongs to, by index in `scopes`, and the containers.
+        const Scope = struct { node: Node.Index, in_test: bool };
+        var scopes: std.ArrayList(Scope) = .empty;
+        var containers: std.ArrayList(Node.Index) = .empty;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) == .fn_decl or tree.nodeTag(node) == .test_decl) {
+                try scopes.append(a, .{ .node = node, .in_test = false });
+                continue;
+            }
+            var buffer: [2]Node.Index = undefined;
+            if (tree.fullContainerDecl(&buffer, node) != null) try containers.append(a, node);
+        }
+        std.mem.sort(Scope, scopes.items, tree, struct {
+            fn less(t: Ast, x: Scope, y: Scope) bool {
+                return t.firstToken(x.node) < t.firstToken(y.node);
+            }
+        }.less);
+        const none = std.math.maxInt(u32);
+        const owner = try a.alloc(u32, tree.tokens.len);
+        @memset(owner, none);
+        for (scopes.items, 0..) |*scope, s| {
+            const body = switch (tree.nodeTag(scope.node)) {
+                .fn_decl => tree.nodeData(scope.node).node_and_node[1],
+                else => tree.nodeData(scope.node).opt_token_and_node[1],
+            };
+            const outer = owner[tree.firstToken(body)];
+            scope.in_test = tree.nodeTag(scope.node) == .test_decl or (outer != none and scopes.items[outer].in_test);
+            @memset(owner[tree.firstToken(body) .. tree.lastToken(body) + 1], @intCast(s));
+        }
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(node)) {
+                .call_one, .call_one_comma, .call, .call_comma => {},
+                else => continue,
+            }
+            const first = tree.firstToken(node);
+            const s = owner[first];
+            if (s == none or scopes.items[s].in_test) continue;
+            const caller = scopes.items[s].node;
+            if (f.checks(caller)) continue;
+            const callee_ = f.calleeOf(containers.items, node) orelse continue;
+            if (callee_.unit == f.index) {
+                if (!f.checks(callee_.decl)) continue;
+            } else if (f.view(callee_.unit).status(callee_.decl) != .checked) continue;
+            if ((try f.view(callee_.unit).contract(a, callee_.decl)).pre.len == 0) continue;
+            f.summary.calls_from_unchecked += 1;
+            var buffer: [1]Node.Index = undefined;
+            const name = nodeText(tree, tree.fullCall(&buffer, node).?.ast.fn_expr);
+            const text = try std.fmt.allocPrint(f.arena, "call of '{s}' from unchecked code: zct does not check its precondition here", .{name});
+            try f.messages.append(f.arena, .{ .kind = .warning, .offset = tree.tokenStart(first), .text = text });
+        }
+    }
+
+    /// Whether zct checks the body of the function `node` of the file: one
+    /// of its functions that is checked, and that checked code calls if it
+    /// is generic.
+    fn checks(f: File, node: Node.Index) bool {
+        const index = f.by_node.get(node) orelse return false;
+        if (f.functions[index].status != .checked) return false;
+        if (!f.generic(node)) return true;
+        for (f.instances.items) |inst| {
+            if (inst.function == index) return true;
+        }
+        return false;
+    }
+
+    /// The declaration that the call `node` names as its callee and its
+    /// unit, if zct can name it without type inference: `f(...)` of a function of the
+    /// file, `alias.f(...)` through an `@import` of a unit zct has, and
+    /// `Type.f(...)` of a container the file declares, which `Type` names
+    /// or, as `const Self = @This();`, holds. `containers` are the file's.
+    fn calleeOf(f: File, containers: []const Node.Index, node: Node.Index) ?struct { unit: u32, decl: Node.Index } {
+        const tree = f.tree;
+        var buffer: [1]Node.Index = undefined;
+        const fn_expr = tree.fullCall(&buffer, node).?.ast.fn_expr;
+        switch (tree.nodeTag(fn_expr)) {
+            .identifier => {
+                const token = tree.nodeMainToken(fn_expr);
+                // A declaration other than a function is no checked one.
+                const member = memberAt(tree, containers, token, tree.tokenSlice(token)) orelse return null;
+                return .{ .unit = f.index, .decl = member.decl };
+            },
+            .field_access => {
+                const lhs, const name_token = tree.nodeData(fn_expr).node_and_token;
+                if (tree.nodeTag(lhs) != .identifier) return null;
+                const prefix = tree.tokenSlice(tree.nodeMainToken(lhs));
+                const name = tree.tokenSlice(name_token);
+                const member = memberAt(tree, containers, tree.nodeMainToken(lhs), prefix) orelse return null;
+                if (member.container == .root) {
+                    if (f.importOf(prefix)) |import| {
+                        const u = import.unit orelse return null;
+                        return .{ .unit = u, .decl = f.unitFunction(u, name) orelse return null };
+                    }
+                }
+                const decl = tree.fullVarDecl(member.decl) orelse return null;
+                const init = decl.ast.init_node.unwrap() orelse return null;
+                const container = if (isThis(tree, init)) member.container else init;
+                var members: [2]Node.Index = undefined;
+                const full = tree.fullContainerDecl(&members, container) orelse return null;
+                for (full.ast.members) |m| {
+                    if (std.mem.eql(u8, memberName(tree, m) orelse continue, name)) return .{ .unit = f.index, .decl = m };
+                }
+                return null;
+            },
+            else => return null,
         }
     }
 

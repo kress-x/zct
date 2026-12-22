@@ -34,7 +34,7 @@ pub const Message = struct {
     /// name.
     unit: ?u32 = null,
 
-    pub const Kind = enum { @"error", note };
+    pub const Kind = enum { @"error", warning, note };
 };
 
 /// Writes `message` about the file at `path` with contents `text`, in the
@@ -85,7 +85,8 @@ fn isQuotedStart(text: []const u8) bool {
 }
 
 /// Sorts `messages` by where they point, keeping each note after the error
-/// before it, and messages at the same place in the order they came.
+/// or warning before it, and messages at the same place in the order they
+/// came.
 /// Provisional name.
 pub fn sortByLocation(arena: Allocator, messages: []Message) Allocator.Error!void {
     const Keyed = struct {
@@ -99,7 +100,7 @@ pub fn sortByLocation(arena: Allocator, messages: []Message) Allocator.Error!voi
     const keyed = try arena.alloc(Keyed, messages.len);
     var key: usize = 0;
     for (messages, keyed) |message, *k| {
-        if (message.kind == .@"error") key = message.offset;
+        if (message.kind != .note) key = message.offset;
         k.* = .{ .key = key, .message = message };
     }
     std.mem.sort(Keyed, keyed, {}, Keyed.lessThan);
