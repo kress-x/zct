@@ -229,6 +229,18 @@ fn copyMembers(arena: Allocator, members: []const Type.Member) Allocator.Error![
     return copy;
 }
 
+/// The call in `tree` whose callee's name is the token `token`.
+fn callAt(tree: Ast, token: Ast.TokenIndex) ?Node.Index {
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        switch (tree.nodeTag(node)) {
+            .call_one, .call_one_comma, .call, .call_comma => if (tree.nodeMainToken(node) == token + 1) return node,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Whether `param` is `comptime T: type`.
 fn typeParameter(tree: Ast, param: Ast.full.FnProto.Param) bool {
     const token = param.comptime_noalias orelse return false;
@@ -2825,8 +2837,14 @@ const Translation = struct {
                 .builtin => if (std.mem.eql(u8, tree.tokenSlice(token), "@memcpy")) {
                     writes = true;
                 },
-                .identifier => if (tree.tokenTag(token + 1) == .l_paren) if (t.findCallee(tree.tokenSlice(token))) |f| for (f.params) |ty| {
-                    if (try mayWrite(t.c.arena, ty)) writes = true;
+                .identifier => if (tree.tokenTag(token + 1) == .l_paren) {
+                    if (t.findCallee(tree.tokenSlice(token))) |f| {
+                        for (f.params) |ty| {
+                            if (try mayWrite(t.c.arena, ty)) writes = true;
+                        }
+                    } else if (!t.source.ghost) if (t.siteAt(token)) |site| {
+                        if (try t.siteMayWrite(site)) writes = true;
+                    };
                 },
                 else => if (token > first and isAssignment(tree.tokenTag(token)) and t.assignsMemory(tree, token - 1)) {
                     writes = true;
@@ -2838,6 +2856,45 @@ const Translation = struct {
             if (local.memory == null and local.address == null) continue;
             if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
         }
+    }
+
+    /// Whether the call at `site` may write through its arguments: through
+    /// a parameter of its instance's type, once the call is translated;
+    /// before, through a parameter whose type, with each `comptime T:
+    /// type` parameter bound to its argument, may be written through, or
+    /// whose type zct cannot tell, `anytype` included.
+    fn siteMayWrite(t: *Translation, site: *const Site) Allocator.Error!bool {
+        if (site.callee) |f| {
+            for (f.params) |ty| {
+                if (try mayWrite(t.c.arena, ty)) return true;
+            }
+            return false;
+        }
+        const tree = t.file.tree;
+        const node = callAt(tree, site.token) orelse return true;
+        var call_buffer: [1]Node.Index = undefined;
+        const args = tree.fullCall(&call_buffer, node).?.ast.params;
+        const decl_source = if (site.table) t.table_source else t.real;
+        const decl_tree = decl_source.tree;
+        var buffer: [1]Node.Index = undefined;
+        const proto = decl_tree.fullFnProto(&buffer, site.decl).?;
+        var own: std.ArrayList(TypeBinding) = .empty;
+        var it = proto.iterate(&decl_tree);
+        var i: usize = 0;
+        while (it.next()) |param| : (i += 1) {
+            if (i == args.len) return true;
+            const param_name = if (param.name_token) |token| decl_tree.tokenSlice(token) else "_";
+            if (typeParameter(decl_tree, param)) {
+                const ty = try t.typeOf(args[i]) orelse return true;
+                try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .type });
+                continue;
+            }
+            const type_expr = param.type_expr orelse return true;
+            const ty = try t.declType(decl_source, &own, type_expr) orelse return true;
+            if (try mayWrite(t.c.arena, ty)) return true;
+            try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
+        }
+        return false;
     }
 
     /// Whether the assignment whose target ends with the token `end` of

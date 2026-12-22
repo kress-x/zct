@@ -673,6 +673,50 @@ fn throughConst(p: *const u32) void {
     p.* = 1;
 }
 
+fn zeroHead(comptime T: type, xs: []T) void {
+    if (xs.len > 0) xs[0] = 0;
+}
+
+fn firstOr(comptime T: type, xs: []const T) T {
+    if (xs.len > 0) return xs[0];
+    return 0;
+}
+
+fn clearAny(xs: anytype) void {
+    if (xs.len > 0) xs[0] = 0;
+}
+
+/// A loop judges a call of a generic function by its parameters' types
+/// with the call's types: `zeroHead(u8, ys)` may write.
+fn loopGenericWrites(xs: []u8, ys: []u8) void {
+    // expect: 698:5: error: cannot prove xs[0] == before (assert)
+    // expect: 698:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 698:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    if (xs.len == 0) return;
+    const before = xs[0];
+    for (0..2) |_| zeroHead(u8, ys);
+    assert(xs[0] == before);
+}
+
+/// `firstOr(u8, ys)` only reads.
+fn loopGenericReads(xs: []u8, ys: []u8) void {
+    if (xs.len == 0) return;
+    const before = xs[0];
+    for (0..2) |_| _ = firstOr(u8, ys);
+    assert(xs[0] == before);
+}
+
+/// An `anytype` parameter may be written through.
+fn loopAnytypeWrites(xs: []u8, ys: []u8) void {
+    // expect: 717:5: error: cannot prove xs[0] == before (assert)
+    // expect: 717:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 717:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    if (xs.len == 0) return;
+    const before = xs[0];
+    for (0..2) |_| clearAny(ys);
+    assert(xs[0] == before);
+}
+
 test "the checked functions run as plain Zig" {
     var a = [_]u8{ 1, 2, 3 };
     var b = [_]u8{ 4, 5, 6 };
@@ -734,4 +778,7 @@ test "the checked functions run as plain Zig" {
     catchWrites(&a, &b, true);
     andWrites(&a, &b, true);
     bumpBelowMax(&a, 0);
+    loopGenericWrites(&a, &b);
+    loopGenericReads(&a, &b);
+    loopAnytypeWrites(&a, &b);
 }
