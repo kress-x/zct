@@ -19,81 +19,211 @@ pub const Status = enum(u8) {
     cannot_run = 2,
 };
 
-const usage = "usage: zct check <paths...>\n";
+const usage = "usage: zct check [--module <name>=<path>]... <paths...>\n";
+
+/// A named import passed as `--module <name>=<path>`. Provisional name.
+const Module = struct { name: []const u8, path: []const u8 };
+
+/// A file zct reads in a run: one it was given, a module, or one that a
+/// relative `@import` names. Provisional name.
+const Loaded = struct {
+    /// The path as given, or as resolved from the importing file's.
+    path: []const u8,
+    text: [:0]const u8,
+    tree: std.zig.Ast = undefined,
+    /// The file's index among the units of the run, if it parses.
+    unit: ?u32 = null,
+    /// Each `@import` of the file, with the loaded file it names, if zct
+    /// has it.
+    imports: std.ArrayList(struct { name: []const u8, file: ?u32 }) = .empty,
+    messages: std.ArrayList(source.Message) = .empty,
+};
 
 /// Runs zct with `args`, the arguments after the program name, resolving
 /// paths against `cwd`.
 pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stderr: *Io.Writer) (Io.Writer.Error || Allocator.Error)!Status {
-    if (args.len < 2 or !std.mem.eql(u8, args[0], "check")) {
+    if (args.len < 1 or !std.mem.eql(u8, args[0], "check")) {
         try stderr.writeAll(usage);
         return .cannot_run;
     }
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const paths = try arena.allocator().alloc([]const u8, args.len - 1);
-    for (args[1..], paths) |arg, *path| {
-        if (std.mem.startsWith(u8, arg, "-")) {
-            try stderr.print("zct: error: unknown option '{s}'\n" ++ usage, .{arg});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    var modules: std.ArrayList(Module) = .empty;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        const value = if (std.mem.eql(u8, arg, "--module")) value: {
+            i += 1;
+            if (i == args.len) {
+                try stderr.writeAll("zct: error: '--module' needs <name>=<path>\n" ++ usage);
+                return .cannot_run;
+            }
+            break :value args[i];
+        } else if (std.mem.startsWith(u8, arg, "--module=")) arg["--module=".len..] else {
+            if (std.mem.startsWith(u8, arg, "-")) {
+                try stderr.print("zct: error: unknown option '{s}'\n" ++ usage, .{arg});
+                return .cannot_run;
+            }
+            try paths.append(arena, arg);
+            continue;
+        };
+        const equals = std.mem.indexOfScalar(u8, value, '=') orelse 0;
+        if (equals == 0 or equals == value.len - 1) {
+            try stderr.print("zct: error: bad module '{s}', expected <name>=<path>\n" ++ usage, .{value});
             return .cannot_run;
         }
-        path.* = arg;
+        try modules.append(arena, .{ .name = value[0..equals], .path = value[equals + 1 ..] });
+    }
+    if (paths.items.len == 0) {
+        try stderr.writeAll(usage);
+        return .cannot_run;
     }
     var failed_path: []const u8 = "";
-    const found = files.collect(arena.allocator(), io, cwd, paths, &failed_path) catch |err| switch (err) {
+    const found = files.collect(arena, io, cwd, paths.items, &failed_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ failed_path, err });
             return .cannot_run;
         },
     };
+    var loader: Loader = .{ .arena = arena, .io = io, .cwd = cwd };
+    for (found) |path| _ = loader.load(path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ path, err });
+            return .cannot_run;
+        },
+    };
+    var named: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    for (modules.items) |module| {
+        const entry = try named.getOrPut(arena, module.name);
+        if (entry.found_existing) {
+            try stderr.print("zct: error: module '{s}' given twice\n", .{module.name});
+            return .cannot_run;
+        }
+        entry.value_ptr.* = loader.load(module.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ module.path, err });
+                return .cannot_run;
+            },
+        };
+    }
     var status: Status = .ok;
+    // Parsing a file may load the files it imports, after it.
+    var units: std.ArrayList(translate.Unit) = .empty;
+    var unit_files: std.ArrayList(u32) = .empty;
+    var file: u32 = 0;
+    while (file < loader.loaded.items.len) : (file += 1) {
+        const outer = timing.enter(.parse);
+        defer timing.leave(outer);
+        const loaded = &loader.loaded.items[file];
+        loaded.tree = try std.zig.Ast.parse(arena, loaded.text, .{});
+        if (loaded.tree.errors.len > 0) {
+            try source.appendParseError(arena, loaded.tree, 0, loaded.text.len, &loaded.messages);
+            continue;
+        }
+        const blocks = try annotations.scan(arena, loaded.tree, &loaded.messages);
+        loaded.unit = @intCast(units.items.len);
+        try units.append(arena, .{ .tree = loaded.tree, .blocks = blocks });
+        try unit_files.append(arena, file);
+        const tree = loaded.tree;
+        for (0..tree.tokens.len -| 3) |t_| {
+            const token: std.zig.Ast.TokenIndex = @intCast(t_);
+            if (tree.tokenTag(token) != .builtin or !std.mem.eql(u8, tree.tokenSlice(token), "@import")) continue;
+            // The file parsed, so `(` follows.
+            if (tree.tokenTag(token + 2) != .string_literal or tree.tokenTag(token + 3) != .r_paren) continue;
+            const name = translate.importString(tree.tokenSlice(token + 2));
+            const imported: ?u32 = if (std.mem.endsWith(u8, name, ".zig")) imported: {
+                const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(loader.loaded.items[file].path) orelse ".", name });
+                break :imported loader.load(path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        const text = try std.fmt.allocPrint(arena, "cannot read imported file '{s}': {t}", .{ path, err });
+                        try loader.loaded.items[file].messages.append(arena, .{ .kind = .@"error", .offset = tree.tokenStart(token + 2), .text = text });
+                        break :imported null;
+                    },
+                };
+            } else named.get(name);
+            try loader.loaded.items[file].imports.append(arena, .{ .name = name, .file = imported });
+        }
+    }
+    // An import of a file that does not parse resolves to nothing.
+    for (loader.loaded.items) |loaded| {
+        const unit = loaded.unit orelse continue;
+        const imports = try arena.alloc(translate.Import, loaded.imports.items.len);
+        for (loaded.imports.items, imports) |import, *to| {
+            to.* = .{ .name = import.name, .unit = if (import.file) |f| loader.loaded.items[f].unit else null };
+        }
+        units.items[unit].imports = imports;
+    }
     var checked: u32 = 0;
     var trusted: u32 = 0;
     var unchecked_calls: u32 = 0;
     // The summary notes of every file, such as each trusted function,
-    // printed after all other messages.
-    var notes: std.ArrayList(struct { path: []const u8, text: []const u8, message: source.Message }) = .empty;
-    for (found) |path| {
-        const text = cwd.readFileAllocOptions(io, path, arena.allocator(), .unlimited, .of(u8), 0) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try stderr.print("zct: error: cannot read '{s}': {t}\n", .{ path, err });
-                return .cannot_run;
-            },
-        };
-        var outer = timing.enter(.parse);
-        const tree = try std.zig.Ast.parse(arena.allocator(), text, .{});
+    // printed after all other messages, each once: two files may name the
+    // same unchecked function of a third.
+    const Note = struct { file: u32, message: source.Message };
+    var notes: std.ArrayList(Note) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (loader.loaded.items, 0..) |*loaded, own| {
+        const unit = loaded.unit orelse continue;
+        var summary: translate.Summary = .{};
+        const outer = timing.enter(.translate);
+        try translate.checkFile(gpa, arena, units.items, unit, &loaded.messages, &summary);
         timing.leave(outer);
-        var messages: std.ArrayList(source.Message) = .empty;
-        if (tree.errors.len > 0) {
-            try source.appendParseError(arena.allocator(), tree, 0, text.len, &messages);
-        } else {
-            outer = timing.enter(.parse);
-            const blocks = try annotations.scan(arena.allocator(), tree, &messages);
-            timing.leave(outer);
-            var summary: translate.Summary = .{};
-            outer = timing.enter(.translate);
-            try translate.checkFile(gpa, arena.allocator(), tree, blocks, &messages, &summary);
-            timing.leave(outer);
-            try source.sortByLocation(arena.allocator(), messages.items);
-            checked += summary.checked;
-            trusted += summary.trusted;
-            unchecked_calls += summary.unchecked_calls;
-            for (summary.notes.items) |message| {
-                try notes.append(arena.allocator(), .{ .path = path, .text = text, .message = message });
-            }
+        checked += summary.checked;
+        trusted += summary.trusted;
+        unchecked_calls += summary.unchecked_calls;
+        for (summary.notes.items) |message| {
+            const in: u32 = if (message.unit) |u| unit_files.items[u] else @intCast(own);
+            const key = try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ in, message.offset, message.text });
+            if ((try seen.getOrPut(arena, key)).found_existing) continue;
+            try notes.append(arena, .{ .file = in, .message = message });
         }
-        for (messages.items) |message| {
-            try source.write(stderr, path, text, message);
+    }
+    for (loader.loaded.items) |loaded| {
+        try source.sortByLocation(arena, loaded.messages.items);
+        for (loaded.messages.items) |message| {
+            const in = if (message.unit) |u| loader.loaded.items[unit_files.items[u]] else loaded;
+            try source.write(stderr, in.path, in.text, message);
             if (message.kind == .@"error") status = .errors;
         }
     }
-    for (notes.items) |n| try source.write(stderr, n.path, n.text, n.message);
+    for (notes.items) |note| {
+        const in = loader.loaded.items[note.file];
+        try source.write(stderr, in.path, in.text, note.message);
+    }
     // The other counts of the diagnostics spec's summary come with the
     // tasks that add what they count.
     try stderr.print("zct: {d} function{s} checked, {d} trusted, {d} unchecked call{s}\n", .{ checked, if (checked == 1) "" else "s", trusted, unchecked_calls, if (unchecked_calls == 1) "" else "s" });
     return status;
 }
+
+/// Reads each file of a run once, however many paths name it.
+/// Provisional name.
+const Loader = struct {
+    arena: Allocator,
+    io: Io,
+    cwd: Io.Dir,
+    loaded: std.ArrayList(Loaded) = .empty,
+    /// The index of each loaded file, by its real path.
+    by_real_path: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// The index of the file at `path`, read now if it is new.
+    fn load(l: *Loader, path: []const u8) (Io.Dir.RealPathFileAllocError || Io.Dir.ReadFileAllocError)!u32 {
+        const real = try l.cwd.realPathFileAlloc(l.io, path, l.arena);
+        const entry = try l.by_real_path.getOrPut(l.arena, real);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = l.by_real_path.remove(real);
+        const text = try l.cwd.readFileAllocOptions(l.io, path, l.arena, .unlimited, .of(u8), 0);
+        entry.value_ptr.* = @intCast(l.loaded.items.len);
+        try l.loaded.append(l.arena, .{ .path = path, .text = text });
+        return entry.value_ptr.*;
+    }
+};
 
 const testing = std.testing;
 
@@ -162,4 +292,186 @@ test "bad arguments exit 2 with the usage" {
     try expectRun(.cannot_run, &.{"check"}, true, usage);
     try expectRun(.cannot_run, &.{ "chek", "src" }, true, usage);
     try expectRun(.cannot_run, &.{ "check", "--frobnicate", "src" }, false, "'--frobnicate'");
+}
+
+/// Runs zct with `args` in a directory holding `sources`, each a path and
+/// its contents, and expects `expected` and a stderr that is `stderr_whole`.
+fn expectFiles(sources: []const [2][]const u8, expected: Status, args: []const [:0]const u8, stderr_whole: []const u8) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (sources) |s| {
+        if (std.fs.path.dirname(s[0])) |parent| try tmp.dir.createDirPath(testing.io, parent);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = s[0], .data = s[1] });
+    }
+    var stderr: Io.Writer.Allocating = .init(testing.allocator);
+    defer stderr.deinit();
+
+    const status = try run(testing.allocator, testing.io, tmp.dir, args, &stderr.writer);
+
+    try testing.expectEqualStrings(stderr_whole, stderr.written());
+    try testing.expectEqual(expected, status);
+}
+
+/// A file with a checked function whose precondition is `a < 10`, and an
+/// unchecked one.
+const util_zig: [2][]const u8 = .{
+    "lib/util.zig",
+    \\const std = @import("std");
+    \\const assert = std.debug.assert;
+    \\
+    \\//@ check
+    \\pub fn small(a: u8) u8 {
+    \\    assert(a < 10);
+    \\    return a + 1;
+    \\}
+    \\
+    \\pub fn loose(a: u8) u8 {
+    \\    return a;
+    \\}
+    \\
+};
+
+test "a call through a named module is checked against the callee's precondition" {
+    try expectFiles(&.{
+        util_zig,
+        .{
+            "src/main.zig",
+            \\const util = @import("util");
+            \\
+            \\//@ check
+            \\fn f() u8 {
+            \\    return util.small(20);
+            \\}
+            \\
+        },
+    }, .errors, &.{ "check", "--module", "util=lib/util.zig", "src" },
+        \\src/main.zig:5:12: error: cannot prove 20 < 10 (precondition)
+        \\src/main.zig:5:12: note: no known facts share a variable with the claim
+        \\lib/util.zig:6:5: note: precondition of 'small' declared here
+        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls
+        \\
+    );
+}
+
+test "a relative import resolves from the importing file, each file is read once, and each note is printed once" {
+    const main_zig =
+        \\const util = @import("../lib/util.zig");
+        \\
+        \\//@ check
+        \\fn f(a: u8) u8 {
+        \\    return util.small(3) +% util.loose(a);
+        \\}
+        \\
+    ;
+    try expectFiles(&.{ util_zig, .{ "src/a.zig", main_zig }, .{ "src/b.zig", main_zig } }, .ok, &.{ "check", "--module=util=lib/util.zig", "src", "lib" },
+        \\lib/util.zig:10:5: note: 'loose' is unchecked: zct assumes only its signature where checked code calls it
+        \\zct: 3 functions checked, 0 trusted, 2 unchecked calls
+        \\
+    );
+}
+
+test "an import zct cannot read is an error at each import of it, and calls through it are unchecked" {
+    try expectFiles(&.{
+        .{ "lib/dir.zig/empty.zig", "" },
+        .{
+            "src/main.zig",
+            \\const gone = @import("gone.zig");
+            \\const dir = @import("../lib/dir.zig");
+            \\const again = @import("../lib/dir.zig");
+            \\
+            \\//@ check
+            \\fn f() void {
+            \\    gone.run();
+            \\}
+            \\
+        },
+    }, .errors, &.{ "check", "src" },
+        \\src/main.zig:1:22: error: cannot read imported file 'src/gone.zig': FileNotFound
+        \\src/main.zig:2:21: error: cannot read imported file 'lib/dir.zig': IsDir
+        \\src/main.zig:3:23: error: cannot read imported file 'lib/dir.zig': IsDir
+        \\src/main.zig:7:5: note: 'gone.run' is unchecked: zct cannot resolve @import("gone.zig"), so it assumes only its result's type where checked code calls it
+        \\zct: 1 function checked, 0 trusted, 1 unchecked call
+        \\
+    );
+}
+
+test "facts about a call of another file's function name it by its import" {
+    try expectFiles(&.{
+        .{
+            "lib/util.zig",
+            \\const std = @import("std");
+            \\const assert = std.debug.assert;
+            \\
+            \\//@ check
+            \\//@ ensures |r| r > a
+            \\pub fn bump(a: u8) u8 {
+            \\    assert(a < 10);
+            \\    return a + 1;
+            \\}
+            \\
+        },
+        .{
+            "src/main.zig",
+            \\const std = @import("std");
+            \\const assert = std.debug.assert;
+            \\const util = @import("../lib/util.zig");
+            \\
+            \\//@ check
+            \\fn g(a: u8) u8 {
+            \\    assert(a < 10);
+            \\    return util.bump(a) + 250;
+            \\}
+            \\
+        },
+    }, .errors, &.{ "check", "src" },
+        \\src/main.zig:8:25: error: cannot prove util.bump(a) + 250 <= 255 (u8 overflow)
+        \\src/main.zig:8:25: note: known facts: a >= 0, a <= 255, a < 10, util.bump(a) >= 0, util.bump(a) <= 255, a < util.bump(a)
+        \\src/main.zig:8:25: note: the facts allow util.bump(a) = 6, a = 0
+        \\src/main.zig:8:25: note: to fix: assert a bound at the start of the function, or use '+%'
+        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls
+        \\
+    );
+}
+
+test "a struct type or a generic function of another file is unsupported" {
+    try expectFiles(&.{
+        .{
+            "lib/types.zig",
+            \\pub const Pair = struct { a: u8, b: u8 };
+            \\
+            \\pub fn same(comptime T: type, x: T) T {
+            \\    return x;
+            \\}
+            \\
+        },
+        .{
+            "src/main.zig",
+            \\const types = @import("../lib/types.zig");
+            \\
+            \\//@ check
+            \\fn f(p: types.Pair) u8 {
+            \\    return p.a;
+            \\}
+            \\
+            \\//@ check
+            \\fn g(x: u8) u8 {
+            \\    return types.same(u8, x);
+            \\}
+            \\
+        },
+    }, .errors, &.{ "check", "src" },
+        \\src/main.zig:4:9: error: unsupported construct: type 'types.Pair'
+        \\src/main.zig:10:12: error: unsupported construct: call of 'types.same', a generic function of another file
+        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls
+        \\
+    );
+}
+
+test "a bad or unreadable module exits 2" {
+    try expectRun(.cannot_run, &.{ "check", "--module", "util", "src" }, true, "zct: error: bad module 'util', expected <name>=<path>\n" ++ usage);
+    try expectRun(.cannot_run, &.{ "check", "--module==x", "src" }, true, "zct: error: bad module '=x', expected <name>=<path>\n" ++ usage);
+    try expectRun(.cannot_run, &.{ "check", "--module", "util=", "src" }, true, "zct: error: bad module 'util=', expected <name>=<path>\n" ++ usage);
+    try expectRun(.cannot_run, &.{ "check", "src", "--module" }, true, "zct: error: '--module' needs <name>=<path>\n" ++ usage);
+    try expectRun(.cannot_run, &.{ "check", "--module", "util=missing.zig", "src" }, false, "zct: error: cannot read 'missing.zig'");
+    try expectRun(.cannot_run, &.{ "check", "--module", "a=trust.zig", "--module", "a=once.zig", "src" }, true, "zct: error: module 'a' given twice\n");
 }

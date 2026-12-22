@@ -28,6 +28,11 @@ pub const Message = struct {
     /// The byte offset in the file of what the message is about.
     offset: usize,
     text: []const u8,
+    /// The index of the file the offset is in, when it is another of the
+    /// run's files than the one whose messages hold it, as for a note at
+    /// the precondition of a function of an imported file. Provisional
+    /// name.
+    unit: ?u32 = null,
 
     pub const Kind = enum { @"error", note };
 };

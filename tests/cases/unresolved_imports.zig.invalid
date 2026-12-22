@@ -1,0 +1,92 @@
+//! Calls through an `@import` that zct cannot resolve, such as of a module
+//! that no `--module` names, are unchecked calls: their result is any value
+//! of the type the code declares for it, and they may write through any
+//! argument. The summary counts each and names each callee in a note. A
+//! call whose result has no declared type is unsupported. This case does
+//! not compile, as the module is missing.
+const std = @import("std");
+const assert = std.debug.assert;
+const extra = @import("extra");
+
+/// The `const`'s type is the result's type, and any `u8` may be 255.
+//@ check
+fn successor(a: u8) u8 {
+    const b: u8 = extra.pick(a);
+    // expect: 19:14: error: cannot prove b + 1 <= 255 (u8 overflow)
+    // expect: 19:14: note: known facts: extra.pick(a) >= 0, extra.pick(a) <= 255
+    // expect: 19:14: note: the facts allow extra.pick(a) = 255
+    // expect: 19:14: note: to fix: assert a bound at the start of the function, or use '+%'
+    return b + 1;
+}
+
+/// The return type is the result's type.
+//@ check
+fn same(a: u8) u8 {
+    return extra.pick(a);
+}
+
+/// A call as a statement, or into `_`, gives nothing to type.
+//@ check
+fn effects(a: u8) void {
+    extra.touch(a);
+    _ = extra.pick(a);
+}
+
+/// The callee may write through the pointer.
+//@ check
+fn written() u8 {
+    var x: u8 = 0;
+    extra.fill(&x);
+    // expect: 43:5: error: cannot prove x == 0 (assert)
+    // expect: 43:5: note: known facts: x >= 0, x <= 255
+    // expect: 43:5: note: the facts allow x = 1
+    assert(x == 0);
+    return x;
+}
+
+/// So it may in a loop, which forgets what the loop writes.
+//@ check
+fn looped(items: []const u8) u8 {
+    var x: u8 = 0;
+    for (items) |_| extra.fill(&x);
+    // expect: 55:5: error: cannot prove x == 0 (assert)
+    // expect: 55:5: note: known facts: x >= 0, x <= 255
+    // expect: 55:5: note: the facts allow x = 1
+    assert(x == 0);
+    return x;
+}
+
+/// zct cannot tell the type of an operand of `+%`.
+//@ check
+fn operand(a: u8) u8 {
+    // expect: 63:12: error: unsupported construct: call of 'extra.pick' through @import("extra"), which zct cannot resolve, where nothing declares the type of its result
+    return extra.pick(a) +% 1;
+}
+
+/// A name inside the module is a call through it too.
+//@ check
+fn nested(a: u8) u8 {
+    return extra.sub.pick(a);
+}
+
+/// `extra` must start the name: here it names a field.
+//@ check
+fn field(a: u8) u8 {
+    // expect: 77:12: error: unsupported construct: call to 'make().extra.pick'
+    // expect: 77:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    return make().extra.pick(a);
+}
+
+/// Ghost code makes no calls, not even through a module.
+//@ check
+fn ghostly(a: u8) u8 {
+    // expect: 84:23: error: unsupported construct: call in ghost code
+    //@ const k: u8 = extra.pick(a);
+    return a;
+}
+
+// expect: 14:19: note: 'extra.pick' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
+// expect: 31:5: note: 'extra.touch' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
+// expect: 39:5: note: 'extra.fill' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
+// expect: 69:12: note: 'extra.sub.pick' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
+// expect: zct: 9 functions checked, 0 trusted, 7 unchecked calls
