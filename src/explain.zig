@@ -34,14 +34,12 @@ const Value = normalize.Value;
 pub const Names = struct {
     /// The name of each binder, by level; `_` for one that has none.
     levels: []const []const u8,
-    /// For each binder, by level, the number of parameters, when it binds a
-    /// function the body calls.
-    arity: []const ?u32,
+    /// The functions that the body calls, by the `k` of `load(F, addr(F, k),
+    /// 0)`, which each is in the core.
+    functions: *const std.AutoHashMapUnmanaged(Number, Function),
     /// The source of each `if` or `switch` that yields a value, by the
     /// `match` node at its top.
     joins: *const std.AutoHashMapUnmanaged(Term, []const u8),
-    /// The name of the `const` a call is bound to, by the call's number.
-    calls: *const std.AutoHashMapUnmanaged(u32, []const u8),
     /// The name of the local whose address `addr(T, k)` is, by `k`.
     addresses: *const std.AutoHashMapUnmanaged(Number, []const u8),
     /// For each binder, by level, the memory version it comes after, when
@@ -53,6 +51,11 @@ pub const Names = struct {
     /// prints with " (earlier)", so that two reads of one place differ.
     newest: ?*const std.StringHashMapUnmanaged(Number) = null,
 };
+
+/// A function that the body calls: its name as calls spell it, which starts
+/// with a `.` for a method, how many arguments come before those of its
+/// parameters, and how many parameters it has. Provisional name.
+pub const Function = struct { name: []const u8, leading: u32, params: u32 };
 
 /// The newest version of memory that each place is read in, by the
 /// place's text, among the facts `props` and the values `atoms`, for
@@ -265,7 +268,7 @@ const Printer = struct {
         }
         const n = v.neutral;
         switch (n.head) {
-            .level => |level| return p.call(w, level, n.spine),
+            .level => |level| return p.applied(w, if (level < p.names.levels.len) p.names.levels[level] else "?", n.spine),
             .builtin => |b| {
                 if (binary(b)) |op| if (args(v, b, 2)) |a| {
                     const own: Precedence = switch (b) {
@@ -287,6 +290,10 @@ const Printer = struct {
                 if (args(v, .divTrunc, 2)) |a| return p.builtinCall(w, "@divTrunc", &a);
                 if (args(v, .min, 2)) |a| return p.builtinCall(w, "@min", &a);
                 if (args(v, .max, 2)) |a| return p.builtinCall(w, "@max", &a);
+                if (b == .load) {
+                    if (p.c.named_values.get(v)) |name| return w.writeAll(name);
+                    if (try p.called(w, n.spine)) return;
+                }
                 if (memoryRead(v)) |m| return p.read(w, v, m);
                 if (args(v, .addr, 2)) |a| {
                     const name = if (a[1].* == .int) p.names.addresses.get(a[1].int) else null;
@@ -378,12 +385,8 @@ const Printer = struct {
     }
 
     fn builtinCall(p: *Printer, w: *Writer, name: []const u8, operands: []const *const Value) (Writer.Error || Allocator.Error)!void {
-        try w.print("{s}(", .{name});
-        for (operands, 0..) |operand, i| {
-            if (i > 0) try w.writeAll(", ");
-            try p.expr(w, operand, .lowest);
-        }
-        try w.writeAll(")");
+        try w.writeAll(name);
+        try p.list(w, operands);
     }
 
     fn index(p: *Printer, w: *Writer, xs: *const Value, i: *const Value) (Writer.Error || Allocator.Error)!void {
@@ -393,39 +396,53 @@ const Printer = struct {
         try w.writeAll("]");
     }
 
-    /// The binder at `level` applied to `spine`: a variable, or a call of a
-    /// function the body calls, by its parameters, or of a method, whose
-    /// name starts with a `.`.
-    fn call(p: *Printer, w: *Writer, level: u32, spine: normalize.Spine) (Writer.Error || Allocator.Error)!void {
-        const name = if (level < p.names.levels.len) p.names.levels[level] else "?";
-        if (spine == null) return w.writeAll(name);
-        var all: std.ArrayList(*const Value) = .empty;
-        var cell = spine;
-        while (cell) |c| : (cell = c.next) try all.append(p.arena, c.value);
-        std.mem.reverse(*const Value, all.items);
-        const arity = if (level < p.names.arity.len) p.names.arity[level] else null;
-        if (arity != null and all.items.len > 0 and all.items[0].* == .int) {
-            const number = std.math.cast(u32, all.items[0].int);
-            if (number) |n| if (p.names.calls.get(n)) |bound| return w.writeAll(bound);
-        }
-        // The number that tells calls apart comes first, and the proofs of
-        // the precondition last.
-        var operands: []const *const Value = if (arity) |n| all.items[1..][0..@min(n, all.items.len - 1)] else all.items;
-        // A method's call starts with its receiver, which Zig may pass by
-        // address.
-        if (name[0] == '.' and operands.len > 0) {
-            var receiver: Writer.Allocating = .init(p.arena);
-            try p.expr(&receiver.writer, operands[0], .primary);
-            const text = receiver.written();
-            try w.writeAll(if (std.mem.startsWith(u8, text, "&")) text[1..] else text);
-            operands = operands[1..];
-        }
-        try w.print("{s}(", .{name});
-        for (operands, 0..) |operand, i| {
+    /// The variable `name` applied to `spine`.
+    fn applied(p: *Printer, w: *Writer, name: []const u8, spine: normalize.Spine) (Writer.Error || Allocator.Error)!void {
+        try w.writeAll(name);
+        if (spine != null) try p.list(w, try p.arguments(spine));
+    }
+
+    /// `values` as the arguments of a call.
+    fn list(p: *Printer, w: *Writer, values: []const *const Value) (Writer.Error || Allocator.Error)!void {
+        try w.writeAll("(");
+        for (values, 0..) |operand, i| {
             if (i > 0) try w.writeAll(", ");
             try p.expr(w, operand, .lowest);
         }
         try w.writeAll(")");
+    }
+
+    /// The arguments in `spine`, first argument first.
+    fn arguments(p: *Printer, spine: normalize.Spine) Allocator.Error![]const *const Value {
+        var out: std.ArrayList(*const Value) = .empty;
+        var cell = spine;
+        while (cell) |c| : (cell = c.next) try out.append(p.arena, c.value);
+        std.mem.reverse(*const Value, out.items);
+        return out.items;
+    }
+
+    /// Prints a call of a function that the body calls, if `spine`, of
+    /// `load`, makes one: `load(F, addr(F, k), 0)` applied to its leading
+    /// arguments and its parameters.
+    fn called(p: *Printer, w: *Writer, spine: normalize.Spine) (Writer.Error || Allocator.Error)!bool {
+        const values = try p.arguments(spine);
+        if (values.len <= 3) return false;
+        const k = (args(values[1], .addr, 2) orelse return false)[1];
+        const f = (if (k.* == .int) p.names.functions.get(k.int) else null) orelse return false;
+        const first = 3 + f.leading;
+        var params = values[@min(first, values.len)..@min(first + f.params, values.len)];
+        // A method's call starts with its receiver, which Zig may pass by
+        // address.
+        if (f.name[0] == '.' and params.len > 0) {
+            var receiver: Writer.Allocating = .init(p.arena);
+            try p.expr(&receiver.writer, params[0], .primary);
+            const text = receiver.written();
+            try w.writeAll(if (std.mem.startsWith(u8, text, "&")) text[1..] else text);
+            params = params[1..];
+        }
+        try w.writeAll(f.name);
+        try p.list(w, params);
+        return true;
     }
 };
 
@@ -467,7 +484,7 @@ fn args(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const Value {
 }
 
 /// The facts `terms`, under binders named `levels`, as `facts` prints them.
-fn expectFacts(levels: []const []const u8, arity: []const ?u32, terms: []const *const fn (*Core) Allocator.Error!Term, expected: []const []const u8) !void {
+fn expectFacts(levels: []const []const u8, terms: []const *const fn (*Core) Allocator.Error!Term, expected: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
@@ -476,9 +493,10 @@ fn expectFacts(levels: []const []const u8, arity: []const ?u32, terms: []const *
     var values: std.ArrayList(*const Value) = .empty;
     for (terms) |t| try values.append(arena.allocator(), try normalize.eval(&c, env, try t(&c)));
     const joins: std.AutoHashMapUnmanaged(Term, []const u8) = .empty;
-    const calls: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     const addresses: std.AutoHashMapUnmanaged(Number, []const u8) = .empty;
-    const names: Names = .{ .levels = levels, .arity = arity, .joins = &joins, .calls = &calls, .addresses = &addresses };
+    var functions: std.AutoHashMapUnmanaged(Number, Function) = .empty;
+    try functions.put(arena.allocator(), 7, .{ .name = "f", .leading = 1, .params = 1 });
+    const names: Names = .{ .levels = levels, .functions = &functions, .joins = &joins, .addresses = &addresses };
     const got = try facts(&c, arena.allocator(), @intCast(levels.len), names, values.items);
     try std.testing.expectEqual(expected.len, got.len);
     for (expected, got) |e, g| try std.testing.expectEqualStrings(e, g);
@@ -490,7 +508,7 @@ fn call2(c: *Core, b: core.Builtin, x: Term, y: Term) Allocator.Error!Term {
 
 test "a fact prints as a Zig comparison, with the literal on the right" {
     // Under binders a (level 0) and b (level 1): index 1 is a, index 0 is b.
-    try expectFacts(&.{ "a", "b" }, &.{ null, null }, &.{
+    try expectFacts(&.{ "a", "b" }, &.{
         struct {
             fn f(c: *Core) Allocator.Error!Term {
                 return call2(c, .le, try c.int(0), try call2(c, .sub, try c.variable(1), try call2(c, .add, try c.variable(0), try c.int(1))));
@@ -505,7 +523,7 @@ test "a fact prints as a Zig comparison, with the literal on the right" {
 }
 
 test "a record of facts prints as each fact, a sum as 'or', and a function into Empty as the negation" {
-    try expectFacts(&.{"x"}, &.{null}, &.{
+    try expectFacts(&.{"x"}, &.{
         struct {
             fn f(c: *Core) Allocator.Error!Term {
                 return c.recordType(&.{
@@ -535,12 +553,17 @@ test "a record of facts prints as each fact, a sum as 'or', and a function into 
     }, &.{ "x >= 0", "x < 10", "x >= 5", "x < 7 or x >= 9" });
 }
 
-test "a call prints by its parameters, without its number or proofs" {
-    // f (level 0) takes one parameter; n (level 1) is a parameter.
-    try expectFacts(&.{ "f", "n" }, &.{ 1, null }, &.{
+test "a call prints by its parameters, without its number" {
+    // f is function 7, of type (0 call: Int) -> (n: Int) -> Int, and n
+    // (level 0) is a parameter.
+    try expectFacts(&.{"n"}, &.{
         struct {
             fn f(c: *Core) Allocator.Error!Term {
-                const result = try c.app(try c.app(try c.app(try c.variable(1), try c.int(3)), try c.variable(0)), try c.int(0));
+                const int = try c.builtin(.Int);
+                const ty = try c.pi(.zero, "call", int, try c.pi(.many, "n", int, int));
+                const p = try c.app(try c.app(try c.builtin(.addr), ty), try c.int(7));
+                var result = try c.app(try c.app(try c.app(try c.builtin(.load), ty), p), try c.int(0));
+                result = try c.app(try c.app(result, try c.int(3)), try c.variable(0));
                 return call2(c, .le, result, try c.variable(0));
             }
         }.f,

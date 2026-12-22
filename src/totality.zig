@@ -437,18 +437,20 @@ const pure_builtins: std.StaticStringMap(void) = .initComptime(.{
     .{"@trunc"},       .{"@truncate"},        .{"@TypeOf"},          .{"@backingInt"},      .{"@fromBackingInt"},
 });
 
-/// Whether the function at `path` from `std` is one that zct knows to be
-/// pure. Provisional name.
+/// The functions of `std` that zct knows to compute their results from their
+/// arguments and the memory they lead to alone. Provisional name.
+pub const pure_std = [_][2][]const u8{
+    .{ "debug", "assert" },         .{ "debug", "panic" },  .{ "math", "maxInt" },
+    .{ "math", "minInt" },          .{ "mem", "eql" },      .{ "mem", "indexOfScalar" },
+    .{ "mem", "startsWith" },       .{ "mem", "endsWith" }, .{ "mem", "lastIndexOfScalar" },
+    .{ "mem", "indexOfScalarPos" }, .{ "mem", "count" },    .{ "math", "add" },
+    .{ "math", "sub" },             .{ "math", "mul" },     .{ "math", "cast" },
+};
+
+/// Whether the function at `path` from `std` is one of `pure_std`.
 fn pureInStd(path: []const []const u8) bool {
     if (path.len != 2) return false;
-    const known = [_][2][]const u8{
-        .{ "debug", "assert" },         .{ "debug", "panic" },  .{ "math", "maxInt" },
-        .{ "math", "minInt" },          .{ "mem", "eql" },      .{ "mem", "indexOfScalar" },
-        .{ "mem", "startsWith" },       .{ "mem", "endsWith" }, .{ "mem", "lastIndexOfScalar" },
-        .{ "mem", "indexOfScalarPos" }, .{ "mem", "count" },    .{ "math", "add" },
-        .{ "math", "sub" },             .{ "math", "mul" },     .{ "math", "cast" },
-    };
-    for (known) |k| if (std.mem.eql(u8, k[0], path[0]) and std.mem.eql(u8, k[1], path[1])) return true;
+    for (pure_std) |k| if (std.mem.eql(u8, k[0], path[0]) and std.mem.eql(u8, k[1], path[1])) return true;
     return false;
 }
 

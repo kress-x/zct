@@ -34,9 +34,13 @@ fn nextWrong(x: u8) u8 {
 }
 
 fn caller() u8 {
-    // expect: 39:12: error: cannot prove 9 < 9 (precondition)
-    // expect: 39:23: error: cannot prove 10 < 9 (precondition)
-    return next(9) +% nextToo(10) +% nextAgain(8);
+    // expect: 38:12: error: cannot prove 9 < 9 (precondition)
+    return next(9) +% nextAgain(8);
+}
+
+fn callerToo() u8 {
+    // expect: 43:12: error: cannot prove 10 < 9 (precondition)
+    return nextToo(10);
 }
 
 test "the checked functions run as plain Zig" {
@@ -49,7 +53,7 @@ test "the checked functions run as plain Zig" {
 
 /// Other functions of `std.debug` promise nothing.
 fn readable(xs: []const u8) u8 {
-    // expect: 54:14: error: cannot prove 0 < xs.len (index out of bounds)
+    // expect: 58:14: error: cannot prove 0 < xs.len (index out of bounds)
     lib.debug.assertReadable(xs);
     return xs[0];
 }

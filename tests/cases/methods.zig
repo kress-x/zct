@@ -205,8 +205,8 @@ const Color = enum {
 /// Enums have methods too, and a method may go by another name.
 fn colors(c: Color) u8 {
     // expect: 211:41: error: cannot prove c.other().opposite().index() + 255 <= 255 (u8 overflow)
-    // expect: 211:41: note: known facts: c.other().opposite().index() >= 0, c.other().opposite().index() <= 255
-    // expect: 211:41: note: the facts allow c.other().opposite().index() = 1
+    // expect: 211:41: note: known facts: c.opposite().opposite().index() >= 0, c.opposite().opposite().index() <= 255
+    // expect: 211:41: note: the facts allow c.opposite().opposite().index() = 1
     // expect: 211:41: note: to fix: assert a bound at the start of the function, or use '+%'
     return c.other().opposite().index() + 255;
 }

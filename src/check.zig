@@ -233,6 +233,7 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
         .let => |n| {
             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
             const value = try eval(c, ctx.env, n.value);
+            if (!std.mem.eql(u8, n.name, "_")) try c.named_values.put(c.arena, value, n.name);
             const ty = try infer(c, try ctx.bind(c, value, value_ty), n.body);
             try release(c, ctx, n.multiplicity);
             return ty;
@@ -407,6 +408,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
         .let => |n| {
             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
             const value = try eval(c, ctx.env, n.value);
+            if (!std.mem.eql(u8, n.name, "_")) try c.named_values.put(c.arena, value, n.name);
             try check(c, try ctx.bind(c, value, value_ty), n.body, ty);
             return release(c, ctx, n.multiplicity);
         },

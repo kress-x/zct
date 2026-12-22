@@ -29,7 +29,7 @@ At every call to a checked function that zct sees in checked code, zct SHALL pro
 - **THEN** zct reports at the call that it cannot prove `xs.len < xs.len`
 
 ### Requirement: Postconditions
-`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value, and for `?T` or `E!?T` the payload, so `P` says nothing about a `null`. Callers SHALL get `P` as a fact after the call. Each call SHALL give a new value, since a Zig function may read memory that changed.
+`//@ ensures |r| P` before a function SHALL state that `P` holds for its return value `r` on every return. Several `ensures` lines SHALL all hold. For an `E!T` return type, `r` SHALL be the success value, and for `?T` or `E!?T` the payload, so `P` says nothing about a `null`. Callers SHALL get `P` as a fact after the call. Two calls SHALL be two values, unless the arguments are equal and the function's result depends on them and on memory that nothing wrote in between alone.
 
 #### Scenario: Return that breaks the postcondition
 - **WHEN** a function with `//@ ensures |r| r <= xs.len` returns `xs.len + 1` on some path

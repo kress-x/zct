@@ -217,6 +217,9 @@ pub const Core = struct {
     /// and difference. Provisional names.
     shapes: std.AutoHashMapUnmanaged(*const anyopaque, u64) = .empty,
     linear: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
+    /// The value of each `let` whose binder has a name other than `_`, as the
+    /// checker evaluated it, and that name. Provisional name.
+    named_values: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
     /// What the procedure read each fact it met as.
     facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
 

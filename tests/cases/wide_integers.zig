@@ -80,23 +80,19 @@ fn tooLarge(x: i128) void {
 }
 
 fn tooLargeFor(x: i128) i128 {
-    // expect: 91:5: error: cannot prove x <= 170141183460469231731687303715884105726 (precondition)
-    // expect: 91:5: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
-    // expect: 91:5: note: the facts allow x = 170141183460469231731687303715884105727
+    // expect: 87:5: error: cannot prove x <= 170141183460469231731687303715884105726 (precondition)
+    // expect: 87:5: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
+    // expect: 87:5: note: the facts allow x = 170141183460469231731687303715884105727
     // expect: 79:5: note: precondition of 'tooLarge' declared here
-    // expect: 92:14: error: cannot prove x + 1 <= 170141183460469231731687303715884105727 (i128 overflow)
-    // expect: 92:14: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
-    // expect: 92:14: note: the facts allow x = 170141183460469231731687303715884105727
-    // expect: 92:14: note: to fix: assert a bound at the start of the function, or use '+%'
     tooLarge(x);
     return x + 1;
 }
 
 /// A cast to a type of the same width loses the sign.
 fn unsigned(x: i128) u128 {
-    // expect: 100:12: error: cannot prove x >= 0 (u128 cast)
-    // expect: 100:12: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
-    // expect: 100:12: note: the facts allow x = -1
+    // expect: 96:12: error: cannot prove x >= 0 (u128 cast)
+    // expect: 96:12: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
+    // expect: 96:12: note: the facts allow x = -1
     return @intCast(x);
 }
 
@@ -109,7 +105,7 @@ fn wrapped(x: u128) u128 {
 /// zct reads no type wider than 128 bits, so it assumes that what this does
 /// to such values does not trap.
 fn wider(x: u129) u129 {
-    // expect: 114:14: note: 'u129' is a type zct cannot read, so it assumes that operations on its values do not trap
+    // expect: 110:14: note: 'u129' is a type zct cannot read, so it assumes that operations on its values do not trap
     const y = x;
     return y + 1;
 }
