@@ -395,6 +395,16 @@ fn operandText(arena: Allocator, tree: Ast, node: Node.Index) Allocator.Error![]
 
 /// The name of the `const` that the statement `node` declares, when its
 /// value is `e`.
+/// Whether one of the tokens `first` to `last` of `tree` is the identifier
+/// `name`.
+fn identifierIn(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) bool {
+    var token = first;
+    while (token <= last) : (token += 1) {
+        if (tree.tokenTag(token) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
+    }
+    return false;
+}
+
 fn constNamed(tree: Ast, node: Node.Index, e: Node.Index) ?[]const u8 {
     const decl = tree.fullVarDecl(node) orelse return null;
     if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
@@ -1855,7 +1865,8 @@ const Translation = struct {
         // The function's type, from its parameters, and its measure.
         const d = t.depth();
         const entry = try t.c.arena.dupe(Local, t.locals.items);
-        const counter = try t.loopParams(vars.items, count, invariants.items, counter_name orelse "n");
+        const counter_text = counter_name orelse try t.counterName();
+        const counter = try t.loopParams(vars.items, count, invariants.items, counter_text);
         var loop_ty = t.return_motive;
         var i = t.binders.items.len;
         while (i > d) {
@@ -1885,7 +1896,7 @@ const Translation = struct {
         // The function's body, under the function itself.
         const name = if (label) |token| tree.tokenSlice(token) else "loop";
         const self = try t.bind(.lambda, .many, name, loop_ty);
-        const head_counter = try t.loopParams(vars.items, count, invariants.items, counter_name orelse "n");
+        const head_counter = try t.loopParams(vars.items, count, invariants.items, counter_text);
         const params_end = t.binders.items.len;
         const end = t.offset(last);
         const l = try t.c.arena.create(Loop);
@@ -1957,6 +1968,34 @@ const Translation = struct {
     /// with the range of its type, the iteration counter `name`, at most
     /// `count`, and a proof of each invariant. Points each local of `vars`
     /// at its parameter, and returns the counter's level.
+    /// The name of a loop's counter when no capture or invariant names it:
+    /// `n`, or else `n2`, `n3` and so on, the first that no binder in scope,
+    /// constant, identifier of the function or name in its annotations
+    /// uses, so that the notes never show two values under one name.
+    fn counterName(t: *Translation) Allocator.Error![]const u8 {
+        var k: u32 = 1;
+        while (true) : (k += 1) {
+            const name = if (k == 1) "n" else try std.fmt.allocPrint(t.file.arena, "n{d}", .{k});
+            if (!t.nameUsed(name)) return name;
+        }
+    }
+
+    fn nameUsed(t: *Translation, name: []const u8) bool {
+        for (t.binders.items) |b| if (std.mem.eql(u8, b.name, name)) return true;
+        for (t.constants.items) |c| if (std.mem.eql(u8, c.name, name)) return true;
+        const tree = &t.file.tree;
+        const first = tree.firstToken(t.node);
+        const last = tree.lastToken(t.node);
+        if (identifierIn(tree, first, last, name)) return true;
+        for (t.file.blocks) |block| {
+            if (block.token < first or block.token > last) continue;
+            if (block.capture) |capture| if (std.mem.eql(u8, capture, name)) return true;
+            const ghost = block.text orelse continue;
+            if (identifierIn(&ghost.tree, 0, @intCast(ghost.tree.tokens.len - 1), name)) return true;
+        }
+        return false;
+    }
+
     fn loopParams(t: *Translation, vars: []const usize, count: ?Value, invariants: []const Invariant, name: []const u8) Error!u32 {
         for (vars) |index| {
             const local = &t.locals.items[index];

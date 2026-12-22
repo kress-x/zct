@@ -243,3 +243,32 @@ fn hasZero(xs: []const u8) bool {
     } else return false;
     return true;
 }
+
+/// A counter that no capture or invariant names is `n` in the notes, or
+/// `n2` and on when the function uses `n`, as an outer loop's counter or a
+/// local does.
+fn nestedCounters(xs: []const u8, ys: []const u8) u8 {
+    for (xs) |x| {
+        for (ys) |y| {
+            // expect: 257:19: error: cannot prove x + y <= 255 (u8 overflow)
+            // expect: 257:19: note: known facts: xs[n] >= 0, xs[n] <= 255, ys[n2] >= 0, ys[n2] <= 255
+            // expect: 257:19: note: the facts allow xs[n] = 255, ys[n2] = 1
+            // expect: 257:19: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%'
+            if (x + y > 9) return 1;
+        }
+    }
+    return 0;
+}
+
+fn counterBesideLocal(xs: []const u8, i: usize) usize {
+    assert(i <= xs.len);
+    var n: usize = 0;
+    for (i..xs.len) |k| {
+        // expect: 271:11: error: cannot prove n + xs[k] <= 18446744073709551615 (usize overflow)
+        // expect: 271:11: note: known facts: n >= 0, n <= 18446744073709551615, xs[i + n2] >= 0, xs[i + n2] <= 255
+        // expect: 271:11: note: the facts allow n = 18446744073709551615, xs[i + n2] = 1
+        // expect: 271:11: note: to fix: assert a bound at the start of the function, state a loop invariant, or use '+%='
+        n += xs[k];
+    }
+    return n;
+}
