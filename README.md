@@ -6,7 +6,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 ## Status
 
-zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals, error unions, structs, tagged unions, pointers and generic functions. Allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
+zct checks Zig with integer arithmetic, comparisons, `if`, `switch`, slices and arrays, calls between checked functions, contracts, ghost code, loops, recursion, optionals, error unions, structs, tagged unions, pointers, generic functions, `@min` and `@max`, and the standard library functions in its contract table. Allocators, laws and ownership come next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until then, a checked function that uses one of them fails with an `unsupported construct` error.
 
 ## Example
 
@@ -131,7 +131,7 @@ A passing run proves less than it seems in these cases:
 
 zct tracks what slices and pointers point at, by type. A write through a slice or pointer, or a call that may write through a mutable slice or pointer argument, forgets what zct knew about every value of a type the write may reach: the same type, `const` aside, a type that contains it, or one it contains. Lengths survive, and so does an integer just written. Values of types that cannot overlap never share memory, which holds while `@ptrCast` is unsupported. A local whose address a call took may change at any such write, for the rest of the function. A loop that may write forgets all of this at its start, judged from its tokens, and so does an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or` that writes. Once ownership lands (task 5.10), a write through a unique buffer will keep facts about other memory.
 
-These constructs are `unsupported construct` errors for now: `defer`, allocators, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library, which wait for its contract table (task 4.7). An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+These constructs are `unsupported construct` errors for now: `defer`, allocators, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library outside its contract table. The table, [`src/std_table.zig`](src/std_table.zig), holds `std.math.maxInt`, `std.math.minInt`, `std.mem.eql` and `std.mem.indexOfScalar` for now, and grows with allocators and `ArrayList` in task 4.7. An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
 
 Optionals and error unions have limits for now: `try`, and a `catch` or `orelse` that returns, breaks or runs a block, work only at the top of a statement, not inside a larger expression. zct does not know which error a value holds or when a callee fails, so `switch` on an error is unsupported and `catch unreachable` is always an error. A caller learns a callee's `ensures` only where it unwraps or returns the call directly. `if (x) |v| else |e|`, `while (x) |v|` and pointer captures `|*v|` are unsupported.
 

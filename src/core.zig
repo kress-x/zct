@@ -52,6 +52,13 @@ pub const Builtin = enum {
     /// as signed division. Provisional name, as are the names of its fields
     /// and variants.
     fit,
+    /// `min(x, y)` and `max(x, y)` are the lesser and the greater of two
+    /// integers. Their type says that the result is at most, or at least,
+    /// each of them and equal to one of them, and no rule reduces them.
+    /// `@min` and `@max` use them. Provisional names, as are the names of
+    /// the refinement's fields and variants.
+    min,
+    max,
     /// `Float(bits)` is the type of Zig's `f32` or `f64`, by its number of
     /// bits. Floats are opaque: `fadd`, `fsub`, `fmul` and `fdiv` take the
     /// number of bits and two floats, and no rule reduces them, so the

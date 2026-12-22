@@ -45,10 +45,10 @@ fn at(xs: []const u8, i: usize) u8 {
     return xs[i];
 }
 
-fn same(xs: []const u8, ys: []const u8) bool {
-    // expect: 51:12: error: unsupported construct: call to 'std.mem.eql'
+fn prefix(xs: []const u8, ys: []const u8) bool {
+    // expect: 51:12: error: unsupported construct: call to 'std.mem.startsWith'
     // expect: 51:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
-    return std.mem.eql(u8, xs, ys);
+    return std.mem.startsWith(u8, xs, ys);
 }
 
 /// A call bound to a `const` goes by that name in the facts.
@@ -80,7 +80,7 @@ test "each function runs on values that do not trap" {
     _ = first(&xs, 0);
     _ = ratio(4, 2);
     _ = at(&xs, 1);
-    _ = same(&xs, &xs);
+    _ = prefix(&xs, &xs);
     _ = sumTwo(&xs);
     ordered(1, 2);
 }

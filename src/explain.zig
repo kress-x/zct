@@ -239,6 +239,8 @@ const Printer = struct {
                 if (args(v, .floorDiv, 3)) |a| return p.builtinCall(w, "@divFloor", &.{ a[0], a[1] });
                 if (args(v, .divFloor, 2)) |a| return p.builtinCall(w, "@divFloor", &a);
                 if (args(v, .divTrunc, 2)) |a| return p.builtinCall(w, "@divTrunc", &a);
+                if (args(v, .min, 2)) |a| return p.builtinCall(w, "@min", &a);
+                if (args(v, .max, 2)) |a| return p.builtinCall(w, "@max", &a);
                 if (memoryRead(v)) |m| return p.read(w, v, m);
                 if (args(v, .addr, 2)) |a| {
                     const name = if (a[1].* == .int) p.names.addresses.get(a[1].int) else null;

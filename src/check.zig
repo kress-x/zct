@@ -283,6 +283,8 @@ fn typeSource(b: core.Builtin) []const u8 {
         .div => "(1 x: Int) -> (1 d: Int) -> (0 p: le(0, x)) -> (0 q: lt(0, d)) -> {r: Int | struct { low: le(0, r), high: le(r, x), floor: le(mul(r, d), x), ceil: lt(x, add(mul(r, d), d)) }}",
         .floorDiv => "(1 x: Int) -> (1 d: Int) -> (0 q: lt(0, d)) -> {k: Int | struct { floor: le(mul(k, d), x), ceil: lt(x, add(mul(k, d), d)) }}",
         .fit => "(0 lo: Int) -> (0 hi: Int) -> (1 v: Int) -> {r: Int | union(enum) { within: struct { low: le(lo, r), high: le(r, hi) }, empty: lt(hi, lo) }}",
+        .min => "(1 x: Int) -> (1 y: Int) -> {r: Int | struct { left: le(r, x), right: le(r, y), either: union(enum) { left: Eq(Int, r, x), right: Eq(Int, r, y) } }}",
+        .max => "(1 x: Int) -> (1 y: Int) -> {r: Int | struct { left: le(x, r), right: le(y, r), either: union(enum) { left: Eq(Int, r, x), right: Eq(Int, r, y) } }}",
         .Float => "(0 bits: Int) -> Type",
         .fadd, .fsub, .fmul, .fdiv => "(0 bits: Int) -> (1 x: Float(bits)) -> (1 y: Float(bits)) -> Float(bits)",
         .le, .lt => "(0 x: Int) -> (0 y: Int) -> Type",
