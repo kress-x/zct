@@ -467,6 +467,16 @@ const Instance = struct { function: u32, bindings: []const TypeBinding, call: us
 /// each takes longer than the last.
 const max_instances = 32;
 
+/// What the last of `bindings` for the parameter `name` binds it to.
+fn bindingIn(bindings: []const TypeBinding, name: []const u8, kind: @FieldType(TypeBinding, "kind")) ?Type {
+    var i = bindings.len;
+    while (i > 0) {
+        i -= 1;
+        if (bindings[i].kind == kind and std.mem.eql(u8, bindings[i].name, name)) return bindings[i].ty;
+    }
+    return null;
+}
+
 /// Whether the bindings `a` and `b` of one generic function's parameters
 /// bind them to the same types.
 fn sameBindings(a: []const TypeBinding, b: []const TypeBinding) bool {
@@ -651,7 +661,7 @@ const Table = struct {
         for (table.blocks) |block| {
             if (block.token != table.tree.firstToken(decl) or block.word != .ensures) continue;
             const text = block.text.?;
-            try post.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node } });
+            try post.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = std_unit } });
         }
         return .{ .post = post.items };
     }
@@ -1138,6 +1148,7 @@ const File = struct {
     /// other statement or ghost code.
     fn contract(f: File, arena: Allocator, node: Node.Index) Allocator.Error!Contract {
         const tree = f.tree;
+        const unit = f.foreign orelse f.index;
         const first = tree.firstToken(node);
         var pre: std.ArrayList(Expr) = .empty;
         var post: std.ArrayList(Ensures) = .empty;
@@ -1146,7 +1157,7 @@ const File = struct {
         for (f.blocks) |block| {
             if (block.token != first or block.word != .ensures) continue;
             const text = block.text orelse continue;
-            try post.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = f.foreign } });
+            try post.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = unit } });
         }
         if (tree.nodeTag(node) != .fn_decl) return .{ .post = post.items };
         const body = tree.nodeData(node).node_and_node[1];
@@ -1154,7 +1165,7 @@ const File = struct {
         for (tree.blockStatements(&buffer, body).?) |statement| {
             if (!try f.ghostAsserts(arena, tree.firstToken(statement), &pre, &ghost)) break;
             const cond = try f.assertCondition(tree, statement) orelse break;
-            try pre.append(arena, .{ .tree = tree, .base = 0, .node = cond, .unit = f.foreign });
+            try pre.append(arena, .{ .tree = tree, .base = 0, .node = cond, .unit = unit });
             try asserts.append(arena, statement);
         } else {
             _ = try f.ghostAsserts(arena, tree.lastToken(body), &pre, &ghost);
@@ -1174,7 +1185,7 @@ const File = struct {
                 var buffer: [2]Node.Index = undefined;
                 for (text.tree.blockStatements(&buffer, text.node).?) |statement| {
                     const cond = try f.assertCondition(text.tree, statement) orelse break :ok false;
-                    try pre.append(arena, .{ .tree = text.tree, .base = text.base, .node = cond, .unit = f.foreign });
+                    try pre.append(arena, .{ .tree = text.tree, .base = text.base, .node = cond, .unit = f.foreign orelse f.index });
                 }
                 break :ok true;
             } else false;
@@ -1295,13 +1306,16 @@ const Expr = struct {
     tree: Ast,
     base: usize,
     node: Node.Index,
-    /// The unit the expression is in, when it is another file than the
-    /// one being checked, as for the contract of an imported function.
-    /// Provisional name.
-    unit: ?u32 = null,
+    /// The unit whose file it is in, or `Table.std_unit`. Provisional name.
+    unit: u32,
+    /// In the contract of a callee, the types that the callee's generic
+    /// parameters stand for in the call. Provisional name.
+    bindings: []const TypeBinding = &.{},
 
     fn at(e: Expr, node: Node.Index) Expr {
-        return .{ .tree = e.tree, .base = e.base, .node = node, .unit = e.unit };
+        var part = e;
+        part.node = node;
+        return part;
     }
 
     fn offset(e: Expr, token: Ast.TokenIndex) usize {
@@ -1323,6 +1337,19 @@ const Contract = struct {
     asserts: []const Node.Index = &.{},
     /// The ghost blocks of the precondition, by index in the file's blocks.
     ghost: []const usize = &.{},
+
+    /// The contract of a callee, whose generic parameters stand for
+    /// `bindings`.
+    fn with(contract: Contract, arena: Allocator, bindings: []const TypeBinding) Allocator.Error!Contract {
+        var c = contract;
+        const pre = try arena.dupe(Expr, contract.pre);
+        for (pre) |*e| e.bindings = bindings;
+        const post = try arena.dupe(Ensures, contract.post);
+        for (post) |*e| e.expr.bindings = bindings;
+        c.pre = pre;
+        c.post = post;
+        return c;
+    }
 };
 
 /// An `ensures |capture| expr` line. Provisional name.
@@ -2051,6 +2078,10 @@ const Local = struct {
     known: ?bool = null,
 };
 
+/// An integer constant that the function sees, and its declaration in the
+/// file. Provisional name.
+const NamedConstant = struct { name: []const u8, decl: Node.Index, value: Value };
+
 /// The value at `path` in a local, such as `.opt` or `.u.a`: an optional
 /// field known to hold a payload, or the payload of a union's variant
 /// known to be active. Provisional name.
@@ -2074,6 +2105,8 @@ const Narrowing = struct { place: ?Place, value: Value, variant: ?[]const u8 = n
 const Callee = struct {
     decl: Target.Function,
     key: []const TypeBinding,
+    /// What all of its generic and other parameters stand for.
+    bindings: []const TypeBinding,
     name: []const u8,
     /// The number of the function in the core, for the notes.
     k: Number,
@@ -2468,7 +2501,7 @@ const Translation = struct {
     /// Searched from the end.
     bindings: std.ArrayList(TypeBinding) = .empty,
     /// The integer constants of the function's container and of the file.
-    constants: std.ArrayList(Local) = .empty,
+    constants: std.ArrayList(NamedConstant) = .empty,
     /// What each hole claims, by hole number.
     obligations: std.ArrayList(Obligation) = .empty,
     /// The source of each `if` or `switch` that yields a value, by the
@@ -2595,7 +2628,7 @@ const Translation = struct {
                 try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: a second 'decreases'", .{});
                 return error.Unsupported;
             }
-            t.measure = .{ .tree = e.tree, .base = e.base, .node = e.node };
+            t.measure = .{ .tree = e.tree, .base = e.base, .node = e.node, .unit = t.file.index };
         }
         const m = t.measure orelse return;
         const a = try t.atom(m, t.params, t.depth());
@@ -2617,13 +2650,13 @@ const Translation = struct {
                 const init = decl.ast.init_node.unwrap() orelse continue;
                 if (try t.constant(init)) |x| {
                     const value = if (decl.ast.type_node.unwrap()) |type_node| x.as(try t.typeOf(type_node)) orelse continue else x;
-                    try t.constants.append(t.c.arena, .{ .name = name, .value = value.typed(), .mutable = false });
+                    try t.constants.append(t.c.arena, .{ .name = name, .decl = member, .value = value.typed() });
                     continue;
                 }
                 const ty = try t.typeOf(decl.ast.type_node.unwrap() orelse continue);
                 if (ty != .int) continue;
                 const x: Operand = .{ .level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int)) };
-                try t.constants.append(t.c.arena, .{ .name = name, .value = .{ .operand = x, .ty = ty }, .mutable = false });
+                try t.constants.append(t.c.arena, .{ .name = name, .decl = member, .value = .{ .operand = x, .ty = ty } });
                 _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.c.int(ty.int.min), try t.ref(x) }));
                 _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.ref(x), try t.c.int(ty.int.max) }));
             }
@@ -2753,15 +2786,35 @@ const Translation = struct {
     fn declaredAt(t: *Translation, token: Ast.TokenIndex) Allocator.Error!?Declared {
         const u = t.source.unit;
         if (u == Table.std_unit) return null;
-        const name = t.source.tree.tokenSlice(token);
-        const at = t.offset(token);
+        var d = t.declaredIn(u, t.source.tree.tokenSlice(token), t.offset(token)) orelse return null;
+        d.args = try t.outerTypes(t.containerAt(u, d.container));
+        return d;
+    }
+
+    /// The declaration that `name` refers to at the byte `at` of the file
+    /// of the unit `u`, without the types that type parameters stand for.
+    fn declaredIn(t: *Translation, u: u32, name: []const u8, at: usize) ?Declared {
         const tree = t.file.unitAt(u).tree;
         for (t.file.unitAt(u).containers) |container| {
             if (!encloses(tree, container.node, at)) continue;
             const decl = memberIn(tree, container.node, name) orelse continue;
-            return .{ .unit = u, .container = container.node, .decl = decl, .args = try t.outerTypes(container) };
+            return .{ .unit = u, .container = container.node, .decl = decl };
         }
         return null;
+    }
+
+    /// The members of the innermost container around the contract
+    /// expression `e`.
+    fn membersAround(t: *Translation, e: Expr) Allocator.Error![]const Node.Index {
+        if (e.unit == Table.std_unit) return &.{};
+        const home = t.file.unitAt(e.unit);
+        const at = e.offset(e.tree.firstToken(e.node));
+        var innermost: Node.Index = .root;
+        for (home.containers) |container| {
+            if (encloses(home.tree, container.node, at) and (innermost == .root or home.tree.firstToken(container.node) > home.tree.firstToken(innermost))) innermost = container.node;
+        }
+        var buffer: [2]Node.Index = undefined;
+        return t.c.arena.dupe(Node.Index, home.tree.fullContainerDecl(&buffer, innermost).?.ast.members);
     }
 
     /// The types that the type parameters of the functions around
@@ -3456,13 +3509,7 @@ const Translation = struct {
 
     /// The type that the generic parameter or parameter `name` stands for.
     fn binding(t: *Translation, name: []const u8, kind: @FieldType(TypeBinding, "kind")) ?Type {
-        var i = t.bindings.items.len;
-        while (i > 0) {
-            i -= 1;
-            const b = t.bindings.items[i];
-            if (b.kind == kind and std.mem.eql(u8, b.name, name)) return b.ty;
-        }
-        return null;
+        return bindingIn(t.bindings.items, name, kind);
     }
 
     fn typePointer(t: *Translation, ty: Type) Allocator.Error!*const Type {
@@ -3603,7 +3650,7 @@ const Translation = struct {
         const node = e.node;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.atom(e.at(tree.nodeData(node).node_and_token[0]), scope, at),
-            .identifier => if (try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope)) |v| switch (v.ty) {
+            .identifier => if (try t.lookupIn(e, tree.nodeMainToken(node), scope)) |v| switch (v.ty) {
                 .int, .comptime_int => return .{ .term = try t.refAt(v.operand, at) },
                 .float => |float| return .{ .term = try t.refAt(v.operand, at), .float = float.bits },
                 else => {},
@@ -3662,7 +3709,7 @@ const Translation = struct {
         switch (tree.nodeTag(e.node)) {
             .grouped_expression => return t.placeIn(e.at(tree.nodeData(e.node).node_and_token[0]), scope, at),
             .identifier => {
-                const v = try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(e.node)), scope) orelse return null;
+                const v = try t.lookupIn(e, tree.nodeMainToken(e.node), scope) orelse return null;
                 return .{ .term = try t.refAt(v.operand, at), .ty = v.ty };
             },
             .field_access => {
@@ -3723,7 +3770,7 @@ const Translation = struct {
             .grouped_expression => return t.constantIn(e.at(tree.nodeData(node).node_and_token[0]), scope),
             .number_literal, .char_literal => return literalValue(tree, node),
             .identifier => {
-                const v = try t.lookupIn(e, tree.tokenSlice(tree.nodeMainToken(node)), scope) orelse return null;
+                const v = try t.lookupIn(e, tree.nodeMainToken(node), scope) orelse return null;
                 return if (v.operand == .int) v.operand.int else null;
             },
             .negation => {
@@ -3750,34 +3797,35 @@ const Translation = struct {
                     .field_access => tree.nodeData(fn_expr).node_and_token[1],
                     else => return null,
                 };
-                // A contract of another unit names `std` as that file
-                // does, and sees no generic parameter of the caller.
-                const decl_file = if (e.unit) |u| t.file.view(u) else t.file;
-                const container = if (e.unit != null) &.{} else t.container;
-                const decl = try decl_file.stdFunction(t.c.arena, tree, token, container) orelse return null;
+                // A contract names `std` as its own file does.
+                const own = e.unit == t.file.index or e.unit == Table.std_unit;
+                const decl_file = if (own) t.file else t.file.view(e.unit);
+                const decl = try decl_file.stdFunction(t.c.arena, tree, token, try t.membersAround(e)) orelse return null;
                 if (!t.file.table.evaluated(decl) or full.ast.params.len != 1) return null;
                 const arg = full.ast.params[0];
                 if (tree.nodeTag(arg) != .identifier) return null;
                 const name = tree.tokenSlice(tree.nodeMainToken(arg));
-                const bound = if (e.unit == null) t.binding(name, .type) else null;
-                const ty = bound orelse Type{ .int = Int.named(name) orelse return null };
+                const ty = bindingIn(e.bindings, name, .type) orelse t.binding(name, .type) orelse Type{ .int = Int.named(name) orelse return null };
                 return if (ty == .int) t.file.table.bound(decl, ty.int) else null;
             },
             else => return null,
         }
     }
 
-    /// The value that `name` names in the contract expression `e`: one of
-    /// `scope`, latest first, or a constant of `e`'s file.
-    fn lookupIn(t: *Translation, e: Expr, name: []const u8, scope: []const Local) Allocator.Error!?Value {
+    /// The value that the name `token` of the contract expression `e`
+    /// names: one of `scope`, latest first, or a constant that `e` sees where it
+    /// stands.
+    fn lookupIn(t: *Translation, e: Expr, token: Ast.TokenIndex, scope: []const Local) Allocator.Error!?Value {
+        const name = e.tree.tokenSlice(token);
         var i = scope.len;
         while (i > 0) {
             i -= 1;
             if (std.mem.eql(u8, scope[i].name, name)) return scope[i].value;
         }
-        const u = e.unit orelse return t.findConstant(name);
-        const decl = memberIn(t.file.unitAt(u).tree, .root, name) orelse return null;
-        const x = try t.constantAt(.{ .unit = u, .container = .root, .decl = decl }) orelse return null;
+        if (e.unit == Table.std_unit) return null;
+        const d = t.declaredIn(e.unit, name, e.offset(token)) orelse return null;
+        if (e.unit == t.file.index) for (t.constants.items) |c| if (c.decl == d.decl) return c.value;
+        const x = try t.constantAt(d) orelse return null;
         return x.typed();
     }
 
@@ -4572,7 +4620,7 @@ const Translation = struct {
             const at = wordOffset(t.file.tree.source, block.start);
             // A malformed block keeps the function from being translated.
             const e = block.text orelse continue;
-            const expr: Expr = .{ .tree = e.tree, .base = e.base, .node = e.node };
+            const expr: Expr = .{ .tree = e.tree, .base = e.base, .node = e.node, .unit = t.file.index };
             switch (word) {
                 .invariant => try invariants.append(t.c.arena, .{ .capture = block.capture, .expr = expr }),
                 .decreases => {
@@ -7823,7 +7871,7 @@ const Translation = struct {
             // Each condition is the argument of `assert(`, two tokens
             // before it.
             o.origin = e.offset(e.tree.firstToken(e.node) - 2);
-            o.origin_unit = e.unit;
+            o.origin_unit = t.file.unitOf(e.unit);
             o.callee = f.name;
             _ = try t.bind(.let, .zero, "_", try t.c.ann(h, goal));
         }
@@ -7962,7 +8010,7 @@ const Translation = struct {
             try t.file.table.contract(t.c.arena, f.decl)
         else switch (status) {
             .checked, .trusted => contract: {
-                const c = try t.stated(first, name, scope.items, try decl_file.contract(t.c.arena, f.decl), &unstated);
+                const c = try t.stated(first, name, scope.items, try (try decl_file.contract(t.c.arena, f.decl)).with(t.c.arena, own.items), &unstated);
                 break :contract if (held) c else .{ .pre = c.pre };
             },
             .unchecked, .malformed => .{},
@@ -7982,6 +8030,7 @@ const Translation = struct {
         callee_.* = .{
             .decl = f,
             .key = key.items,
+            .bindings = own.items,
             .name = name,
             .k = t.newVersion(),
             .names = names.items,
@@ -8396,7 +8445,7 @@ const Translation = struct {
             if (t.source.tree.nodeTag(t.source.tree.fullCall(&buffer, node).?.ast.fn_expr) == .identifier) return;
             return t.file.unmeasured(t.offset(t.source.tree.firstToken(node)), g);
         };
-        const gm: Expr = .{ .tree = block.tree, .base = block.base, .node = block.node };
+        const gm: Expr = .{ .tree = block.tree, .base = block.base, .node = block.node, .unit = t.file.index, .bindings = f.bindings };
         const quiet = t.quiet;
         t.quiet = true;
         const probe = t.atom(gm, scope, t.depth());
