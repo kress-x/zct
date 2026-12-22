@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const Core = core.Core;
+const Number = core.Number;
 const Term = core.Term;
 
 pub const Error = Allocator.Error || error{
@@ -242,7 +243,7 @@ const Parser = struct {
     }
 
     /// A decimal literal, with an optional `-`, if the text continues with one.
-    fn integer(p: *Parser) Error!?i128 {
+    fn integer(p: *Parser) Error!?Number {
         p.skipSpace();
         const start = p.pos;
         if (p.pos < p.src.len and p.src[p.pos] == '-') p.pos += 1;
@@ -251,7 +252,7 @@ const Parser = struct {
             return null;
         }
         while (p.pos < p.src.len and std.ascii.isDigit(p.src[p.pos])) p.pos += 1;
-        return std.fmt.parseInt(i128, p.src[start..p.pos], 10) catch error.SyntaxError;
+        return std.fmt.parseInt(Number, p.src[start..p.pos], 10) catch error.SyntaxError;
     }
 
     /// A term under one more binder, named `name`.

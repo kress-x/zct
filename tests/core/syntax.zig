@@ -95,8 +95,8 @@ test "a binder is primed when its name is a sort or a built-in" {
     try std.testing.expectEqualStrings("|Int'| Int', |Type'| Type', |x| Int", out.written());
 }
 
-test "a literal past i128 or a subset without a bar is a syntax error" {
-    try expectParseError("170141183460469231731687303715884105728", error.SyntaxError);
+test "a literal past `Number` or a subset without a bar is a syntax error" {
+    try expectParseError("57896044618658097711785492504343953926634992332820282019728792003956564819968", error.SyntaxError);
     try expectParseError("{x: Int le(0, x)}", error.SyntaxError);
 }
 

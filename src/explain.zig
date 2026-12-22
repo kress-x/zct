@@ -21,6 +21,7 @@ const Writer = std.Io.Writer;
 const core = @import("core.zig");
 const normalize = @import("normalize.zig");
 const Core = core.Core;
+const Number = core.Number;
 const Term = core.Term;
 const Value = normalize.Value;
 
@@ -38,22 +39,22 @@ pub const Names = struct {
     /// The name of the `const` a call is bound to, by the call's number.
     calls: *const std.AutoHashMapUnmanaged(u32, []const u8),
     /// The name of the local whose address `addr(T, k)` is, by `k`.
-    addresses: *const std.AutoHashMapUnmanaged(i128, []const u8),
+    addresses: *const std.AutoHashMapUnmanaged(Number, []const u8),
     /// For each binder, by level, the memory version it comes after, when
     /// it stands for memory at a loop's head. With the versions themselves,
     /// which grow as the translation makes them, it orders reads of memory.
-    stamps: []const ?i128 = &.{},
+    stamps: []const ?Number = &.{},
     /// The newest version of memory that each place is read in, by the
     /// place's text, as `newest` gives it: a read of an older version
     /// prints with " (earlier)", so that two reads of one place differ.
-    newest: ?*const std.StringHashMapUnmanaged(i128) = null,
+    newest: ?*const std.StringHashMapUnmanaged(Number) = null,
 };
 
 /// The newest version of memory that each place is read in, by the
 /// place's text, among the facts `props` and the values `atoms`, for
 /// `Names.newest`. Allocated from `arena`.
-pub fn newest(c: *Core, arena: Allocator, depth: u32, names: Names, props: []const *const Value, atoms: []const *const Value) Allocator.Error!std.StringHashMapUnmanaged(i128) {
-    var record: std.StringHashMapUnmanaged(i128) = .empty;
+pub fn newest(c: *Core, arena: Allocator, depth: u32, names: Names, props: []const *const Value, atoms: []const *const Value) Allocator.Error!std.StringHashMapUnmanaged(Number) {
+    var record: std.StringHashMapUnmanaged(Number) = .empty;
     var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names, .record = &record };
     p.names.newest = null;
     for (props) |v| _ = try p.render(try p.prop(v, true), false);
@@ -109,7 +110,7 @@ const Printer = struct {
     arena: Allocator,
     names: Names,
     /// Where `newest` notes the version of each read it prints.
-    record: ?*std.StringHashMapUnmanaged(i128) = null,
+    record: ?*std.StringHashMapUnmanaged(Number) = null,
 
     /// What the type `ty` says, or its negation when `positive` is false.
     fn prop(p: *Printer, ty: *const Value, positive: bool) Allocator.Error!Prop {
@@ -307,7 +308,7 @@ const Printer = struct {
     }
 
     /// The version that the memory `m` is or comes after, if known.
-    fn stamp(p: *const Printer, m: *const Value) ?i128 {
+    fn stamp(p: *const Printer, m: *const Value) ?Number {
         switch (m.*) {
             .int => |n| return n,
             .neutral => |n| switch (n.head) {
@@ -429,7 +430,7 @@ fn expectFacts(levels: []const []const u8, arity: []const ?u32, terms: []const *
     for (terms) |t| try values.append(arena.allocator(), try normalize.eval(&c, env, try t(&c)));
     const joins: std.AutoHashMapUnmanaged(Term, []const u8) = .empty;
     const calls: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-    const addresses: std.AutoHashMapUnmanaged(i128, []const u8) = .empty;
+    const addresses: std.AutoHashMapUnmanaged(Number, []const u8) = .empty;
     const names: Names = .{ .levels = levels, .arity = arity, .joins = &joins, .calls = &calls, .addresses = &addresses };
     const got = try facts(&c, arena.allocator(), @intCast(levels.len), names, values.items);
     try std.testing.expectEqual(expected.len, got.len);

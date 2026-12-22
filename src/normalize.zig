@@ -23,11 +23,12 @@ const core = @import("core.zig");
 const syntax = @import("syntax.zig");
 const timing = @import("timing.zig");
 const Core = core.Core;
+const Number = core.Number;
 const Term = core.Term;
 
 pub const Value = union(enum) {
     sort: core.Sort,
-    int: i128,
+    int: Number,
     pi: struct { multiplicity: core.Multiplicity, name: []const u8, domain: *const Value, codomain: Closure },
     lambda: struct { name: []const u8, body: Closure },
     /// A recursive definition not yet applied; `term` is its `rec` node.
@@ -191,11 +192,11 @@ fn reduce(c: *Core, b: core.Builtin, spine: Spine) Allocator.Error!?*const Value
             if (args[0].* != .int or args[1].* != .int) return null;
             const x = args[0].int;
             const y = args[1].int;
-            // A result past i128 stays unreduced: still an Int, just not a known one.
+            // A result past Number stays unreduced: still an Int, just not a known one.
             const result = switch (b) {
-                .add => std.math.add(i128, x, y),
-                .sub => std.math.sub(i128, x, y),
-                .mul => std.math.mul(i128, x, y),
+                .add => std.math.add(Number, x, y),
+                .sub => std.math.sub(Number, x, y),
+                .mul => std.math.mul(Number, x, y),
                 else => unreachable,
             } catch return null;
             return try make(c, .{ .int = result });

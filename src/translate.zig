@@ -86,6 +86,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const core = @import("core.zig");
 const Core = core.Core;
+const Number = core.Number;
 const Term = core.Term;
 const Multiplicity = core.Multiplicity;
 const arith = @import("arith.zig");
@@ -527,7 +528,7 @@ const Table = struct {
 
     /// The value of a call of `decl`, a function that zct evaluates, for
     /// the integer type `int`: its largest or its smallest value.
-    fn bound(table: Table, decl: Node.Index, int: Int) i128 {
+    fn bound(table: Table, decl: Node.Index, int: Int) Number {
         var buffer: [1]Node.Index = undefined;
         const name = table.tree.tokenSlice(table.tree.fullFnProto(&buffer, decl).?.name_token.?);
         return if (std.mem.eql(u8, name, "maxInt")) int.max else int.min;
@@ -1308,11 +1309,12 @@ fn substitute(arena: Allocator, e: Expr, names: []const []const u8, texts: []con
 }
 
 /// The integer literal `node`: a number, a char, or a negated one.
-fn literalValue(tree: Ast, node: Node.Index) ?i128 {
+fn literalValue(tree: Ast, node: Node.Index) ?Number {
     const slice = tree.tokenSlice(tree.nodeMainToken(node));
     return switch (tree.nodeTag(node)) {
         .number_literal => switch (std.zig.parseNumberLiteral(slice)) {
             .int => |n| n,
+            .big_int => std.fmt.parseInt(Number, slice, 0) catch null,
             else => null,
         },
         .char_literal => switch (std.zig.parseCharLiteral(slice)) {
@@ -1331,26 +1333,29 @@ fn wordOffset(text: []const u8, start: usize) usize {
     return i;
 }
 
+/// The width of the widest integer types zct reads.
+const max_bits = 128;
+
 /// A Zig integer type, as the range of its values.
 const Int = struct {
     /// As the source spells it, such as `u32` or `usize`.
     name: []const u8,
-    min: i128,
-    max: i128,
+    min: Number,
+    max: Number,
 
-    /// The integer type called `name`, if it has at most 64 bits. `usize`
+    /// The integer type called `name`, if it has at most 128 bits. `usize`
     /// and `isize` have 64.
     fn named(name: []const u8) ?Int {
         if (std.mem.eql(u8, name, "usize")) return .bits(name, false, 64);
         if (std.mem.eql(u8, name, "isize")) return .bits(name, true, 64);
         if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return null;
-        const n = std.fmt.parseInt(u7, name[1..], 10) catch return null;
-        if (n == 0 or n > 64 or name[1] == '0') return null;
+        const n = std.fmt.parseInt(u8, name[1..], 10) catch return null;
+        if (n == 0 or n > max_bits or name[1] == '0') return null;
         return .bits(name, name[0] == 'i', n);
     }
 
-    fn bits(name: []const u8, signed: bool, n: u7) Int {
-        const one: i128 = 1;
+    fn bits(name: []const u8, signed: bool, n: u8) Int {
+        const one: Number = 1;
         return if (signed)
             .{ .name = name, .min = -(one << (n - 1)), .max = (one << (n - 1)) - 1 }
         else
@@ -1358,8 +1363,8 @@ const Int = struct {
     }
 
     /// The number of bits of `int`.
-    fn width(int: Int) u7 {
-        const magnitude: u7 = @intCast(128 - @clz(int.max));
+    fn width(int: Int) u8 {
+        const magnitude: u8 = @intCast(@bitSizeOf(Number) - @clz(int.max));
         return if (int.min < 0) magnitude + 1 else magnitude;
     }
 
@@ -1373,12 +1378,12 @@ const usize_type: Int = .bits("usize", false, 64);
 
 /// The smallest integer type that holds every value from `low` to `high`,
 /// as Zig's `std.math.IntFittingRange` gives it, if zct supports it: not
-/// `u0` and at most 64 bits.
-fn fittingRange(arena: Allocator, low: i128, high: i128) Allocator.Error!?Int {
+/// `u0` and at most 128 bits.
+fn fittingRange(arena: Allocator, low: Number, high: Number) Allocator.Error!?Int {
     const signed = low < 0;
     const magnitude = if (signed) @max(-low - 1, high) else high;
-    const n = @as(u8, 128 - @clz(magnitude)) + @intFromBool(signed);
-    if (n == 0 or n > 64) return null;
+    const n = @bitSizeOf(Number) - @as(u16, @clz(magnitude)) + @intFromBool(signed);
+    if (n == 0 or n > max_bits) return null;
     const name = try std.fmt.allocPrint(arena, "{c}{d}", .{ @as(u8, if (signed) 'i' else 'u'), n });
     return .bits(name, signed, @intCast(n));
 }
@@ -1592,11 +1597,11 @@ const MemoryPlace = union(enum) {
 /// of a call: the number `k` of `addr(T, k)`, the local's address, the type
 /// of what the argument points at, and whether the callee may write through
 /// it.
-const Address = struct { local: usize, k: i128, child: Type, mutable: bool };
+const Address = struct { local: usize, k: Number, child: Type, mutable: bool };
 
 /// A value the body computes: a literal, or the binder that holds it, by
 /// de Bruijn level, so that it can be named at any depth.
-const Operand = union(enum) { int: i128, boolean: bool, level: u32 };
+const Operand = union(enum) { int: Number, boolean: bool, level: u32 };
 
 const Value = struct {
     operand: Operand,
@@ -1638,7 +1643,7 @@ const Binder = struct {
     term: Term,
     /// For a parameter that stands for memory at a loop's head, the version
     /// of memory it comes after, which orders reads in the notes.
-    stamp: ?i128 = null,
+    stamp: ?Number = null,
 };
 
 /// What a hole claims and where, for its error.
@@ -1674,7 +1679,7 @@ const Obligation = struct {
     /// the time `finish` reports.
     names: ?[]const []const u8 = null,
     /// The stamps of the same binders.
-    stamps: ?[]const ?i128 = null,
+    stamps: ?[]const ?Number = null,
     /// Whether the obligation is inside a loop.
     in_loop: bool = false,
 };
@@ -1697,7 +1702,7 @@ const Local = struct {
     /// of `addr(T, k)`: the callee may have kept the pointer, so a write to
     /// memory may change the local, and a write to the local may change
     /// what memory holds. Provisional name.
-    address: ?i128 = null,
+    address: ?Number = null,
     /// Whether Zig knows its value at compile time, as `comptimeKnown`
     /// tells: a parameter or `var` is known only at run time, and a `const`
     /// as its value is. Null when zct cannot tell, such as for a capture.
@@ -1771,7 +1776,7 @@ const Receiver = struct { node: Node.Index, ty: Type, value: ?Value = null };
 
 /// A local whose address an arm of a join took: its name, the address's
 /// number, and whether the arm may have changed it. Provisional name.
-const Escape = struct { local: usize, name: []const u8, k: i128 };
+const Escape = struct { local: usize, name: []const u8, k: Number };
 
 /// A call's callee, and its arguments: as the callee's parameters, as the
 /// source spells them, and the locals whose addresses they are.
@@ -2007,10 +2012,10 @@ const Translation = struct {
     call_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     /// The name of the local whose address `addr(T, k)` is, by `k`, for
     /// the notes.
-    addresses: std.AutoHashMapUnmanaged(i128, []const u8) = .empty,
+    addresses: std.AutoHashMapUnmanaged(Number, []const u8) = .empty,
     /// The next number for a memory version or an address: each is used
     /// once. Provisional name.
-    fresh: i128 = 0,
+    fresh: Number = 0,
     /// How many arms of an `if` or `switch` that yields a value, or of an
     /// `orelse`, `catch`, `and` or `or`, the code being translated is in:
     /// what an arm changes in its locals is lost at the join.
@@ -2645,7 +2650,7 @@ const Translation = struct {
 
     /// The value of the integer literal `node`, or of the constant it
     /// names, if that is one.
-    fn constantInteger(t: *Translation, node: Node.Index) Allocator.Error!?i128 {
+    fn constantInteger(t: *Translation, node: Node.Index) Allocator.Error!?Number {
         const tree = t.source.tree;
         if (tree.nodeTag(node) != .identifier) return literalValue(tree, node);
         const d = try t.declaredAt(tree.nodeMainToken(node)) orelse return null;
@@ -3093,7 +3098,7 @@ const Translation = struct {
     /// function zct evaluates, such as `std.math.maxInt(u32)`, joined by
     /// `+`, `-`, `*`, and `/` on numbers that are not negative, as Zig
     /// allows on `comptime_int`.
-    fn constantIn(t: *Translation, e: Expr, scope: []const Local) Error!?i128 {
+    fn constantIn(t: *Translation, e: Expr, scope: []const Local) Error!?Number {
         const tree = e.tree;
         const node = e.node;
         switch (tree.nodeTag(node)) {
@@ -3112,9 +3117,9 @@ const Translation = struct {
                 const a = try t.constantIn(e.at(lhs), scope) orelse return null;
                 const b = try t.constantIn(e.at(rhs), scope) orelse return null;
                 return switch (tag) {
-                    .add => std.math.add(i128, a, b) catch null,
-                    .sub => std.math.sub(i128, a, b) catch null,
-                    .mul => std.math.mul(i128, a, b) catch null,
+                    .add => std.math.add(Number, a, b) catch null,
+                    .sub => std.math.sub(Number, a, b) catch null,
+                    .mul => std.math.mul(Number, a, b) catch null,
                     else => if (a >= 0 and b > 0) @divTrunc(a, b) else null,
                 };
             },
@@ -5225,12 +5230,13 @@ const Translation = struct {
     }
 
     /// The integer literal `node`: a number, a char, or a negated one.
-    fn literalInt(t: *Translation, node: Node.Index) Error!i128 {
+    fn literalInt(t: *Translation, node: Node.Index) Error!Number {
         const tree = t.source.tree;
         const slice = tree.tokenSlice(tree.nodeMainToken(node));
         switch (tree.nodeTag(node)) {
             .number_literal => switch (std.zig.parseNumberLiteral(slice)) {
                 .int => |n| return n,
+                .big_int => if (std.fmt.parseInt(Number, slice, 0)) |n| return n else |_| {},
                 else => {},
             },
             .char_literal => switch (std.zig.parseCharLiteral(slice)) {
@@ -5584,7 +5590,7 @@ const Translation = struct {
     /// function of the std table that zct evaluates, as Zig does at compile
     /// time, such as `std.math.maxInt(u8)`, in code of the tree of
     /// `source`.
-    fn evaluated(t: *Translation, node: Node.Index) Error!?i128 {
+    fn evaluated(t: *Translation, node: Node.Index) Error!?Number {
         const tree = t.source.tree;
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, node).?;
@@ -6129,7 +6135,7 @@ const Translation = struct {
     /// Forgets what the local `index` holds but for its type: it is
     /// `load(T, addr(T, k), v)` with a new version `v`, which no fact
     /// mentions. Provisional name.
-    fn forget(t: *Translation, index: usize, k: i128) Allocator.Error!void {
+    fn forget(t: *Translation, index: usize, k: Number) Allocator.Error!void {
         const child = t.locals.items[index].value.ty;
         const p = try t.call(.addr, &.{ try t.refined(child), try t.c.int(k) });
         const v = try t.unpack(try t.call(.load, &.{ try t.refined(child), p, try t.c.int(t.newVersion()) }), child);
@@ -6401,13 +6407,13 @@ const Translation = struct {
         const main = tree.nodeMainToken(node);
         const name = tree.tokenSlice(main);
         const max = std.mem.eql(u8, name, "@max");
-        var low: i128 = 0;
-        var high: i128 = 0;
+        var low: Number = 0;
+        var high: Number = 0;
         var all_comptime = true;
         var result: Operand = undefined;
         for (params, 0..) |param, i| {
             const v = try t.expression(param);
-            const range: [2]i128 = switch (v.ty) {
+            const range: [2]Number = switch (v.ty) {
                 .comptime_int => if (v.operand == .int) .{ v.operand.int, v.operand.int } else return t.unsupported(param),
                 .int => |int| range: {
                     const known = try t.comptimeKnown(param) orelse
@@ -6560,7 +6566,7 @@ const Translation = struct {
         const main = tree.nodeMainToken(node);
         const b = try t.expression(rhs);
         if ((a.ty != .int and a.ty != .comptime_int) or (b.ty != .int and b.ty != .comptime_int)) return t.mismatch(node, a.ty, b.ty);
-        const amount: ?u7 = if (b.operand == .int and b.operand.int >= 0 and b.operand.int <= 64) @intCast(b.operand.int) else null;
+        const amount: ?u8 = if (b.operand == .int and b.operand.int >= 0 and b.operand.int <= max_bits) @intCast(b.operand.int) else null;
         const int = switch (a.ty) {
             .int => |int| int,
             else => {
@@ -6575,8 +6581,8 @@ const Translation = struct {
     }
 
     /// `a` shifted by the literal `n`, as a value of `ty`.
-    fn shiftBy(t: *Translation, node: Node.Index, op: Op, a: Value, n: u7, ty: Type) Allocator.Error!Value {
-        const power = @as(i128, 1) << n;
+    fn shiftBy(t: *Translation, node: Node.Index, op: Op, a: Value, n: u8, ty: Type) Allocator.Error!Value {
+        const power = @as(Number, 1) << n;
         if (op == .shr) {
             const q = try t.hole(node, "{d} > 0", .{power}, "internal");
             return .{ .operand = try t.quotient(.floorDiv, a.operand, .{ .int = power }, &.{q}), .ty = ty };
@@ -6683,7 +6689,7 @@ const Translation = struct {
     }
 
     /// A number that is used once, as a memory version or an address.
-    fn newVersion(t: *Translation) i128 {
+    fn newVersion(t: *Translation) Number {
         defer t.fresh += 1;
         return t.fresh;
     }
@@ -6987,7 +6993,7 @@ const Translation = struct {
     fn holeAtOffset(t: *Translation, at: usize, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
         std.debug.assert(t.obligations.items.len == t.c.holes);
         const names = try t.c.arena.alloc([]const u8, t.binders.items.len);
-        const stamps = try t.c.arena.alloc(?i128, t.binders.items.len);
+        const stamps = try t.c.arena.alloc(?Number, t.binders.items.len);
         for (t.binders.items, names, stamps) |b, *name, *s| {
             name.* = b.name;
             s.* = b.stamp;

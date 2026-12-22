@@ -57,7 +57,7 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 
 - [x] 4.14 Give each struct, enum and union a type of its own in the core, read only when code looks inside it, so that containers of other files, dotted names such as `core.Value`, `@This()`, files used as structs and containers that contain themselves work, and make a type zct cannot read opaque instead of an error; verify cases for each, and that memory reached through an opaque type is forgotten (20 of 498 functions have no error, from 0 of 476)
 - [x] 4.15 Translate method calls on the containers of the checked files, `x.f(...)`, `T.f(...)` and `a.b.f(...)`, with Zig's rules for the receiver; verify a contract used through a method and a method that writes through its receiver (70 of 515 functions have no error, some of them with calls among the 178 unchecked ones; a call of a function zct has no declaration or contract for became an unchecked call here, not in 4.17)
-- [ ] 4.16 Support integers of up to 128 bits; verify overflow and range cases for `i128`, `u128` and `u65`
+- [x] 4.16 Support integers of up to 128 bits; verify overflow and range cases for `i128`, `u128` and `u65` (still 70 of 515: the few functions with wide integers have other errors)
 - [ ] 4.17 Read the standard library's own source for the types and signatures the table lacks, or record why not; verify a call of a function outside the table counts as an unchecked call
 - [ ] 4.18 Translate the constructs that stop the most functions of `src/`, by the count measured after 4.17, listing each here as it lands
 - [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget

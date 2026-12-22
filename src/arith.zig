@@ -24,7 +24,7 @@
 //! facts, take part. A goal with no atoms, such as `Empty` on a path that
 //! must be impossible, holds only when the facts contradict each other, so
 //! each group of facts connected through their atoms is tried alone. When the cases or the constraints of a case outgrow
-//! their limit, or a coefficient outgrows `i128`, the procedure gives up,
+//! their limit, or a coefficient outgrows `Number`, the procedure gives up,
 //! which is an error, never a proof.
 //!
 //! When a case has a solution, going back through its elimination steps
@@ -39,6 +39,7 @@ const normalize = @import("normalize.zig");
 const check = @import("check.zig");
 const timing = @import("timing.zig");
 const Core = core.Core;
+const Number = core.Number;
 const Value = normalize.Value;
 
 /// Provisional name.
@@ -69,7 +70,7 @@ pub const Unproven = struct {
 
 /// A value for an atom that the facts or the goal read. Products are left
 /// out, since their factors give their values. Provisional name.
-pub const Assignment = struct { atom: *const Value, value: i128 };
+pub const Assignment = struct { atom: *const Value, value: Number };
 
 pub const Error = Allocator.Error || error{
     /// The procedure stopped at a limit before it could decide. Provisional
@@ -250,8 +251,8 @@ fn unproven(c: *Core, facts: []const *const Value, taken: []const bool, values: 
 }
 
 /// `coefs` times their atoms, summed, `<= bound`.
-const Leaf = struct { coefs: []const Coef, bound: i128 };
-const Coef = struct { atom: u32, value: i128 };
+const Leaf = struct { coefs: []const Coef, bound: Number };
+const Coef = struct { atom: u32, value: Number };
 
 /// In negation normal form: negations are pushed into the leaves.
 const Formula = union(enum) {
@@ -265,11 +266,11 @@ const Formula = union(enum) {
 /// A linear `Int` term: `coefs` times their atoms, summed, plus `constant`.
 const Linear = struct {
     coefs: std.ArrayList(Coef) = .empty,
-    constant: i128 = 0,
+    constant: Number = 0,
 };
 
 /// A leaf with one coefficient per column.
-const Row = struct { coefs: []i128, bound: i128 };
+const Row = struct { coefs: []Number, bound: Number };
 
 /// One elimination step: the rows before it, and the column it eliminated.
 const Step = struct { rows: []const Row, column: usize };
@@ -312,7 +313,7 @@ const Prover = struct {
     }
 
     /// `a + offset <= b`, or its negation `b + 1 - offset <= a`.
-    fn compare(p: *Prover, a: *const Value, b: *const Value, offset: i128, positive: bool) Error!Formula {
+    fn compare(p: *Prover, a: *const Value, b: *const Value, offset: Number, positive: bool) Error!Formula {
         if (!positive) return p.compare(b, a, 1 - offset, true);
         var sum: Linear = .{};
         try p.linear(&sum, a, 1);
@@ -321,7 +322,7 @@ const Prover = struct {
     }
 
     /// Adds `k` times the `Int` value `v` to `sum`.
-    fn linear(p: *Prover, sum: *Linear, v: *const Value, k: i128) Error!void {
+    fn linear(p: *Prover, sum: *Linear, v: *const Value, k: Number) Error!void {
         if (v.* == .int) {
             sum.constant = try add(sum.constant, try mul(k, v.int));
             return;
@@ -439,7 +440,7 @@ const Prover = struct {
     fn refute(p: *Prover, leaves: []const Leaf, column: []const u32, columns: u32, limit: usize, steps: *std.ArrayList(Step)) Error!bool {
         var rows: std.ArrayList(Row) = .empty;
         for (leaves) |leaf| {
-            const coefs = try p.arena.alloc(i128, columns);
+            const coefs = try p.arena.alloc(Number, columns);
             @memset(coefs, 0);
             for (leaf.coefs) |cf| coefs[column[cf.atom]] = cf.value;
             if (!try keep(p.arena, &rows, .{ .coefs = coefs, .bound = leaf.bound })) return true;
@@ -503,14 +504,14 @@ const Evaluation = struct {
     p: *Prover,
     related: []const bool,
     column: []const u32,
-    values: []const i128,
+    values: []const Number,
     /// The free atoms read so far, by index, each once.
     read: std.ArrayList(u32) = .empty,
 
     fn holds(e: *Evaluation, f: Formula) Error!bool {
         switch (f) {
             .leaf => |l| {
-                var sum: i128 = 0;
+                var sum: Number = 0;
                 for (l.coefs) |cf| sum = try add(sum, try mul(cf.value, try e.term(e.p.atoms.items[cf.atom])));
                 return sum <= l.bound;
             },
@@ -525,7 +526,7 @@ const Evaluation = struct {
         }
     }
 
-    fn term(e: *Evaluation, v: *const Value) Error!i128 {
+    fn term(e: *Evaluation, v: *const Value) Error!Number {
         if (v.* == .int) return v.int;
         if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
@@ -537,7 +538,7 @@ const Evaluation = struct {
 
     /// The value of free atom `i`: its column's, or 0 when it has none,
     /// as for an atom met only inside a product.
-    fn free(e: *const Evaluation, i: u32) i128 {
+    fn free(e: *const Evaluation, i: u32) Number {
         return if (i < e.related.len and e.related[i]) e.values[e.column[i]] else 0;
     }
 };
@@ -546,16 +547,16 @@ const Evaluation = struct {
 /// by going back from the last step: each eliminated column takes the value
 /// nearest 0 between the bounds its rows give it, and any other column 0.
 /// Null when a column has no integer between its bounds, or a number
-/// outgrows `i128`.
-fn backSubstitute(arena: Allocator, steps: []const Step, columns: u32) Allocator.Error!?[]i128 {
-    const values = try arena.alloc(i128, columns);
+/// outgrows `Number`.
+fn backSubstitute(arena: Allocator, steps: []const Step, columns: u32) Allocator.Error!?[]Number {
+    const values = try arena.alloc(Number, columns);
     @memset(values, 0);
     var i = steps.len;
     while (i > 0) {
         i -= 1;
         const j = steps[i].column;
-        var lo: i128 = std.math.minInt(i128);
-        var hi: i128 = std.math.maxInt(i128);
+        var lo: Number = std.math.minInt(Number);
+        var hi: Number = std.math.maxInt(Number);
         for (steps[i].rows) |r| {
             const c = r.coefs[j];
             if (c == 0) continue;
@@ -564,9 +565,9 @@ fn backSubstitute(arena: Allocator, steps: []const Step, columns: u32) Allocator
             var rest = r.bound;
             for (r.coefs, values) |k, v| rest = sub(rest, mul(k, v) catch return null) catch return null;
             if (c > 0) {
-                hi = @min(hi, std.math.divFloor(i128, rest, c) catch return null);
+                hi = @min(hi, std.math.divFloor(Number, rest, c) catch return null);
             } else {
-                lo = @max(lo, std.math.divCeil(i128, rest, c) catch return null);
+                lo = @max(lo, std.math.divCeil(Number, rest, c) catch return null);
             }
         }
         if (lo > hi) return null;
@@ -647,16 +648,16 @@ fn count(f: Formula, cap: usize) usize {
 /// coefficients. A row without atoms is left out: false when it has no
 /// solution.
 fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
-    var g: u128 = 0;
+    var g: u256 = 0;
     for (row.coefs) |x| g = gcd(g, @abs(x));
     if (g == 0) return row.bound >= 0;
     var kept = row;
     if (g > 1) {
-        const d = std.math.cast(i128, g) orelse return error.GaveUp;
+        const d = std.math.cast(Number, g) orelse return error.GaveUp;
         for (kept.coefs) |*x| x.* = @divExact(x.*, d);
         kept.bound = @divFloor(kept.bound, d);
     }
-    for (rows.items) |*r| if (std.mem.eql(i128, r.coefs, kept.coefs)) {
+    for (rows.items) |*r| if (std.mem.eql(Number, r.coefs, kept.coefs)) {
         r.bound = @min(r.bound, kept.bound);
         return true;
     };
@@ -669,16 +670,16 @@ fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
 fn combine(arena: Allocator, up: Row, down: Row, j: usize) Error!Row {
     const a = up.coefs[j];
     const b = try sub(0, down.coefs[j]);
-    // Both are positive i128 values, so their common factor is one too.
-    const g: i128 = @intCast(gcd(@abs(a), @abs(b)));
+    // Both are positive numbers, so their common factor is one too.
+    const g: Number = @intCast(gcd(@abs(a), @abs(b)));
     const scale_up = @divExact(b, g);
     const scale_down = @divExact(a, g);
-    const coefs = try arena.alloc(i128, up.coefs.len);
+    const coefs = try arena.alloc(Number, up.coefs.len);
     for (coefs, up.coefs, down.coefs) |*x, u, d| x.* = try add(try mul(scale_up, u), try mul(scale_down, d));
     return .{ .coefs = coefs, .bound = try add(try mul(scale_up, up.bound), try mul(scale_down, down.bound)) };
 }
 
-fn gcd(a: u128, b: u128) u128 {
+fn gcd(a: u256, b: u256) u256 {
     var x = a;
     var y = b;
     while (y != 0) {
@@ -689,14 +690,14 @@ fn gcd(a: u128, b: u128) u128 {
     return x;
 }
 
-fn add(a: i128, b: i128) error{GaveUp}!i128 {
-    return std.math.add(i128, a, b) catch error.GaveUp;
+fn add(a: Number, b: Number) error{GaveUp}!Number {
+    return std.math.add(Number, a, b) catch error.GaveUp;
 }
 
-fn sub(a: i128, b: i128) error{GaveUp}!i128 {
-    return std.math.sub(i128, a, b) catch error.GaveUp;
+fn sub(a: Number, b: Number) error{GaveUp}!Number {
+    return std.math.sub(Number, a, b) catch error.GaveUp;
 }
 
-fn mul(a: i128, b: i128) error{GaveUp}!i128 {
-    return std.math.mul(i128, a, b) catch error.GaveUp;
+fn mul(a: Number, b: Number) error{GaveUp}!Number {
+    return std.math.mul(Number, a, b) catch error.GaveUp;
 }

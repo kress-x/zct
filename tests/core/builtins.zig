@@ -55,11 +55,11 @@ test "Int literals compute, and a wrong sum is rejected" {
     try expectRejected("@as(Eq(Int, sub(2, 3), 1), refl(Int, 1))", error.TypeMismatch);
 }
 
-test "arithmetic stays unreduced on variables and past i128" {
+test "arithmetic stays unreduced on variables and past `Number`" {
     try expectNormal("|n| add(n, 1)", "|n| add(n, 1)");
     try expectNormal(
-        "mul(1267650600228229401496703205376, 1267650600228229401496703205376)",
-        "mul(1267650600228229401496703205376, 1267650600228229401496703205376)",
+        "mul(340282366920938463463374607431768211456, 340282366920938463463374607431768211456)",
+        "mul(340282366920938463463374607431768211456, 340282366920938463463374607431768211456)",
     );
 }
 

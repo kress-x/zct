@@ -7,6 +7,7 @@
 const std = @import("std");
 const zct = @import("zct");
 const Core = zct.core.Core;
+const Number = zct.core.Number;
 const Value = zct.normalize.Value;
 const Limits = zct.arith.Limits;
 
@@ -44,7 +45,7 @@ fn proveIn(c: *Core, gpa: std.mem.Allocator, source: []const u8, limits: Limits)
 /// parameters, by position, null for one it leaves out; null when the
 /// procedure finds no counterexample. `source` must stay unproven, and no
 /// atom may be given twice.
-fn counterexample(comptime n: usize, source: []const u8) !?[n]?i128 {
+fn counterexample(comptime n: usize, source: []const u8) !?[n]?Number {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
@@ -52,7 +53,7 @@ fn counterexample(comptime n: usize, source: []const u8) !?[n]?i128 {
         .proven => return error.TestUnexpectedResult,
         .unproven => |why| why.values orelse return null,
     };
-    var out: [n]?i128 = @splat(null);
+    var out: [n]?Number = @splat(null);
     for (assignments) |a| {
         const atom = a.atom;
         if (atom.* == .neutral and atom.neutral.head == .level and atom.neutral.spine == null and atom.neutral.head.level < n) {
@@ -269,10 +270,10 @@ test "the procedure gives up past the disjunction limit" {
     try std.testing.expectError(error.GaveUp, prove(source, .{ .cases = 3 }));
 }
 
-/// The largest i128, 2^127 - 1.
-const max = "170141183460469231731687303715884105727";
+/// The largest `Number`, 2^255 - 1.
+const max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(Number)});
 
-test "the procedure gives up when a number outgrows 128 bits" {
+test "the procedure gives up when a number outgrows `Number`" {
     // Wrapping around would prove the goal in each of these: while reading
     // a term,
     try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(0, add(add(x, " ++ max ++ "), " ++ max ++ ")) -> le(2, x)", .{}));
@@ -287,7 +288,7 @@ test "the procedure gives up when a number outgrows 128 bits" {
     // With small numbers they stay unproven: y = -1 and x = 0 are solutions.
     try expectUnproven(std.fmt.comptimePrint(coefficient, .{"3"}));
     try expectUnproven(std.fmt.comptimePrint(bound, .{"3"}));
-    // A coefficient of -2^127 alone has a common factor of 2^127.
+    // A coefficient of -2^255 alone has a common factor of 2^255.
     try std.testing.expectError(error.GaveUp, prove("(x: Int) -> le(sub(sub(0, mul(" ++ max ++ ", x)), x), 0) -> le(0, x)", .{}));
 }
 
@@ -306,13 +307,13 @@ test "an unproven goal comes with values that satisfy the facts and break it" {
 }
 
 test "each value is the one nearest 0 that the facts allow" {
-    try std.testing.expectEqual([1]?i128{3}, (try counterexample(1, "(x: Int) -> le(x, 10) -> le(x, 2)")).?);
-    try std.testing.expectEqual([1]?i128{-3}, (try counterexample(1, "(x: Int) -> le(sub(0, 10), x) -> le(sub(0, 2), x)")).?);
-    try std.testing.expectEqual([2]?i128{ 3, -2 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(3, x) -> le(y, sub(0, 2)) -> le(add(x, y), 0)")).?);
+    try std.testing.expectEqual([1]?Number{3}, (try counterexample(1, "(x: Int) -> le(x, 10) -> le(x, 2)")).?);
+    try std.testing.expectEqual([1]?Number{-3}, (try counterexample(1, "(x: Int) -> le(sub(0, 10), x) -> le(sub(0, 2), x)")).?);
+    try std.testing.expectEqual([2]?Number{ 3, -2 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(3, x) -> le(y, sub(0, 2)) -> le(add(x, y), 0)")).?);
 }
 
 test "values satisfy a fact that is a disjunction through one of its cases" {
-    try std.testing.expectEqual([1]?i128{0}, (try counterexample(1, "(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> le(2, x)")).?);
+    try std.testing.expectEqual([1]?Number{0}, (try counterexample(1, "(x: Int) -> union(enum) { zero: Eq(Int, x, 0), big: le(2, x) } -> le(2, x)")).?);
 }
 
 test "values on which a product does not evaluate as its atom are dropped" {
@@ -322,22 +323,22 @@ test "values on which a product does not evaluate as its atom are dropped" {
 
 test "a bound that is not a whole number is rounded toward the values the facts allow" {
     // y is -1, so 2x <= 3y gives x <= -1.5, and x takes -2.
-    try std.testing.expectEqual([2]?i128{ -2, -1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(2, x), mul(3, y)) -> le(y, sub(0, 1)) -> le(sub(0, 1), y) -> le(0, x)")).?);
+    try std.testing.expectEqual([2]?Number{ -2, -1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(2, x), mul(3, y)) -> le(y, sub(0, 1)) -> le(sub(0, 1), y) -> le(0, x)")).?);
     // y is 1, so 3y <= 2x gives x >= 1.5, and x takes 2.
-    try std.testing.expectEqual([2]?i128{ 2, 1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(3, y), mul(2, x)) -> le(y, 1) -> le(1, y) -> le(x, 0)")).?);
+    try std.testing.expectEqual([2]?Number{ 2, 1 }, (try counterexample(2, "(x: Int) -> (y: Int) -> le(mul(3, y), mul(2, x)) -> le(y, 1) -> le(1, y) -> le(x, 0)")).?);
 }
 
 test "a product takes the value its factors give" {
     // x is 1, so the atom (x + 2 - 1) * x is 2, which breaks the goal.
-    try std.testing.expectEqual([1]?i128{1}, (try counterexample(1,
+    try std.testing.expectEqual([1]?Number{1}, (try counterexample(1,
         \\(x: Int) -> le(1, x) -> le(x, 1) ->
         \\le(mul(sub(add(x, 2), 1), x), add(x, 1)) -> le(mul(sub(add(x, 2), 1), x), 1)
     )).?);
 }
 
-test "values on which evaluation outgrows 128 bits are dropped" {
+test "values on which evaluation outgrows `Number` are dropped" {
     // x = 2^126 + 1 breaks the goal, but 2x does not fit in 128 bits.
-    try std.testing.expectEqual(null, try counterexample(1, "(x: Int) -> le(85070591730234615865843651857942052865, x) -> lt(add(x, x), 0)"));
+    try std.testing.expectEqual(null, try counterexample(1, "(x: Int) -> le(28948022309329048855892746252171976963317496166410141009864396001978282409985, x) -> lt(add(x, x), 0)"));
 }
 
 test "a goal left open with no integer values for the facts comes without values" {

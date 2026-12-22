@@ -8,6 +8,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+/// The integers zct computes with: wide enough for a comparison of any two
+/// values of `u128` or `i128`, and for most products of them. A result that
+/// does not fit is never a known one. Provisional name.
+pub const Number = i256;
+
 /// Index of a node in `Core.nodes`.
 pub const Term = enum(u32) { _ };
 
@@ -159,7 +164,7 @@ pub const Node = union(enum) {
     /// definition itself.
     rec: struct { name: []const u8, ty: Term, measure: ?Term, body: Term },
     /// An integer literal, of type `Int`.
-    int: i128,
+    int: Number,
     builtin: Builtin,
     /// `struct { a: A, b: B }`. Field types do not refer to other fields.
     record_type: []const Field,
@@ -252,7 +257,7 @@ pub const Core = struct {
         return c.add(.{ .rec = .{ .name = name, .ty = ty, .measure = measure, .body = body } });
     }
 
-    pub fn int(c: *Core, n: i128) Allocator.Error!Term {
+    pub fn int(c: *Core, n: Number) Allocator.Error!Term {
         return c.add(.{ .int = n });
     }
 
