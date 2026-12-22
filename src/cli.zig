@@ -48,8 +48,10 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     };
     var status: Status = .ok;
     var checked: u32 = 0;
-    // The trust notes of every file, printed after all other messages.
-    var trusted: std.ArrayList(struct { path: []const u8, text: []const u8, message: source.Message }) = .empty;
+    var trusted: u32 = 0;
+    // The summary notes of every file, such as each trusted function,
+    // printed after all other messages.
+    var notes: std.ArrayList(struct { path: []const u8, text: []const u8, message: source.Message }) = .empty;
     for (found) |path| {
         const text = cwd.readFileAllocOptions(io, path, arena.allocator(), .unlimited, .of(u8), 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -74,8 +76,9 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             timing.leave(outer);
             try source.sortByLocation(arena.allocator(), messages.items);
             checked += summary.checked;
-            for (summary.trusted.items) |message| {
-                try trusted.append(arena.allocator(), .{ .path = path, .text = text, .message = message });
+            trusted += summary.trusted;
+            for (summary.notes.items) |message| {
+                try notes.append(arena.allocator(), .{ .path = path, .text = text, .message = message });
             }
         }
         for (messages.items) |message| {
@@ -83,10 +86,10 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             if (message.kind == .@"error") status = .errors;
         }
     }
-    for (trusted.items) |t| try source.write(stderr, t.path, t.text, t.message);
+    for (notes.items) |n| try source.write(stderr, n.path, n.text, n.message);
     // The other counts of the diagnostics spec's summary come with the
     // tasks that add what they count.
-    try stderr.print("zct: {d} function{s} checked, {d} trusted\n", .{ checked, if (checked == 1) "" else "s", trusted.items.len });
+    try stderr.print("zct: {d} function{s} checked, {d} trusted\n", .{ checked, if (checked == 1) "" else "s", trusted });
     return status;
 }
 

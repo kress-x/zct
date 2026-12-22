@@ -105,6 +105,8 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
     var file_arena = std.heap.ArenaAllocator.init(gpa);
     defer file_arena.deinit();
     const classification = try totality.classify(file_arena.allocator(), tree, blocks);
+    var instances: std.ArrayList(Instance) = .empty;
+    const notes = summary.notes.items.len;
     const file: File = .{
         .gpa = gpa,
         .arena = arena,
@@ -115,19 +117,123 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
         .file_wide = annotations.fileWide(blocks),
         .functions = classification.functions,
         .by_node = &classification.by_node,
+        .instances = &instances,
     };
     try file.recursion(classification.recursive_calls);
     for (0..classification.functions.len) |i| try file.function(@intCast(i));
+    // Checking an instance may queue more, after it.
+    var i: usize = 0;
+    while (i < instances.items.len) : (i += 1) try file.instance(i);
+    try file.uncalled();
+    std.mem.sort(Message, summary.notes.items[notes..], {}, earlier);
+}
+
+fn earlier(_: void, a: Message, b: Message) bool {
+    return a.offset < b.offset;
 }
 
 /// What checking one file adds to the summary of a run (diagnostics spec,
 /// "Summary line" and "Trust gaps are named"). Provisional name.
 pub const Summary = struct {
-    /// The functions checked, not counting proofs.
+    /// The functions checked, not counting proofs. A generic function
+    /// counts once, however many of its instances are checked.
     checked: u32 = 0,
-    /// One note per trusted function, at its `fn` token.
-    trusted: std.ArrayList(Message) = .empty,
+    trusted: u32 = 0,
+    /// One note per trusted function and per generic function that no
+    /// checked code calls, at its `fn` token, in the order of the file.
+    notes: std.ArrayList(Message) = .empty,
 };
+
+/// The type that a parameter of a generic function stands for in one of
+/// its instances: the type `T` of `comptime T: type`, or the type of a
+/// parameter `x`, which `@TypeOf(x)` names. Provisional name.
+const TypeBinding = struct {
+    name: []const u8,
+    ty: Type,
+    kind: enum { type, value },
+};
+
+/// An instance of a checked generic function to check: the function's
+/// index in `File.functions`, the types of its `comptime T: type` and
+/// `anytype` parameters, and the offset of the call that caused it.
+/// Provisional name.
+const Instance = struct { function: u32, bindings: []const TypeBinding, call: usize };
+
+/// The most instances a generic function may have: one that calls itself
+/// with an ever larger type, such as `?T`, has no end of them, and checking
+/// each takes longer than the last.
+const max_instances = 32;
+
+/// Whether the bindings `a` and `b` of one generic function's parameters
+/// bind them to the same types.
+fn sameBindings(a: []const TypeBinding, b: []const TypeBinding) bool {
+    std.debug.assert(a.len == b.len);
+    for (a, b) |x, y| if (!x.ty.same(y.ty)) return false;
+    return true;
+}
+
+/// The bindings `bindings` as the note of an instance spells them, such
+/// as `T = u8, @TypeOf(x) = i32`.
+fn bindingsText(arena: Allocator, bindings: []const TypeBinding) Allocator.Error![]const u8 {
+    const parts = try arena.alloc([]const u8, bindings.len);
+    for (bindings, parts) |b, *part| {
+        const ty = try typeText(arena, b.ty);
+        part.* = switch (b.kind) {
+            .type => try std.fmt.allocPrint(arena, "{s} = {s}", .{ b.name, ty }),
+            .value => try std.fmt.allocPrint(arena, "@TypeOf({s}) = {s}", .{ b.name, ty }),
+        };
+    }
+    return std.mem.join(arena, ", ", parts);
+}
+
+/// How Zig spells `ty`. The name of a type is its source, which in a
+/// generic function may name a parameter, as `[]const T` does.
+fn typeText(arena: Allocator, ty: Type) Allocator.Error![]const u8 {
+    return switch (ty) {
+        .slice => |s| std.fmt.allocPrint(arena, "[]{s}{s}", .{ if (s.mutable) "" else "const ", try typeText(arena, s.elem.*) }),
+        .array => |a| std.fmt.allocPrint(arena, "[{d}]{s}", .{ a.len, try typeText(arena, a.elem.*) }),
+        .optional => |o| std.fmt.allocPrint(arena, "?{s}", .{try typeText(arena, o.child.*)}),
+        .error_union => |e| std.fmt.allocPrint(arena, "{s}!{s}", .{ e.name[0 .. std.mem.indexOfScalar(u8, e.name, '!') orelse 0], try typeText(arena, e.payload.*) }),
+        .pointer => |p| std.fmt.allocPrint(arena, "*{s}{s}", .{ if (p.mutable) "" else "const ", try typeText(arena, p.child.*) }),
+        else => ty.name(),
+    };
+}
+
+/// A copy of `ty` allocated from `arena`, which outlives the arena of the
+/// function whose translation found it.
+fn copyType(arena: Allocator, ty: Type) Allocator.Error!Type {
+    return switch (ty) {
+        .int, .comptime_int, .bool, .float, .void, .error_set => ty,
+        .slice => |s| .{ .slice = .{ .name = s.name, .elem = try copyPointer(arena, s.elem.*), .mutable = s.mutable } },
+        .array => |a| .{ .array = .{ .name = a.name, .len = a.len, .elem = try copyPointer(arena, a.elem.*) } },
+        .enumeration => |e| .{ .enumeration = .{ .name = e.name, .node = e.node, .variants = try arena.dupe([]const u8, e.variants) } },
+        .optional => |o| .{ .optional = .{ .name = o.name, .child = try copyPointer(arena, o.child.*) } },
+        .error_union => |e| .{ .error_union = .{ .name = e.name, .payload = try copyPointer(arena, e.payload.*) } },
+        .structure => |s| .{ .structure = .{ .name = s.name, .node = s.node, .fields = try copyMembers(arena, s.fields) } },
+        .tagged_union => |u| .{ .tagged_union = .{ .name = u.name, .node = u.node, .variants = try copyMembers(arena, u.variants) } },
+        .pointer => |p| .{ .pointer = .{ .name = p.name, .child = try copyPointer(arena, p.child.*), .mutable = p.mutable } },
+    };
+}
+
+fn copyPointer(arena: Allocator, ty: Type) Allocator.Error!*const Type {
+    const p = try arena.create(Type);
+    p.* = try copyType(arena, ty);
+    return p;
+}
+
+fn copyMembers(arena: Allocator, members: []const Type.Member) Allocator.Error![]const Type.Member {
+    const copy = try arena.alloc(Type.Member, members.len);
+    for (members, copy) |m, *slot| slot.* = .{ .name = m.name, .ty = try copyPointer(arena, m.ty.*), .default = m.default };
+    return copy;
+}
+
+/// Whether `param` is `comptime T: type`.
+fn typeParameter(tree: Ast, param: Ast.full.FnProto.Param) bool {
+    const token = param.comptime_noalias orelse return false;
+    if (tree.tokenTag(token) != .keyword_comptime) return false;
+    const type_expr = param.type_expr orelse return false;
+    return tree.nodeTag(type_expr) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(type_expr)), "type");
+}
 
 const File = struct {
     gpa: Allocator,
@@ -142,6 +248,9 @@ const File = struct {
     /// of each by its node.
     functions: []const totality.Function,
     by_node: *const std.AutoHashMapUnmanaged(Node.Index, u32),
+    /// The instances of checked generic functions to check, in the order
+    /// that checked code calls them.
+    instances: *std.ArrayList(Instance),
 
     /// Reports each call in `calls`, from a function to one of its own
     /// group, where the caller has a `decreases` and the callee has none
@@ -162,7 +271,9 @@ const File = struct {
         }
     }
 
-    /// Checks the function `functions[index]`, if it is checked.
+    /// Checks the function `functions[index]`, if it is checked and not
+    /// generic. A generic function is checked once for each instance that
+    /// checked code calls (`instance`).
     fn function(f: File, index: u32) Allocator.Error!void {
         const node = f.functions[index].node;
         switch (f.functions[index].status) {
@@ -170,6 +281,84 @@ const File = struct {
             .trusted => return f.trust(node),
             .unchecked, .malformed => return,
         }
+        if (f.generic(node)) return;
+        try f.translate(index, &.{}, true);
+    }
+
+    /// Checks the instance `instances[i]` of a generic function, and adds
+    /// after each error it finds a note that names the instance and the
+    /// call that caused it (zig-subset spec, "Generic functions").
+    fn instance(f: File, i: usize) Allocator.Error!void {
+        const inst = f.instances.items[i];
+        var first = true;
+        for (f.instances.items[0..i]) |other| {
+            if (other.function == inst.function) first = false;
+        }
+        const before = f.messages.items.len;
+        try f.translate(inst.function, inst.bindings, first);
+        if (f.messages.items.len == before) return;
+        const text = try std.fmt.allocPrint(f.arena, "when '{s}' is called here with {s}", .{ f.functions[inst.function].name, try bindingsText(f.arena, inst.bindings) });
+        const called: Message = .{ .kind = .note, .offset = inst.call, .text = text };
+        const added = try f.arena.dupe(Message, f.messages.items[before..]);
+        f.messages.shrinkRetainingCapacity(before);
+        for (added, 0..) |m, j| {
+            if (m.kind == .@"error" and j > 0) try f.messages.append(f.arena, called);
+            try f.messages.append(f.arena, m);
+        }
+        try f.messages.append(f.arena, called);
+    }
+
+    /// Queues the instance of the checked generic function
+    /// `functions[index]` whose generic parameters have the types
+    /// `bindings`, which the call at `call` causes, unless it is queued
+    /// already. False if the function has as many instances as it may.
+    fn instantiated(f: File, index: u32, bindings: []const TypeBinding, call: usize) Allocator.Error!bool {
+        var count: usize = 0;
+        for (f.instances.items) |inst| {
+            if (inst.function != index) continue;
+            if (sameBindings(inst.bindings, bindings)) return true;
+            count += 1;
+        }
+        if (count == max_instances) return false;
+        const copy = try f.arena.alloc(TypeBinding, bindings.len);
+        for (bindings, copy) |b, *slot| slot.* = .{ .name = b.name, .ty = try copyType(f.arena, b.ty), .kind = b.kind };
+        try f.instances.append(f.arena, .{ .function = index, .bindings = copy, .call = call });
+        return true;
+    }
+
+    /// Lists in the summary each checked generic function that no checked
+    /// code calls, which zct therefore does not check.
+    fn uncalled(f: File) Allocator.Error!void {
+        outer: for (f.functions, 0..) |function_, index| {
+            if (function_.status != .checked or !f.generic(function_.node)) continue;
+            for (f.instances.items) |inst| {
+                if (inst.function == index) continue :outer;
+            }
+            var buffer: [1]Node.Index = undefined;
+            const proto = f.tree.fullFnProto(&buffer, function_.node).?;
+            const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: no checked code calls this generic function", .{function_.name});
+            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+        }
+    }
+
+    /// Whether the function `node` has a `comptime T: type` or `anytype`
+    /// parameter.
+    fn generic(f: File, node: Node.Index) bool {
+        var buffer: [1]Node.Index = undefined;
+        const proto = f.tree.fullFnProto(&buffer, node) orelse return false;
+        var it = proto.iterate(&f.tree);
+        while (it.next()) |param| {
+            if (typeParameter(f.tree, param)) return true;
+            if (param.anytype_ellipsis3) |token| if (f.tree.tokenTag(token) == .keyword_anytype) return true;
+        }
+        return false;
+    }
+
+    /// Translates the function `functions[index]` and checks it, with the
+    /// types `bindings` of its generic parameters, and counts it in the
+    /// summary if `count`.
+    fn translate(f: File, index: u32, bindings: []const TypeBinding, count: bool) Allocator.Error!void {
+        const node = f.functions[index].node;
         const first = f.tree.firstToken(node);
         const last = f.tree.lastToken(node);
         const start = f.tree.tokenStart(first);
@@ -191,11 +380,12 @@ const File = struct {
             }
         }
         if (proof) return;
-        f.summary.checked += 1;
+        if (count) f.summary.checked += 1;
         var function_arena = std.heap.ArenaAllocator.init(f.gpa);
         defer function_arena.deinit();
         var c: Core = .init(function_arena.allocator());
         var t: Translation = .{ .file = f, .c = &c, .index = index, .node = node, .container = f.functions[index].container, .start = start, .end = end };
+        try t.bindings.appendSlice(c.arena, bindings);
         t.run() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => {},
@@ -208,7 +398,8 @@ const File = struct {
         const proto = f.tree.fullFnProto(&buffer, node).?;
         const name = if (proto.name_token) |token| f.tree.tokenSlice(token) else "?";
         const text = try std.fmt.allocPrint(f.arena, "'{s}' is trusted: zct does not check its body", .{name});
-        try f.summary.trusted.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+        f.summary.trusted += 1;
+        try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
     }
 
     /// Whether the function `node` is checked.
@@ -619,9 +810,27 @@ const Type = union(enum) {
     }
 
     /// Whether `a` and `b` have the same values, as the element types of
-    /// slices or arrays that coerce must.
+    /// slices or arrays that coerce must: whether each coerces to the
+    /// other, found in one walk over the two, since a check each way at
+    /// each level takes time exponential in how deep types nest, which a
+    /// generic function that calls itself with `?T` makes them.
     fn same(a: Type, b: Type) bool {
-        return a.coerces(b) and b.coerces(a);
+        return switch (a) {
+            .comptime_int => b == .comptime_int,
+            .int => |x| b == .int and x.within(b.int) and b.int.within(x),
+            .bool => b == .bool,
+            .float => |x| b == .float and x.bits == b.float.bits,
+            .slice => |x| b == .slice and x.mutable == b.slice.mutable and x.elem.same(b.slice.elem.*),
+            .array => |x| b == .array and x.len == b.array.len and x.elem.same(b.array.elem.*),
+            .void => b == .void,
+            .enumeration => |x| b == .enumeration and x.node == b.enumeration.node,
+            .optional => |x| b == .optional and x.child.same(b.optional.child.*),
+            .error_union => |x| b == .error_union and x.payload.same(b.error_union.payload.*),
+            .error_set => b == .error_set,
+            .structure => |x| b == .structure and x.node == b.structure.node,
+            .tagged_union => |x| b == .tagged_union and x.node == b.tagged_union.node,
+            .pointer => |x| b == .pointer and x.mutable == b.pointer.mutable and x.child.same(b.pointer.child.*),
+        };
     }
 
     fn name(ty: Type) []const u8 {
@@ -859,6 +1068,24 @@ const Callee = struct {
     function: ?u32,
 };
 
+/// A call of a generic function in the body, bound by a lambda of its own,
+/// since each call may pass other types: its type is filled in when the
+/// call is translated (design D4). Provisional name.
+const Site = struct {
+    /// The callee's name token, its binder's level, and its `fn_decl`.
+    token: Ast.TokenIndex,
+    level: u32,
+    decl: Node.Index,
+    /// Once the call is translated: the callee, and the bindings of its
+    /// generic parameters, which each path through the body must repeat.
+    callee: ?Callee = null,
+    key: []const TypeBinding = &.{},
+};
+
+/// A call's callee, and its arguments: as the callee's parameters, as the
+/// source spells them, and the locals whose addresses they are.
+const Arguments = struct { callee: Callee, scope: []const Local, texts: []const []const u8, addressed: []const ?Address };
+
 /// An integer or float operand of a contract's comparison, as a term.
 const Atom = struct { term: Term, float: ?u8 = null };
 
@@ -1026,6 +1253,12 @@ const Translation = struct {
     /// Searched from the end, so that the latest declaration wins.
     locals: std.ArrayList(Local) = .empty,
     callees: std.ArrayList(Callee) = .empty,
+    /// The calls of generic functions in the body.
+    sites: std.ArrayList(Site) = .empty,
+    /// The types that the generic parameters of the instance being checked
+    /// stand for, and the types of the parameters, which `@TypeOf` names.
+    /// Searched from the end.
+    bindings: std.ArrayList(TypeBinding) = .empty,
     /// The functions the body calls whose contracts the translation does
     /// not support.
     opaque_callees: std.ArrayList([]const u8) = .empty,
@@ -1171,8 +1404,9 @@ const Translation = struct {
     }
 
     /// Binds each function of the file that the body calls by name, if the
-    /// translation supports its signature; a call to any other function is
-    /// an error where it is made.
+    /// translation supports its signature, and each call of a generic
+    /// function by a lambda whose type the call fills in (`instantiate`);
+    /// a call to any other function is an error where it is made.
     fn scanCallees(t: *Translation, body: Node.Index) Allocator.Error!void {
         const tree = t.file.tree;
         var token = tree.firstToken(body);
@@ -1182,8 +1416,13 @@ const Translation = struct {
             const before = tree.tokenTag(token - 1);
             if (before == .period or before == .keyword_fn) continue;
             const name = tree.tokenSlice(token);
-            if (t.findCallee(name) != null or t.isOpaque(name)) continue;
             const decl = t.findFunction(name) orelse continue;
+            if (t.file.generic(decl)) {
+                const level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int));
+                try t.sites.append(t.c.arena, .{ .token = token, .level = level, .decl = decl });
+                continue;
+            }
+            if (t.findCallee(name) != null or t.isOpaque(name)) continue;
             try t.callee(name, decl);
         }
     }
@@ -1196,12 +1435,18 @@ const Translation = struct {
         const proto = tree.fullFnProto(&buffer, decl).?;
         var names: std.ArrayList([]const u8) = .empty;
         var params: std.ArrayList(Type) = .empty;
+        // The callee's types are its own.
+        const saved = t.bindings;
+        t.bindings = .empty;
+        defer t.bindings = saved;
         var it = proto.iterate(&tree);
         while (it.next()) |param| {
             if (param.comptime_noalias != null or param.anytype_ellipsis3 != null) return;
             const ty = try t.typeOf(param.type_expr orelse return) orelse return;
-            try names.append(t.c.arena, if (param.name_token) |token| tree.tokenSlice(token) else "_");
+            const param_name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
+            try names.append(t.c.arena, param_name);
             try params.append(t.c.arena, ty);
+            try t.bindings.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return;
         const ret = try t.inferredErrors(ret_node, try t.typeOf(ret_node) orelse return);
@@ -1210,7 +1455,7 @@ const Translation = struct {
             .unchecked, .malformed => .{},
         };
         t.quiet = true;
-        const ty = t.calleeType(names.items, params.items, ret, contract);
+        const ty = t.calleeType(t.depth(), names.items, params.items, ret, contract);
         t.quiet = false;
         const level = try t.bind(.lambda, .many, name, ty catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1220,14 +1465,14 @@ const Translation = struct {
     }
 
     /// The type of a function with parameters `names` of types `params`,
-    /// return type `ret` and contract `contract`, at the current depth: an
+    /// return type `ret` and contract `contract`, bound at `level`: an
     /// erased integer that numbers the call, a pi for each parameter, then
     /// an erased one for each condition of the precondition, into a
     /// `Subset` of the return type by its range and its postcondition. The
     /// number makes two calls two values, since a Zig function may return
     /// something else for the same arguments.
-    fn calleeType(t: *Translation, names: []const []const u8, params: []const Type, ret: Type, contract: Contract) Error!Term {
-        const base = t.depth() + 1;
+    fn calleeType(t: *Translation, level: u32, names: []const []const u8, params: []const Type, ret: Type, contract: Contract) Error!Term {
+        const base = level + 1;
         const scope = try t.c.arena.alloc(Local, params.len);
         for (names, params, scope, 0..) |name, ty, *local, i| {
             local.* = .{ .name = name, .value = .{ .operand = .{ .level = base + @as(u32, @intCast(i)) }, .ty = ty }, .mutable = false };
@@ -1384,14 +1629,23 @@ const Translation = struct {
     }
 
     /// Binds a parameter, followed by two erased ones whose types are the
-    /// bounds of an integer's value or of a slice's length.
+    /// bounds of an integer's value or of a slice's length. The type that
+    /// `comptime T: type` or `anytype` stands for is the instance's
+    /// (`File.instance`), and `T` binds nothing.
     fn parameter(t: *Translation, param: Ast.full.FnProto.Param) Error!void {
         const tree = t.file.tree;
-        if (param.comptime_noalias) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
-        if (param.anytype_ellipsis3) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
-        const type_expr = param.type_expr.?;
-        const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
         const name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
+        if (typeParameter(tree, param)) return;
+        const ty: Type = if (param.anytype_ellipsis3) |token| ty: {
+            if (tree.tokenTag(token) != .keyword_anytype) return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
+            break :ty t.binding(name, .value) orelse return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
+        } else ty: {
+            if (param.comptime_noalias) |token| return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
+            const type_expr = param.type_expr.?;
+            const ty = try t.typeOf(type_expr) orelse return t.unsupportedType(type_expr);
+            try t.bindings.append(t.c.arena, .{ .name = name, .ty = ty, .kind = .value });
+            break :ty ty;
+        };
         const level = try t.bind(.lambda, .many, name, try t.coreType(ty));
         const x: Operand = .{ .level = level };
         try t.locals.append(t.c.arena, .{ .name = name, .value = .{ .operand = x, .ty = ty }, .mutable = false });
@@ -1434,6 +1688,17 @@ const Translation = struct {
         return .{ .error_union = .{ .name = name, .payload = try t.typePointer(ty) } };
     }
 
+    /// The type that the generic parameter or parameter `name` stands for.
+    fn binding(t: *Translation, name: []const u8, kind: @FieldType(TypeBinding, "kind")) ?Type {
+        var i = t.bindings.items.len;
+        while (i > 0) {
+            i -= 1;
+            const b = t.bindings.items[i];
+            if (b.kind == kind and std.mem.eql(u8, b.name, name)) return b.ty;
+        }
+        return null;
+    }
+
     /// The type the type expression `node` names, if the translation
     /// supports it.
     fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!?Type {
@@ -1441,6 +1706,7 @@ const Translation = struct {
         switch (tree.nodeTag(node)) {
             .identifier => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
+                if (t.binding(name, .type)) |ty| return ty;
                 if (Int.named(name)) |int| return .{ .int = int };
                 if (std.mem.eql(u8, name, "bool")) return .bool;
                 if (std.mem.eql(u8, name, "void")) return .void;
@@ -1477,6 +1743,14 @@ const Translation = struct {
             .error_union => {
                 const payload = try t.typeOf(tree.nodeData(node).node_and_node[1]) orelse return null;
                 return .{ .error_union = .{ .name = t.text(node), .payload = try t.typePointer(payload) } };
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                // `@TypeOf(x)`, for a parameter `x`.
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@TypeOf")) return null;
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len != 1 or tree.nodeTag(params[0]) != .identifier) return null;
+                return t.binding(tree.tokenSlice(tree.nodeMainToken(params[0])), .value);
             },
             else => return null,
         }
@@ -3671,21 +3945,14 @@ const Translation = struct {
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, node).?;
         if (tree.nodeTag(full.ast.fn_expr) != .identifier) return t.unsupported(node);
-        const name = tree.tokenSlice(tree.nodeMainToken(full.ast.fn_expr));
-        const f = t.findCallee(name) orelse {
-            if (t.isOpaque(name)) return t.unsupportedAt(tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{name});
-            return t.unsupported(node);
-        };
-        if (full.ast.params.len != f.params.len) return t.unsupported(node);
-        const scope = try t.c.arena.alloc(Local, f.params.len);
-        const texts = try t.c.arena.alloc([]const u8, f.params.len);
-        const addressed = try t.c.arena.alloc(?Address, f.params.len);
-        for (full.ast.params, f.names, f.params, scope, texts, addressed) |arg, param, ty, *local, *source, *address| {
-            address.* = null;
-            const value = if (ty == .pointer and tree.nodeTag(arg) == .address_of) try t.addressOf(arg, ty, address) else try t.expressionAs(arg, ty, .plain);
-            local.* = .{ .name = param, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false };
-            source.* = try operandText(t.file.arena, tree, arg);
-        }
+        const token = tree.nodeMainToken(full.ast.fn_expr);
+        const args = if (t.siteAt(token)) |site|
+            try t.instantiate(node, full.ast.params, site)
+        else
+            try t.arguments(node, full.ast.params, tree.tokenSlice(token));
+        const f = args.callee;
+        const scope = args.scope;
+        const texts = args.texts;
         try t.recursionMeasure(node, f, scope, texts);
         var term = try t.c.app(try t.ref(.{ .level = f.level }), try t.c.int(t.calls));
         t.calls += 1;
@@ -3700,9 +3967,149 @@ const Translation = struct {
             o.callee = f.name;
         }
         const value = if (f.ret == .error_union) try t.unpack(term, f.ret) else try t.unpackBy(term, f.ret, f.contract.post, scope);
-        try t.called(f.params, addressed);
+        try t.called(f.params, args.addressed);
         if (f.ret == .error_union) return .{ .value = value, .post = f.contract.post, .scope = scope };
         return .{ .value = value };
+    }
+
+    /// The call of a generic function whose name is `token`, if there is
+    /// one.
+    fn siteAt(t: *Translation, token: Ast.TokenIndex) ?*Site {
+        for (t.sites.items) |*site| {
+            if (site.token == token) return site;
+        }
+        return null;
+    }
+
+    /// The arguments `args` of the call `node` of the function called
+    /// `name`, which is not generic.
+    fn arguments(t: *Translation, node: Node.Index, args: []const Node.Index, name: []const u8) Error!Arguments {
+        const tree = t.source.tree;
+        const f = t.findCallee(name) orelse {
+            if (t.isOpaque(name)) return t.unsupportedAt(tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{name});
+            return t.unsupported(node);
+        };
+        if (args.len != f.params.len) return t.unsupported(node);
+        const scope = try t.c.arena.alloc(Local, f.params.len);
+        const texts = try t.c.arena.alloc([]const u8, f.params.len);
+        const addressed = try t.c.arena.alloc(?Address, f.params.len);
+        for (args, f.names, f.params, scope, texts, addressed) |arg, param, ty, *local, *source, *address| {
+            const value = try t.argument(arg, ty, address);
+            local.* = .{ .name = param, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false };
+            source.* = try operandText(t.file.arena, tree, arg);
+        }
+        return .{ .callee = f, .scope = scope, .texts = texts, .addressed = addressed };
+    }
+
+    /// The argument `arg` of a call, for a parameter of type `ty`: `&x`
+    /// for a pointer is the address of the local `x`, which `address`
+    /// gets.
+    fn argument(t: *Translation, arg: Node.Index, ty: Type, address: *?Address) Error!Value {
+        address.* = null;
+        if (ty == .pointer and t.source.tree.nodeTag(arg) == .address_of) return t.addressOf(arg, ty, address);
+        return t.expressionAs(arg, ty, .plain);
+    }
+
+    /// The arguments `args` of the call `node` of a generic function, at
+    /// `site`, in order: the types that its `comptime T: type` parameters
+    /// stand for, and the values of the others, each of the type that its
+    /// `anytype` argument has or that its parameter's type names in the
+    /// instance. The first time, the callee takes the type of that
+    /// instance, which is queued for checking if the callee is checked
+    /// (`File.instance`); another path must pass the same types.
+    fn instantiate(t: *Translation, node: Node.Index, args: []const Node.Index, site: *Site) Error!Arguments {
+        const tree = t.file.tree;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, site.decl).?;
+        const name = tree.tokenSlice(site.token);
+        const first = tree.firstToken(node);
+        // The callee's bindings, and those of its generic parameters.
+        var own: std.ArrayList(TypeBinding) = .empty;
+        var key: std.ArrayList(TypeBinding) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var params: std.ArrayList(Type) = .empty;
+        var scope: std.ArrayList(Local) = .empty;
+        var texts: std.ArrayList([]const u8) = .empty;
+        var addressed: std.ArrayList(?Address) = .empty;
+        var it = proto.iterate(&tree);
+        var i: usize = 0;
+        while (it.next()) |param| : (i += 1) {
+            if (i == args.len) return t.unsupported(node);
+            const arg = args[i];
+            const param_name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
+            if (typeParameter(tree, param)) {
+                const ty = try t.typeOf(arg) orelse return t.unsupportedType(arg);
+                const b: TypeBinding = .{ .name = param_name, .ty = ty, .kind = .type };
+                try own.append(t.c.arena, b);
+                try key.append(t.c.arena, b);
+                continue;
+            }
+            var ty: Type = undefined;
+            var value: Value = undefined;
+            var address: ?Address = null;
+            if (param.anytype_ellipsis3) |token| {
+                if (tree.tokenTag(token) != .keyword_anytype) return t.unsupported(node);
+                if (tree.nodeTag(arg) == .address_of) return t.unsupportedAt(first, "call of '{s}' with an address for its 'anytype' parameter '{s}'", .{ name, param_name });
+                value = try t.expression(arg);
+                ty = value.ty;
+                try key.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
+            } else {
+                if (param.comptime_noalias) |token| return t.unsupportedAt(first, "call of '{s}', which has a '{s}' parameter", .{ name, tree.tokenSlice(token) });
+                const type_expr = param.type_expr.?;
+                const saved = t.bindings;
+                t.bindings = own;
+                const found = t.typeOf(type_expr);
+                own = t.bindings;
+                t.bindings = saved;
+                ty = try found orelse return t.unsupportedAt(first, "call of '{s}', whose parameter '{s}' has type '{s}'", .{ name, param_name, nodeText(tree, type_expr) });
+                value = try t.argument(arg, ty, &address);
+            }
+            try own.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
+            try names.append(t.c.arena, param_name);
+            try params.append(t.c.arena, ty);
+            try scope.append(t.c.arena, .{ .name = param_name, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false });
+            try texts.append(t.c.arena, try operandText(t.file.arena, tree, arg));
+            try addressed.append(t.c.arena, address);
+        }
+        if (i != args.len) return t.unsupported(node);
+        const result: Arguments = .{ .callee = undefined, .scope = scope.items, .texts = texts.items, .addressed = addressed.items };
+        if (site.callee) |f| {
+            if (!sameBindings(site.key, key.items)) return t.unsupportedAt(first, "call of '{s}' with other types on another path", .{name});
+            var same = result;
+            same.callee = f;
+            return same;
+        }
+        // The return type and the contract are the callee's.
+        const saved = t.bindings;
+        t.bindings = own;
+        defer t.bindings = saved;
+        const ret_node = proto.ast.return_type.unwrap() orelse return t.unsupported(node);
+        const ret_ty = try t.typeOf(ret_node) orelse return t.unsupportedAt(first, "call of '{s}', whose return type is '{s}'", .{ name, nodeText(tree, ret_node) });
+        const ret = try t.inferredErrors(ret_node, ret_ty);
+        const status = t.file.status(site.decl);
+        const contract: Contract = switch (status) {
+            .checked, .trusted => try t.file.contract(t.c.arena, site.decl),
+            .unchecked, .malformed => .{},
+        };
+        const quiet = t.quiet;
+        t.quiet = true;
+        const ty = t.calleeType(site.level, names.items, params.items, ret, contract);
+        t.quiet = quiet;
+        t.binders.items[site.level].term = ty catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported => return t.unsupportedAt(first, "call of '{s}', whose contract zct cannot translate", .{name}),
+        };
+        const function = t.file.by_node.get(site.decl);
+        if (status == .checked) if (function) |index| {
+            if (!try t.file.instantiated(index, key.items, t.offset(first))) {
+                return t.unsupportedAt(first, "call of '{s}', which would make more than {d} instances of it", .{ name, max_instances });
+            }
+        };
+        site.callee = .{ .name = name, .level = site.level, .names = names.items, .params = params.items, .ret = ret, .contract = contract, .function = function };
+        site.key = key.items;
+        var fresh = result;
+        fresh.callee = site.callee.?;
+        return fresh;
     }
 
     /// `&x`, the argument `node` of a call for a parameter of pointer type
@@ -4484,6 +4891,9 @@ const Translation = struct {
             n.* = null;
         }
         for (t.callees.items) |f| arity[f.level] = @intCast(f.params.len);
+        for (t.sites.items) |site| if (site.callee) |f| {
+            arity[site.level] = @intCast(f.params.len);
+        };
         const names: explain.Names = .{ .levels = levels, .arity = arity, .joins = &t.joins, .calls = &t.call_names, .addresses = &t.addresses };
         var reported: std.StringHashMapUnmanaged(void) = .empty;
         for (unfilled.items) |unproven| {
