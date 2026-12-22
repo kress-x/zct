@@ -193,17 +193,30 @@ test "too many related facts make the procedure give up" {
 }
 
 test "the procedure gives up when elimination would outgrow the constraint limit" {
-    // Six constraints, with the negated goal y >= 20. Eliminating either x
-    // or y first combines two upper bounds with three lower bounds into
-    // seven constraints.
+    // Five constraints, with the negated goal 2x + 2y + z <= -2, found by
+    // a search. The first elimination step keeps six, none of them the same
+    // as another or without atoms.
+    const source =
+        \\(x: Int) -> (y: Int) -> (z: Int) ->
+        \\le(x, add(add(y, z), 3)) -> le(add(mul(2, y), 2), add(x, mul(2, z))) ->
+        \\le(add(mul(2, z), 1), add(mul(2, x), y)) -> le(y, add(mul(2, x), z)) ->
+        \\lt(0, add(add(add(mul(2, x), mul(2, y)), z), 2))
+    ;
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 6 }));
+    try std.testing.expectError(error.GaveUp, prove(source, .{ .constraints = 5 }));
+}
+
+test "rows that elimination merges or drops do not count toward the limit" {
+    // Six constraints, with the negated goal y >= 20. Eliminating y pairs
+    // two upper bounds with three lower bounds, six rows, but two of them
+    // have no atoms and hold, so the step keeps five with the one without y.
     const source =
         \\(x: Int) -> (y: Int) ->
         \\le(add(x, y), 10) -> le(sub(x, y), 10) -> le(sub(y, x), 10) ->
         \\le(0, add(add(x, y), 10)) -> le(0, x) ->
         \\lt(y, 20)
     ;
-    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 7 }));
-    try std.testing.expectError(error.GaveUp, prove(source, .{ .constraints = 6 }));
+    try std.testing.expectEqual(.proven, try prove(source, .{ .constraints = 6 }));
 }
 
 test "each elimination step takes the atom that leaves the fewest constraints" {

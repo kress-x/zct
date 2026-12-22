@@ -482,13 +482,15 @@ const Prover = struct {
                 best = .{ .column = j, .size = size, .over = over, .inexact = inexact };
             }
             const chosen = best orelse return false;
-            if (chosen.over) return error.GaveUp;
             const j = chosen.column;
             try steps.append(p.arena, .{ .rows = rows.items, .column = j });
             var next: std.ArrayList(Row) = .empty;
             for (rows.items) |r| if (r.coefs[j] == 0) try next.append(p.arena, r);
             for (rows.items) |up| if (up.coefs[j] > 0) for (rows.items) |down| if (down.coefs[j] < 0) {
                 if (!try keep(p.arena, &next, try combine(p.arena, up, down, j))) return true;
+                // The estimate counts rows that `keep` merges, so only the
+                // rows kept are held to the limit.
+                if (next.items.len > limit) return error.GaveUp;
             };
             rows = next;
         }
@@ -641,8 +643,9 @@ fn count(f: Formula, cap: usize) usize {
 }
 
 /// Adds `row` to `rows`, divided by the common factor of its coefficients
-/// with its bound rounded down. A row without atoms is left out: false
-/// when it has no solution.
+/// with its bound rounded down, or lowers the bound of the row with the same
+/// coefficients. A row without atoms is left out: false when it has no
+/// solution.
 fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
     var g: u128 = 0;
     for (row.coefs) |x| g = gcd(g, @abs(x));
@@ -653,6 +656,10 @@ fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
         for (kept.coefs) |*x| x.* = @divExact(x.*, d);
         kept.bound = @divFloor(kept.bound, d);
     }
+    for (rows.items) |*r| if (std.mem.eql(i128, r.coefs, kept.coefs)) {
+        r.bound = @min(r.bound, kept.bound);
+        return true;
+    };
     try rows.append(arena, kept);
     return true;
 }
