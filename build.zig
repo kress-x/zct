@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     run_exe.addPassthruArgs();
     b.step("run", "Run zct with the arguments after --").dependOn(&run_exe.step);
 
-    const test_step = b.step("test", "Run the unit tests and every Zig file under tests/ and examples/");
+    const test_step = b.step("test", "Run the unit tests and every Zig file under tests/, examples/ and bench/");
     const unit_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
@@ -47,10 +47,44 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // `zig build bench` regenerates bench/generated.zig, then times zct,
+    // built with ReleaseFast, checking it together with examples/.
+    const budget_ms = b.option(u64, "budget-ms", "The time `zig build bench` may take, in milliseconds (default 1000)") orelse 1000;
+    const generate = b.addExecutable(.{
+        .name = "generate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/generate.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_generate = b.addRunArtifact(generate);
+    const update_generated = b.addUpdateSourceFiles();
+    update_generated.addCopyFileToSource(run_generate.addOutputFileArg("generated.zig"), "bench/generated.zig");
+    const bench = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "zct", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }) }},
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.has_side_effects = true;
+    run_bench.step.dependOn(&update_generated.step);
+    run_bench.addArg(b.fmt("{d}", .{budget_ms}));
+    run_bench.addFileArg(b.path("bench/generated.zig"));
+    run_bench.addDirectoryArg(b.path("examples"));
+    b.step("bench", "Time zct on the generated benchmark file and examples/, failing at the budget").dependOn(&run_bench.step);
+
     // Each file is its own test root, as `zig test <file>` would compile it.
     // probes/ stays out: some probes fail on purpose. Zig caches what build()
     // configures, so each directory read is declared, or a new file goes unseen.
-    for ([_][]const u8{ "tests", "examples" }) |dir_name| {
+    for ([_][]const u8{ "tests", "examples", "bench" }) |dir_name| {
         var dir = b.root.openDir(b.graph.io, dir_name, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
                 b.dependOnDirectoryContents(b.path("."));

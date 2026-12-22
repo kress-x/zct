@@ -58,6 +58,7 @@ const core = @import("core.zig");
 const normalize = @import("normalize.zig");
 const syntax = @import("syntax.zig");
 const arith = @import("arith.zig");
+const timing = @import("timing.zig");
 const Core = core.Core;
 const Term = core.Term;
 const Multiplicity = core.Multiplicity;
@@ -155,6 +156,8 @@ pub const Unfilled = struct {
 };
 
 pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
+    const outer = timing.enter(.check);
+    defer timing.leave(outer);
     switch (c.get(t)) {
         .sort => |s| return switch (s) {
             .type0 => make(c, .{ .sort = .type1 }),

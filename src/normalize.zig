@@ -19,6 +19,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const syntax = @import("syntax.zig");
+const timing = @import("timing.zig");
 const Core = core.Core;
 const Term = core.Term;
 
@@ -71,6 +72,8 @@ pub fn normalize(c: *Core, t: Term) Allocator.Error!Term {
 }
 
 pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
+    const outer = timing.enter(.normalize);
+    defer timing.leave(outer);
     return switch (c.get(t)) {
         .sort => |s| make(c, .{ .sort = s }),
         .variable => |i| lookup(env, i),
@@ -153,6 +156,8 @@ fn definitionSource(b: core.Builtin) ?[]const u8 {
 }
 
 pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*const Value {
+    const outer = timing.enter(.normalize);
+    defer timing.leave(outer);
     return switch (func.*) {
         .lambda => |l| instantiate(c, l.body, arg),
         .neutral => |n| {
@@ -235,6 +240,8 @@ pub fn unfold(c: *Core, r: Closure) Allocator.Error!*const Value {
 
 /// Reads `v` back as a term, under `depth` enclosing binders.
 pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
+    const outer = timing.enter(.normalize);
+    defer timing.leave(outer);
     return switch (v.*) {
         .sort => |s| c.sort(s),
         .int => |n| c.int(n),

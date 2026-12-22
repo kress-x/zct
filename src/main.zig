@@ -19,4 +19,5 @@ test {
     _ = @import("annotations.zig");
     _ = @import("translate.zig");
     _ = @import("explain.zig");
+    _ = @import("timing.zig");
 }

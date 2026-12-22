@@ -298,7 +298,15 @@ Tests:
 
 ### D11. Benchmark
 
-A generator in `bench/` writes a deterministic annotated file of at least 1000 lines from a fixed seed, built from templates of every construct family zct supports at that milestone, so the benchmark grows with the language. `zig build bench` builds zct with ReleaseFast, runs it on the generated file plus `examples/`, times each phase with `std.time.Timer`, and fails at one second or more.
+A generator in `bench/` writes a deterministic annotated file of at least 1000 lines from a fixed seed, built from templates of every construct family zct supports at that milestone, so the benchmark grows with the language. `zig build bench` builds zct with ReleaseFast, runs it on the generated file plus `examples/`, times each phase, and fails at one second or more.
+
+- Zig 0.17 has no `std.time.Timer`, so times come from `std.Io.Clock.awake` (Claude's call, task 3.11).
+- `bench/generate.zig` writes the file from a fixed seed with `std.Random.DefaultPrng`, in rounds of every template until it reaches 1000 lines: 1284 lines and 156 functions at M2. `zig build bench` rewrites `bench/generated.zig` in the source tree before timing it, and the file is committed, so a change to the generator shows in the diff and `zig build test` compiles the file with plain Zig like every file in `tests/` and `examples/` (Claude's calls).
+- zct must find no error in the generated file, or the time would be that of reporting errors rather than proving, so the bench fails on any error in it. A seeded bug in each template, such as a removed guard or an off-by-one, was checked by hand to give errors, so the templates make zct prove something (Claude's calls).
+- `bench/bench.zig` runs zct's own `cli.run` in its process, built with ReleaseFast, rather than timing a `zct` process, so that it can read the phases; the total leaves out process start. A ReleaseFast `zct check` of the same files took about 10ms of wall-clock time (Claude's call).
+- Phases are exclusive: `src/timing.zig` keeps one current phase, and entering a phase moves the time to it until the function returns. `parse` covers `std.zig.Ast.parse` and the annotation scan, `translate` the translator's own work and the explanations, `check` `check.infer`, `normalize` `eval`, `apply` and `quote`, and `arith` the procedure; the rest is `other`. Without a clock, as in `zct` itself, entering a phase only compares a variable (Claude's calls). Lines for the ownership passes wait for them, in task 5.17.
+- Gaps at M2: float literals such as `1.5` are unsupported constructs, so no template uses one; loops, data, pointers and allocators come with task 4.13, laws and ownership with task 5.17.
+- Measured on klap1-mac on 2026-12-21: 0.007s warm and 0.027s on the first run, against the 1s budget; with `-Dbudget-ms=1` the step fails and prints the total and the budget.
 
 ### D12. Evaluator comparison
 
@@ -308,7 +316,7 @@ M5 ports an interaction-combinator evaluator, starting from whichever of abstrac
 
 - [Translating Zig into the core is most of the work, more than the core itself] → Milestones add Zig constructs in order of how often agent bugs use them, and every unsupported construct is an error from the first day.
 - [Fourier-Motzkin blows up on a real function] → Relevance filtering, the constraint limit, an error when it stops, and the bench per-phase timing to see it.
-- [⚠️ The one-second budget is a target, not measured] → `zig build bench` gates every milestone from M2 on; if a phase misses it, it is fixed before the milestone closes.
+- [⚠️ The one-second budget is measured only on M2's subset, at 7ms; loops, laws and ownership are not measured] → `zig build bench` gates every milestone from M2 on; if a phase misses it, it is fixed before the milestone closes.
 - [The `deinit` convention marks a type whose values may be dropped] → Arena allocations need no `deinit`; for anything else the leak error is usually right in Zig, and a `trusted` wrapper remains.
 - [A general `Allocator` parameter that callers always pass an arena to gives leak errors] → Conservative by design, since the callee cannot know; pass the arena itself, or free.
 - [Owned fields freed through a helper inside `deinit` are not seen as owned] → The field is then a borrow and the store errors, never passes; inline the free or use `trusted`.
@@ -349,3 +357,4 @@ Claude picked these names, and none is settled until Chris chooses it, the `//@`
 - Task 3.8: the translator's `Source` and `Statement`; the wordings `ghost code cannot assign the real variable`, `ghost code cannot assign`, `ghost code cannot write to`, `ghost code cannot return` and `a prong matches`; and the case files `tests/cases/ghost.zig` and `ghost_name.zig.invalid`.
 - Task 3.9: the file `src/explain.zig` and its `Names`; the translator's `Summary`; `check.Unfilled.gave_up` and `arith.relatedFacts`; the wordings `known facts:`, `no known facts share a variable with the claim`, `the facts allow`, `to fix:` and its hints, `precondition of '{name}' declared here`, `the value of an 'if' or 'switch'`, `the arithmetic procedure gave up`, `unsupported construct: call to '{name}'`, `to call it from checked code, wrap it in a '//@ trusted' function with a contract` and `'{name}' is trusted: zct does not check its body`; the summary wording `zct: N functions checked, M trusted`; and the case files `tests/cases/diagnostics.zig` and `summary.zig`.
 - Task 3.10: the `_fixed.zig` suffix of a fixed twin, and the example files `average`, `share` and `payload`.
+- Task 3.11: the file `src/timing.zig`, its `Phase` and the phase names `other`, `parse`, `translate`, `check`, `normalize` and `arith`; the files `bench/generate.zig`, `bench/bench.zig` and `bench/generated.zig`; the option `-Dbudget-ms`; the generated file's function and type names, such as `boundedAdd` and `Shade`; and the bench's output wording, such as `bench: X.XXXs total, budget Y.YYYs`, its phase labels and `at or over the ... budget`.

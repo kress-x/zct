@@ -7,6 +7,7 @@ const files = @import("files.zig");
 const source = @import("source.zig");
 const annotations = @import("annotations.zig");
 const translate = @import("translate.zig");
+const timing = @import("timing.zig");
 
 /// The process exit status.
 pub const Status = enum(u8) {
@@ -57,14 +58,20 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
                 return .cannot_run;
             },
         };
+        var outer = timing.enter(.parse);
         const tree = try std.zig.Ast.parse(arena.allocator(), text, .{});
+        timing.leave(outer);
         var messages: std.ArrayList(source.Message) = .empty;
         if (tree.errors.len > 0) {
             try source.appendParseError(arena.allocator(), tree, 0, text.len, &messages);
         } else {
+            outer = timing.enter(.parse);
             const blocks = try annotations.scan(arena.allocator(), tree, &messages);
+            timing.leave(outer);
             var summary: translate.Summary = .{};
+            outer = timing.enter(.translate);
             try translate.checkFile(gpa, arena.allocator(), tree, blocks, &messages, &summary);
+            timing.leave(outer);
             try source.sortByLocation(arena.allocator(), messages.items);
             checked += summary.checked;
             for (summary.trusted.items) |message| {

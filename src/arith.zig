@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const normalize = @import("normalize.zig");
 const check = @import("check.zig");
+const timing = @import("timing.zig");
 const Core = core.Core;
 const Value = normalize.Value;
 
@@ -81,6 +82,8 @@ pub const Error = Allocator.Error || error{
 /// `gpa` holds the procedure's own data until it returns; what it returns
 /// is allocated from the core's arena.
 pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
+    const outer = timing.enter(.arith);
+    defer timing.leave(outer);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
@@ -145,6 +148,8 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
 /// note when it gives up. All of them when the goal has no atoms, or when a
 /// fact or the goal does not translate. Allocated from the core's arena.
 pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value) Allocator.Error![]const *const Value {
+    const outer = timing.enter(.arith);
+    defer timing.leave(outer);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
