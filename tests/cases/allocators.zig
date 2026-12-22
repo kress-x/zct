@@ -143,24 +143,20 @@ fn arena(gpa: Allocator) !u8 {
 
 const Holder = struct { list: ArrayList(u32) };
 
-/// The receiver of a method must be a local or a parameter, ...
+/// The receiver of a method may be a field of what a pointer points at, ...
 fn fieldReceiver(gpa: Allocator, h: *Holder) !void {
-    // expect: 150:9: error: unsupported construct: call to 'h.list.append'
-    // expect: 150:9: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     try h.list.append(gpa, 1);
 }
 
-/// ... not a pointer when the method takes a value, ...
+/// ... or a pointer when the method takes a value, ...
 fn pointerReceiver(p: *Allocator) !void {
-    // expect: 156:20: error: unsupported construct: call of 'alloc', which takes a value, through the pointer 'p'
     const xs = try p.alloc(u8, 1);
     p.free(xs);
 }
 
-/// ... and a call that takes it by pointer must not be inside an
-/// expression that branches.
+/// ... and a call that takes it by pointer may be inside an expression
+/// that branches.
 fn inBranch(gpa: Allocator, c: bool) void {
-    // expect: 165:23: error: unsupported construct: call of 'allocator' on 'a' inside an expression that branches
     var a = std.heap.ArenaAllocator.init(gpa);
     const al = if (c) a.allocator() else gpa;
     _ = al;
@@ -169,7 +165,7 @@ fn inBranch(gpa: Allocator, c: bool) void {
 
 /// An `ArrayList` has no literal: its fields are not all in the table.
 fn literal() usize {
-    // expect: 173:33: error: unsupported construct: 'std.ArrayList(u8)' literal
+    // expect: 169:33: error: unsupported construct: 'std.ArrayList(u8)' literal
     const list: ArrayList(u8) = .{ .items = &.{}, .capacity = 0, .pointer_stability = .{} };
     return list.items.len;
 }
@@ -181,22 +177,21 @@ const Point = struct {
     }
 };
 
-/// A method of a struct of the file is unsupported, ...
+/// A method of a struct of the file is a call like any other, ...
 fn fileMethod(p: Point) u8 {
-    // expect: 188:12: error: unsupported construct: call to 'p.get'
-    // expect: 188:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     return p.get();
 }
 
-/// ... and so is one that the table does not declare.
+/// ... and one that the table does not declare is an unchecked call, whose
+/// result zct does not know to be an error union.
 fn undeclared(gpa: Allocator) !void {
-    // expect: 196:9: error: unsupported construct: call to 'list.ensureTotalCapacity'
-    // expect: 196:9: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    // expect: 190:5: error: unsupported construct: 'try' on '@TypeOf(list.ensureTotalCapacity(gpa, 4))'
     var list: ArrayList(u32) = .empty;
     try list.ensureTotalCapacity(gpa, 4);
     list.deinit(gpa);
 }
-// expect: zct: 19 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+// expect: 190:9: note: 'list.ensureTotalCapacity' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: zct: 19 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);

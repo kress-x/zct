@@ -23,12 +23,12 @@ fn inc(comptime T: type, a: T) T {
     // expect: 32:14: note: known facts: a >= 0, a <= 255
     // expect: 32:14: note: the facts allow a = 255
     // expect: 32:14: note: to fix: assert a bound at the start of the function, or use '+%'
-    // expect: 221:9: note: when 'inc' is called here with T = u8
+    // expect: 220:9: note: when 'inc' is called here with T = u8
     // expect: 32:14: error: cannot prove a + 1 <= 65535 (u16 overflow)
     // expect: 32:14: note: known facts: a >= 0, a <= 65535
     // expect: 32:14: note: the facts allow a = 65535
     // expect: 32:14: note: to fix: assert a bound at the start of the function, or use '+%'
-    // expect: 222:9: note: when 'inc' is called here with T = u16
+    // expect: 221:9: note: when 'inc' is called here with T = u16
     return a + 1;
 }
 
@@ -39,7 +39,7 @@ fn widen(comptime T: type, a: u8) T {
     // expect: 44:14: note: known facts: a >= 0, a <= 255
     // expect: 44:14: note: the facts allow a = 255
     // expect: 44:14: note: to fix: assert a bound at the start of the function, or use '+%'
-    // expect: 224:9: note: when 'widen' is called here with T = u8
+    // expect: 223:9: note: when 'widen' is called here with T = u8
     const w: T = a;
     return w + 1;
 }
@@ -56,11 +56,11 @@ fn square(x: anytype) @TypeOf(x) {
     // expect: 64:14: error: cannot prove x * x <= 255 (u8 overflow)
     // expect: 64:14: note: known facts: x >= 0, x <= 255
     // expect: 64:14: note: to fix: assert a bound at the start of the function, or use '*%'
-    // expect: 226:9: note: when 'square' is called here with @TypeOf(x) = u8
+    // expect: 225:9: note: when 'square' is called here with @TypeOf(x) = u8
     // expect: 64:18: error: cannot prove x * x + 1 <= 255 (u8 overflow)
     // expect: 64:18: note: known facts: x >= 0, x <= 255, x * x <= 255
     // expect: 64:18: note: to fix: assert a bound at the start of the function, or use '+%'
-    // expect: 226:9: note: when 'square' is called here with @TypeOf(x) = u8
+    // expect: 225:9: note: when 'square' is called here with @TypeOf(x) = u8
     return x * x + 1;
 }
 
@@ -75,7 +75,7 @@ fn lastIndex(xs: anytype) usize {
     // expect: 79:19: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615
     // expect: 79:19: note: the facts allow xs.len = 0
     // expect: 79:19: note: to fix: assert a bound at the start of the function, or use '-%'
-    // expect: 228:9: note: when 'lastIndex' is called here with @TypeOf(xs) = []const u8
+    // expect: 227:9: note: when 'lastIndex' is called here with @TypeOf(xs) = []const u8
     return xs.len - 1;
 }
 
@@ -117,7 +117,7 @@ fn both(comptime T: type, x: anytype, a: T) T {
     // expect: 122:14: note: known facts: a >= 0, a <= 255
     // expect: 122:14: note: the facts allow a = 255
     // expect: 122:14: note: to fix: assert a bound at the start of the function, or use '+%'
-    // expect: 230:9: note: when 'both' is called here with T = u8, @TypeOf(x) = i32
+    // expect: 229:9: note: when 'both' is called here with T = u8, @TypeOf(x) = i32
     _ = x;
     return a + 1;
 }
@@ -180,19 +180,18 @@ fn idle(comptime T: type, a: T) T {
     return a + 1;
 }
 
-/// zct does not check a call that passes a comptime value, nor a call
-/// that passes an address for an `anytype` parameter.
+/// zct does not check a call that passes a comptime value.
 fn fill(comptime T: type, comptime n: usize, a: T) [n]T {
     return @splat(a);
 }
 
 fn useFill(a: u8) [2]u8 {
-    // expect: 191:12: error: unsupported construct: call of 'fill', which has a 'comptime' parameter
+    // expect: 190:12: error: unsupported construct: call of 'fill', which has a 'comptime' parameter
     return fill(u8, 2, a);
 }
 
+/// An `anytype` parameter may take an address.
 fn useIgnore(v: u8) u8 {
-    // expect: 196:12: error: unsupported construct: call of 'ignore' with an address for its 'anytype' parameter 'x'
     return ignore(&v, 0);
 }
 
@@ -200,8 +199,8 @@ fn useIgnore(v: u8) u8 {
 /// limit. Zig never ends compiling a call of it either, so the test does
 /// not reach it.
 fn grow(comptime T: type, a: T) T {
-    // expect: 205:9: error: unsupported construct: call of 'grow', which would make more than 32 instances of it
-    // expect: 205:9: note: when 'grow' is called here with T = ???????????????????????????????u8
+    // expect: 204:9: error: unsupported construct: call of 'grow', which would make more than 32 instances of it
+    // expect: 204:9: note: when 'grow' is called here with T = ???????????????????????????????u8
     _ = grow(?T, null);
     return a;
 }
@@ -211,9 +210,9 @@ fn start(a: u8) u8 {
 }
 
 fn user(a: u8, b: u8, c: i32, d: i32, e: u16, xs: []const u8) i32 {
-    // expect: 225:9: error: cannot prove a > 0 (precondition)
-    // expect: 225:9: note: known facts: a >= 0, a <= 255, b >= 0, b <= 255, m >= 0, m <= 255, a <= m, b <= m
-    // expect: 225:9: note: the facts allow a = 0, m = 0, b = 0
+    // expect: 224:9: error: cannot prove a > 0 (precondition)
+    // expect: 224:9: note: known facts: a >= 0, a <= 255, b >= 0, b <= 255, m >= 0, m <= 255, a <= m, b <= m
+    // expect: 224:9: note: the facts allow a = 0, m = 0, b = 0
     // expect: 49:5: note: precondition of 'dec' declared here
     const m = max(u8, a, b);
     assert(m >= a);
@@ -237,7 +236,7 @@ fn user(a: u8, b: u8, c: i32, d: i32, e: u16, xs: []const u8) i32 {
 
 // expect: 174:1: note: 'atMost' is trusted: zct does not check its body
 // expect: 179:1: note: 'idle' is unchecked: no checked code calls this generic function
-// expect: 185:1: note: 'fill' is unchecked: no checked code calls this generic function
+// expect: 184:1: note: 'fill' is unchecked: no checked code calls this generic function
 // expect: zct: 19 functions checked, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {

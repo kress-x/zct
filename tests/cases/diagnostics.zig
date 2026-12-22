@@ -45,10 +45,15 @@ fn at(xs: []const u8, i: usize) u8 {
     return xs[i];
 }
 
-fn prefix(xs: []const u8, ys: []const u8) bool {
-    // expect: 51:12: error: unsupported construct: call to 'std.mem.startsWith'
+fn doubled(x: u8) u8 {
+    // expect: 51:12: error: unsupported construct: call to 'scaled'
     // expect: 51:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
-    return std.mem.startsWith(u8, xs, ys);
+    return scaled(2, x);
+}
+
+//@ trusted
+fn scaled(comptime by: u8, x: u8) u8 {
+    return x *% by;
 }
 
 /// A call bound to a `const` goes by that name in the facts.
@@ -56,10 +61,10 @@ fn sumTwo(xs: []const u8) u8 {
     assert(xs.len > 1);
     const a = get(xs, 0);
     const b = get(xs, 1);
-    // expect: 63:14: error: cannot prove a + b <= 255 (u8 overflow)
-    // expect: 63:14: note: known facts: a >= 0, a <= 255, b >= 0, b <= 255
-    // expect: 63:14: note: the facts allow a = 255, b = 1
-    // expect: 63:14: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 68:14: error: cannot prove a + b <= 255 (u8 overflow)
+    // expect: 68:14: note: known facts: a >= 0, a <= 255, b >= 0, b <= 255
+    // expect: 68:14: note: the facts allow a = 255, b = 1
+    // expect: 68:14: note: to fix: assert a bound at the start of the function, or use '+%'
     return a + b;
 }
 
@@ -68,9 +73,9 @@ fn sumTwo(xs: []const u8) u8 {
 fn ordered(x: u8, y: u8) void {
     assert(x > 0);
     if (y == 0) return;
-    // expect: 74:5: error: cannot prove x < y (assert)
-    // expect: 74:5: note: known facts: x >= 0, x <= 255, y >= 0, y <= 255, x > 0, y != 0
-    // expect: 74:5: note: the facts allow y = 1, x = 1
+    // expect: 79:5: error: cannot prove x < y (assert)
+    // expect: 79:5: note: known facts: x >= 0, x <= 255, y >= 0, y <= 255, x > 0, y != 0
+    // expect: 79:5: note: the facts allow y = 1, x = 1
     assert(x < y);
 }
 
@@ -80,7 +85,9 @@ test "each function runs on values that do not trap" {
     _ = first(&xs, 0);
     _ = ratio(4, 2);
     _ = at(&xs, 1);
-    _ = prefix(&xs, &xs);
+    _ = doubled(2);
     _ = sumTwo(&xs);
     ordered(1, 2);
 }
+
+// expect: 55:1: note: 'scaled' is trusted: zct does not check its body

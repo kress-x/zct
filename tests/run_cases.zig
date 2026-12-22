@@ -3,8 +3,9 @@
 //! zct must print, without the case's path, such as
 //! `// expect: 2:16: error: expected ';' after statement`; zct must print
 //! those lines in order and nothing else, and exit with status 1 when one is
-//! an error and 0 otherwise. A line that starts with `zct: `, such as the
-//! summary, is not about a place in the case and takes no path.
+//! an error and 0 otherwise. A line that does not start with a number is
+//! taken as it is: one that starts with `zct: `, such as the summary, is not
+//! about a place, and one about a place in another file names that file.
 //!
 //! Notes and the summary are opt-in, so that a case about one error need
 //! not spell out every note: a case that expects no note is compared
@@ -89,7 +90,7 @@ fn expectations(arena: Allocator, path: []const u8, text: []const u8) Allocator.
         const trimmed = std.mem.trimStart(u8, line, " \t");
         if (!std.mem.startsWith(u8, trimmed, marker)) continue;
         const rest = trimmed[marker.len..];
-        try lines.append(arena, if (std.mem.startsWith(u8, rest, own)) rest else try std.mem.concat(arena, u8, &.{ path, ":", rest }));
+        try lines.append(arena, if (rest.len > 0 and std.ascii.isDigit(rest[0])) try std.mem.concat(arena, u8, &.{ path, ":", rest }) else rest);
     }
     return lines.items;
 }
@@ -143,12 +144,13 @@ const testing = std.testing;
 test "expectations are the expect comments in order, with the case's path" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const text = "// expect: 1:1: error: a\nconst a = 1; // expect: 9:9: error: not a whole line\n    // expect: 3:5: note: b\n// expect: zct: 1 function checked\n";
+    const text = "// expect: 1:1: error: a\nconst a = 1; // expect: 9:9: error: not a whole line\n    // expect: 3:5: note: b\n// expect: lib/y.zig:2:1: note: c\n// expect: zct: 1 function checked\n";
     const lines = try expectations(arena.allocator(), "x.zig", text);
-    try testing.expectEqual(3, lines.len);
+    try testing.expectEqual(4, lines.len);
     try testing.expectEqualStrings("x.zig:1:1: error: a", lines[0]);
     try testing.expectEqualStrings("x.zig:3:5: note: b", lines[1]);
-    try testing.expectEqualStrings("zct: 1 function checked", lines[2]);
+    try testing.expectEqualStrings("lib/y.zig:2:1: note: c", lines[2]);
+    try testing.expectEqualStrings("zct: 1 function checked", lines[3]);
 }
 
 test "a case is compared without notes or the summary unless it expects them" {

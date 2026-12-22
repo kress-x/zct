@@ -1,5 +1,8 @@
 //! Containers that tests/cases/containers.zig uses from another file.
 
+const std = @import("std");
+const assert = std.debug.assert;
+
 const Coordinate = u16;
 
 pub const Point = struct {
@@ -9,6 +12,17 @@ pub const Point = struct {
 
     pub const factor: u8 = 2;
     pub const Kind = enum { near, far };
+
+    pub fn origin() Point {
+        return .{ .x = 0 };
+    }
+
+    //@ check
+    //@ ensures |r| r <= most
+    pub fn halved(p: Point, most: u16) u16 {
+        assert(most < 1000);
+        return @min(p.x / 2, most);
+    }
 };
 
 pub const Shape = union(enum) {
@@ -16,6 +30,10 @@ pub const Shape = union(enum) {
     circle: Circle,
 
     pub const Circle = struct { center: Point, radius: u8 };
+
+    pub fn reset(s: *Shape) void {
+        s.* = .dot;
+    }
 };
 
 pub fn List(comptime T: type) type {
@@ -23,6 +41,11 @@ pub fn List(comptime T: type) type {
         items: []const T,
 
         pub const Node = struct { data: T, next: ?*const @This() };
+
+        pub fn at(xs: @This(), i: usize) T {
+            assert(i < xs.items.len);
+            return xs.items[i];
+        }
     };
 }
 

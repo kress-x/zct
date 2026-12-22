@@ -1,9 +1,9 @@
 //! Calls through an `@import` that zct cannot resolve, such as of a module
 //! that no `--module` names, are unchecked calls: their result is any value
 //! of the type the code declares for it, and they may write through any
-//! argument. The summary counts each and names each callee in a note. A
-//! call whose result has no declared type is unsupported. This case does
-//! not compile, as the module is missing.
+//! argument. The summary counts each and names each callee in a note. The
+//! result of a call with no declared type is opaque. This case does not
+//! compile, as the module is missing.
 const std = @import("std");
 const assert = std.debug.assert;
 const extra = @import("extra");
@@ -59,7 +59,7 @@ fn looped(items: []const u8) u8 {
 /// zct cannot tell the type of an operand of `+%`.
 //@ check
 fn operand(a: u8) u8 {
-    // expect: 63:12: error: unsupported construct: call of 'extra.pick' through @import("extra"), which zct cannot resolve, where nothing declares the type of its result
+    // expect: 63:26: error: unsupported construct: '+%' on '@TypeOf(extra.pick(a))' and 'comptime_int'
     return extra.pick(a) +% 1;
 }
 
@@ -72,15 +72,14 @@ fn nested(a: u8) u8 {
 /// `extra` must start the name: here it names a field.
 //@ check
 fn field(a: u8) u8 {
-    // expect: 77:12: error: unsupported construct: call to 'make().extra.pick'
-    // expect: 77:12: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    // expect: 76:18: error: unsupported construct: field access
     return make().extra.pick(a);
 }
 
 /// Ghost code makes no calls, not even through a module.
 //@ check
 fn ghostly(a: u8) u8 {
-    // expect: 84:23: error: unsupported construct: call in ghost code
+    // expect: 83:23: error: unsupported construct: call in ghost code
     //@ const k: u8 = extra.pick(a);
     return a;
 }
@@ -89,4 +88,5 @@ fn ghostly(a: u8) u8 {
 // expect: 31:5: note: 'extra.touch' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
 // expect: 39:5: note: 'extra.fill' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
 // expect: 69:12: note: 'extra.sub.pick' is unchecked: zct cannot resolve @import("extra"), so it assumes only its result's type where checked code calls it
-// expect: zct: 9 functions checked, 0 trusted, 7 unchecked calls, 0 calls from unchecked code
+// expect: 76:12: note: 'make' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
+// expect: zct: 9 functions checked, 0 trusted, 9 unchecked calls, 0 calls from unchecked code

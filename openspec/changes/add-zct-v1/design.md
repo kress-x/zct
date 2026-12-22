@@ -298,6 +298,16 @@ How containers and opaque types map to the core (Claude's calls, made in task 4.
 - Where an opaque type meets another type, zct cannot tell whether Zig coerces the value, so the result is any value of the type expected (`anyValue`). That is sound because Zig rejects the file if it does not coerce.
 - A default of a field in another file is read if it is a literal or the name of an integer constant, and is any value of its type otherwise.
 
+How method calls and unknown callees are checked (Claude's calls, made in task 4.15, replacing parts of the notes of 4.5, 4.6 and 4.7):
+
+- `x.f(...)` looks for `f` in the container of `x`, one level behind a pointer. The receiver is passed as it is, as `&x` or as `x.*`, whichever the first parameter takes. `T.f(...)`, `a.T.f(...)` and `.f(...)` are calls of the same function with no receiver. Facts print the call as the code writes it.
+- `&x` may stand anywhere an expression may, for a local, a field of one, or a place behind a pointer or in a slice. An address of a part of a local makes the whole local escape. An arm of a join that takes an address makes its local escape after the join.
+- The methods of a container that a function of the file returns are checked once per set of type arguments, those of the container followed by the method's own. A generic function of another file, and a function in the body of another, are not checked: their precondition is still an obligation at the call, since it is written in the source, but their `ensures` is not assumed, since nothing proves it.
+- A call whose function zct cannot find, or has no contract for, is an unchecked call. It gives an opaque value named after the call, and may write all that its arguments reach. The note says which of the three reasons holds: an import that does not resolve, a function of `std` outside the table, or a declaration zct does not find.
+- A contract may name the fields of a struct parameter taken by value, as in `assert(self.low <= self.high)`. One that reads memory through a pointer still makes no precondition.
+- The call graph for recursion does not know the types of receivers, so `x.f(...)` is an edge to every function of the file named `f`, unless `x` starts with the name of an import. This may ask for a `decreases` where there is no recursion, never the reverse.
+- Before a loop, zct tells whether a method call in its body may write from the type of the receiver where it can read it from declarations, and assumes that it may write otherwise.
+
 How pointers and memory map to the core (Claude's calls, made in task 4.5):
 
 - `*T` and `*const T` are `Ptr(T)` and `PtrConst(T)`. `p.*` is the new built-in `load(T, p, m)`, and `p.f` a field of it, as Zig dereferences there. `xs[i]` is `at(T, xs, m, i, l, u)`, which now takes `m` too. `m` is erased: it is the version of the memory of `T`, which holds what slices and pointers to values of `T` point at. The translator keeps one local per type for it, named `(memory)`, which no code can name, whose value is a number that is used once. A write that may reach a value of `T` gives that memory a new number, so a read before the write and one after are different terms, and no fact about the first speaks about the second. A type's memory is made where a path first reads it, with a number no fact mentions.

@@ -512,7 +512,7 @@ test "facts about a call of another file's function name it by its import" {
     );
 }
 
-test "a struct of another file is read there, and a generic function of one is unsupported" {
+test "a struct of another file is read there, and a call of a generic function of one is unchecked" {
     try expectFiles(&.{
         .{
             "lib/types.zig",
@@ -538,9 +538,9 @@ test "a struct of another file is read there, and a generic function of one is u
             \\}
             \\
         },
-    }, .errors, &.{ "check", "src" },
-        \\src/main.zig:10:12: error: unsupported construct: call of 'types.same', a generic function of another file
-        \\zct: 2 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+    }, .ok, &.{ "check", "src" },
+        \\lib/types.zig:3:5: note: 'same' is unchecked: zct assumes only its signature where checked code calls it
+        \\zct: 2 functions checked, 0 trusted, 1 unchecked call, 0 calls from unchecked code
         \\
     );
 }

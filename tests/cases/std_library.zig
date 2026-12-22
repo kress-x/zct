@@ -2,7 +2,7 @@
 //! zct knows the contracts of the functions that src/std_table.zig
 //! declares, knows the values of `std.math.maxInt` and `std.math.minInt`,
 //! and gives `@min` and `@max` the types Zig gives them. A call to any
-//! other function of `std` is unsupported.
+//! other function of `std` is an unchecked call.
 //@ check
 const std = @import("std");
 const assert = std.debug.assert;
@@ -62,10 +62,9 @@ fn same(xs: []const u8, ys: []const u8) bool {
     return std.mem.eql(u8, xs, ys);
 }
 
-/// A function of `std` that the table does not declare is unsupported.
+/// A function of `std` that the table does not declare may write what its
+/// arguments reach, but cannot change a length.
 fn sort(xs: []u8) void {
-    // expect: 69:5: error: unsupported construct: call to 'std.sort.pdq'
-    // expect: 69:5: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
     std.sort.pdq(u8, xs, {}, std.sort.asc(u8));
 }
 
@@ -88,10 +87,10 @@ fn below(x: u16) u16 {
 }
 
 fn upTo(x: u16) u16 {
-    // expect: 96:14: error: cannot prove x + 1 <= 65535 (u16 overflow)
-    // expect: 96:14: note: known facts: x >= 0, x <= 65535
-    // expect: 96:14: note: the facts allow x = 65535
-    // expect: 96:14: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 95:14: error: cannot prove x + 1 <= 65535 (u16 overflow)
+    // expect: 95:14: note: known facts: x >= 0, x <= 65535
+    // expect: 95:14: note: the facts allow x = 65535
+    // expect: 95:14: note: to fix: assert a bound at the start of the function, or use '+%'
     assert(x <= maxInt(u16));
     return x + 1;
 }
@@ -120,19 +119,19 @@ fn atLeastOne(n: u32, d: u32) u32 {
 }
 
 fn pastEnd(xs: []const u8, i: usize) u8 {
-    // expect: 127:14: error: cannot prove @min(i, xs.len) < xs.len (index out of bounds)
-    // expect: 127:14: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, i >= 0, i <= 18446744073709551615, @min(i, xs.len) <= i, @min(i, xs.len) <= xs.len, @min(i, xs.len) == i or @min(i, xs.len) == xs.len
-    // expect: 127:14: note: the facts allow xs.len = 0, @min(i, xs.len) = 0, i = 0
-    // expect: 127:14: note: to fix: test 'if (@min(i, xs.len) < xs.len)' first, or assert it at the start of the function
+    // expect: 126:14: error: cannot prove @min(i, xs.len) < xs.len (index out of bounds)
+    // expect: 126:14: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, i >= 0, i <= 18446744073709551615, @min(i, xs.len) <= i, @min(i, xs.len) <= xs.len, @min(i, xs.len) == i or @min(i, xs.len) == xs.len
+    // expect: 126:14: note: the facts allow xs.len = 0, @min(i, xs.len) = 0, i = 0
+    // expect: 126:14: note: to fix: test 'if (@min(i, xs.len) < xs.len)' first, or assert it at the start of the function
     return xs[@min(i, xs.len)];
 }
 
 /// `@max(i, j)` may be `j`, which nothing bounds.
 fn onlyFirst(xs: []const u8, i: usize, j: usize) u8 {
-    // expect: 137:14: error: cannot prove @max(i, j) < xs.len (index out of bounds)
-    // expect: 137:14: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, i >= 0, i <= 18446744073709551615, j >= 0, j <= 18446744073709551615, i < xs.len, i <= @max(i, j), j <= @max(i, j), @max(i, j) == i or @max(i, j) == j
-    // expect: 137:14: note: the facts allow xs.len = 1, @max(i, j) = 1, i = 0, j = 1
-    // expect: 137:14: note: to fix: test 'if (@max(i, j) < xs.len)' first, or assert it at the start of the function
+    // expect: 136:14: error: cannot prove @max(i, j) < xs.len (index out of bounds)
+    // expect: 136:14: note: known facts: xs.len >= 0, xs.len <= 18446744073709551615, i >= 0, i <= 18446744073709551615, j >= 0, j <= 18446744073709551615, i < xs.len, i <= @max(i, j), j <= @max(i, j), @max(i, j) == i or @max(i, j) == j
+    // expect: 136:14: note: the facts allow xs.len = 1, @max(i, j) = 1, i = 0, j = 1
+    // expect: 136:14: note: to fix: test 'if (@max(i, j) < xs.len)' first, or assert it at the start of the function
     assert(i < xs.len);
     return xs[@max(i, j)];
 }
@@ -149,10 +148,10 @@ fn capped(x: u32) u8 {
 
 /// ... and this sum can pass 255.
 fn cappedOver(x: u32) u8 {
-    // expect: 158:14: error: cannot prove m + 56 <= 255 (u8 overflow)
-    // expect: 158:14: note: known facts: x >= 0, x <= 4294967295, @min(x, 200) <= x, @min(x, 200) <= 200, @min(x, 200) == x or @min(x, 200) == 200
-    // expect: 158:14: note: the facts allow @min(x, 200) = 200, x = 200
-    // expect: 158:14: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 157:14: error: cannot prove m + 56 <= 255 (u8 overflow)
+    // expect: 157:14: note: known facts: x >= 0, x <= 4294967295, @min(x, 200) <= x, @min(x, 200) <= 200, @min(x, 200) == x or @min(x, 200) == 200
+    // expect: 157:14: note: the facts allow @min(x, 200) = 200, x = 200
+    // expect: 157:14: note: to fix: assert a bound at the start of the function, or use '+%'
     const k: u16 = 200;
     const m = @min(x, k);
     return m + 56;
@@ -165,19 +164,19 @@ fn toLimit(x: usize) u4 {
 
 /// i8 for operands u8, u16 and i8, as the error shows.
 fn smallest(a: u8, b: u16, c: i8) i8 {
-    // expect: 172:26: error: cannot prove @min(a, b, c) - 1 >= -128 (i8 overflow)
-    // expect: 172:26: note: known facts: a >= 0, a <= 255, b >= 0, b <= 65535, c >= -128, c <= 127, @min(a, b) <= a, @min(a, b) <= b, @min(a, b) == a or @min(a, b) == b, @min(@min(a, b), c) <= @min(a, b), @min(@min(a, b), c) <= c, @min(@min(a, b), c) == @min(a, b) or @min(@min(a, b), c) == c, @min(@min(a, b), c) - 1 <= 127
-    // expect: 172:26: note: the facts allow @min(@min(a, b), c) = -128, @min(a, b) = 0, c = -128, a = 0, b = 0
-    // expect: 172:26: note: to fix: assert a bound at the start of the function, or use '-%'
+    // expect: 171:26: error: cannot prove @min(a, b, c) - 1 >= -128 (i8 overflow)
+    // expect: 171:26: note: known facts: a >= 0, a <= 255, b >= 0, b <= 65535, c >= -128, c <= 127, @min(a, b) <= a, @min(a, b) <= b, @min(a, b) == a or @min(a, b) == b, @min(@min(a, b), c) <= @min(a, b), @min(@min(a, b), c) <= c, @min(@min(a, b), c) == @min(a, b) or @min(@min(a, b), c) == c, @min(@min(a, b), c) - 1 <= 127
+    // expect: 171:26: note: the facts allow @min(@min(a, b), c) = -128, @min(a, b) = 0, c = -128, a = 0, b = 0
+    // expect: 171:26: note: to fix: assert a bound at the start of the function, or use '-%'
     return @min(a, b, c) - 1;
 }
 
 /// u8 for operands i8 and u8, as the greater is never negative.
 fn greatest(a: i8, b: u8) u8 {
-    // expect: 181:23: error: cannot prove @max(a, b) + 1 <= 255 (u8 overflow)
-    // expect: 181:23: note: known facts: a >= -128, a <= 127, b >= 0, b <= 255, a <= @max(a, b), b <= @max(a, b), @max(a, b) == a or @max(a, b) == b
-    // expect: 181:23: note: the facts allow @max(a, b) = 255, a = 0, b = 255
-    // expect: 181:23: note: to fix: assert a bound at the start of the function, or use '+%'
+    // expect: 180:23: error: cannot prove @max(a, b) + 1 <= 255 (u8 overflow)
+    // expect: 180:23: note: known facts: a >= -128, a <= 127, b >= 0, b <= 255, a <= @max(a, b), b <= @max(a, b), @max(a, b) == a or @max(a, b) == b
+    // expect: 180:23: note: the facts allow @max(a, b) = 255, a = 0, b = 255
+    // expect: 180:23: note: to fix: assert a bound at the start of the function, or use '+%'
     return @max(a, b) + 1;
 }
 
@@ -198,11 +197,13 @@ fn largest(xs: []const u8) u8 {
 /// zct cannot tell whether a payload is known at compile time, so it
 /// cannot give the result type.
 fn payload(xs: []const u8, x: u8) u8 {
-    // expect: 202:62: error: unsupported construct: operand of '@min' that zct cannot tell is known at compile time or not
+    // expect: 201:62: error: unsupported construct: operand of '@min' that zct cannot tell is known at compile time or not
     if (std.mem.indexOfScalar(u8, xs, x)) |i| return @min(x, i);
     return 0;
 }
-// expect: zct: 26 functions checked, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+// expect: 68:5: note: 'std.sort.pdq' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 68:30: note: 'std.sort.asc' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: zct: 26 functions checked, 0 trusted, 2 unchecked calls, 0 calls from unchecked code
 
 test "each function runs on values that do not trap" {
     var xs = [_]u8{ 3, 0, 1 };

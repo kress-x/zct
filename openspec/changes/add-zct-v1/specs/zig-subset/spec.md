@@ -73,7 +73,7 @@ A function with `comptime T: type` or `anytype` parameters SHALL be checked once
 - **THEN** the error carries a note naming `T = u8` and the call site that passed it
 
 ### Requirement: Standard library contracts
-zct SHALL hold built-in contracts for a fixed table of standard library functions and builtins, including `std.math.maxInt`, `std.math.minInt`, `std.debug.assert`, `std.mem.eql`, `std.mem.indexOfScalar`, `@min`, `@max`, `@memcpy`, and the allocator and container functions the ownership capability names. Any other standard library call in a checked function SHALL be an unsupported-construct error.
+zct SHALL hold built-in contracts for a fixed table of standard library functions and builtins, including `std.math.maxInt`, `std.math.minInt`, `std.debug.assert`, `std.mem.eql`, `std.mem.indexOfScalar`, `@min`, `@max`, `@memcpy`, and the allocator and container functions the ownership capability names. Any other standard library call in a checked function SHALL count as a call to an unchecked function.
 
 #### Scenario: indexOfScalar result in bounds
 - **WHEN** checked code reads `xs[i]` inside `if (std.mem.indexOfScalar(u8, xs, v)) |i|`
@@ -81,14 +81,32 @@ zct SHALL hold built-in contracts for a fixed table of standard library function
 
 #### Scenario: Standard library call outside the table
 - **WHEN** a checked function calls `std.sort.pdq`
-- **THEN** zct reports an unsupported-construct error that suggests a `trusted` wrapper with a contract
+- **THEN** zct reports no error, assumes that the call may write what its arguments reach, and the summary names `std.sort.pdq` as an unchecked call
 
 ### Requirement: Calls to unchecked functions
-A call from checked code to an unchecked function SHALL return any value of its Zig return type and create no obligation. The summary SHALL count these calls and name the functions. When zct cannot tell the return type without evaluating comptime code, the result SHALL be opaque.
+A call from checked code to an unchecked function SHALL return any value of its Zig return type and create no obligation. The summary SHALL count these calls and name the functions. When zct cannot find the function's declaration, or cannot tell the return type without evaluating comptime code, the result SHALL be opaque.
 
 #### Scenario: Unchecked callee
 - **WHEN** a checked function calls an unchecked `fn parse(s: []const u8) u32`
 - **THEN** zct assumes only that the result is a `u32`, and the summary names `parse` as an unchecked call
+
+### Requirement: Declared functions that are not checked
+A call of a generic function of another file, or of a function declared in the body of another, SHALL keep the function's precondition as an obligation, assume nothing of its result but the type, and count as a call to an unchecked function.
+
+#### Scenario: Generic container of another file
+- **WHEN** a checked function calls `xs.at(0)` on a `geometry.List(u8)` whose `at` is a method of what a generic function returns
+- **THEN** zct reports no error when the precondition holds, and the summary names `at` as an unchecked call
+
+### Requirement: Method calls
+zct SHALL resolve `x.f(...)`, `T.f(...)`, `a.b.f(...)` and `.f(...)` where a type is expected to the function `f` that the container declares, in this file or another, and SHALL pass the receiver `x`, `&x` or `x.*` as Zig does. The call SHALL have the contract of `f`. After a call that may write through its receiver, zct SHALL forget what it knew about the receiver.
+
+#### Scenario: Contract of a method
+- **WHEN** a checked function calls `c.above(by)` and `above` starts with `assert(by < 100)`
+- **THEN** zct reports the precondition it cannot prove, at the call
+
+#### Scenario: Method that writes through its receiver
+- **WHEN** a checked function proves `c.n == 1`, calls `c.bump()`, whose parameter is `*Counter`, and asserts `c.n == 1` again
+- **THEN** zct reports that it cannot prove the second assert
 
 ### Requirement: Calls from unchecked code
 zct SHALL scan every function in the files it is given for calls it can resolve without type inference, `f(...)`, `mod.f(...)` and `Type.f(...)`. A call from unchecked code or a `trusted` body to a checked function with a precondition SHALL be a warning, and the summary SHALL count these calls. Calls from `test` blocks SHALL be exempt.

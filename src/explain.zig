@@ -346,7 +346,8 @@ const Printer = struct {
     }
 
     /// The binder at `level` applied to `spine`: a variable, or a call of a
-    /// function the body calls, by its parameters.
+    /// function the body calls, by its parameters, or of a method, whose
+    /// name starts with a `.`.
     fn call(p: *Printer, w: *Writer, level: u32, spine: normalize.Spine) (Writer.Error || Allocator.Error)!void {
         const name = if (level < p.names.levels.len) p.names.levels[level] else "?";
         if (spine == null) return w.writeAll(name);
@@ -361,7 +362,16 @@ const Printer = struct {
         }
         // The number that tells calls apart comes first, and the proofs of
         // the precondition last.
-        const operands = if (arity) |n| all.items[1..][0..@min(n, all.items.len - 1)] else all.items;
+        var operands: []const *const Value = if (arity) |n| all.items[1..][0..@min(n, all.items.len - 1)] else all.items;
+        // A method's call starts with its receiver, which Zig may pass by
+        // address.
+        if (name[0] == '.' and operands.len > 0) {
+            var receiver: Writer.Allocating = .init(p.arena);
+            try p.expr(&receiver.writer, operands[0], .primary);
+            const text = receiver.written();
+            try w.writeAll(if (std.mem.startsWith(u8, text, "&")) text[1..] else text);
+            operands = operands[1..];
+        }
         try w.print("{s}(", .{name});
         for (operands, 0..) |operand, i| {
             if (i > 0) try w.writeAll(", ");

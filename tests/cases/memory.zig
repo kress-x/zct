@@ -644,32 +644,35 @@ fn bumpBelowMax(xs: []u8, i: usize) void {
     if (xs[i] < 255) xs[i] += 1;
 }
 
-/// `&x` is supported only as an argument of a call for a pointer
-/// parameter, outside an expression that branches.
+/// An arm that passes `&x` may change `x`.
 fn addressInJoin(c: bool) u32 {
-    // expect: 652:26: error: unsupported construct: '&x' inside an expression that branches
     var x: u32 = 0;
     const y = if (c) get(&x) else 0;
     return x + y;
 }
 
+/// `x` may change through a pointer to it that a local keeps, ...
 fn addressKept() u32 {
-    // expect: 659:15: error: unsupported construct: '&' other than for a pointer argument of a call
     var x: u32 = 0;
     const p = &x;
     p.* = 1;
     return x;
 }
 
+/// ... and a field through a pointer to it.
 fn addressOfField(pair: *Pair) void {
-    // expect: 666:13: error: unsupported construct: '&' of 'pair.a', which is not a local
+    // expect: 669:5: error: cannot prove pair.b == before (assert)
+    // expect: 669:5: note: known facts: pair.*.b (earlier) >= 0, pair.*.b (earlier) <= 4294967295
+    // expect: 669:5: note: the facts allow pair.*.b = 1, pair.*.b (earlier) = 0
+    const before = pair.b;
     setFive(&pair.a);
+    assert(pair.b == before);
 }
 
 /// Zig rejects a write through a `*const` pointer, once the function is
 /// used; zct rejects it at once.
 fn throughConst(p: *const u32) void {
-    // expect: 673:5: error: unsupported construct: assignment through '*const u32'
+    // expect: 676:5: error: unsupported construct: assignment through '*const u32'
     p.* = 1;
 }
 
@@ -689,9 +692,9 @@ fn clearAny(xs: anytype) void {
 /// A loop judges a call of a generic function by its parameters' types
 /// with the call's types: `zeroHead(u8, ys)` may write.
 fn loopGenericWrites(xs: []u8, ys: []u8) void {
-    // expect: 698:5: error: cannot prove xs[0] == before (assert)
-    // expect: 698:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 698:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 701:5: error: cannot prove xs[0] == before (assert)
+    // expect: 701:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 701:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     for (0..2) |_| zeroHead(u8, ys);
@@ -708,9 +711,9 @@ fn loopGenericReads(xs: []u8, ys: []u8) void {
 
 /// An `anytype` parameter may be written through.
 fn loopAnytypeWrites(xs: []u8, ys: []u8) void {
-    // expect: 717:5: error: cannot prove xs[0] == before (assert)
-    // expect: 717:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 717:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 720:5: error: cannot prove xs[0] == before (assert)
+    // expect: 720:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 720:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     for (0..2) |_| clearAny(ys);
