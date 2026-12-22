@@ -107,6 +107,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
     const classification = try totality.classify(file_arena.allocator(), tree, blocks);
     const table: Table = try .parse(file_arena.allocator());
     var instances: std.ArrayList(Instance) = .empty;
+    var unchecked: std.AutoArrayHashMapUnmanaged(Node.Index, u32) = .empty;
     const notes = summary.notes.items.len;
     const file: File = .{
         .gpa = gpa,
@@ -119,6 +120,7 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
         .functions = classification.functions,
         .by_node = &classification.by_node,
         .instances = &instances,
+        .unchecked = &unchecked,
         .table = &table,
     };
     try file.recursion(classification.recursive_calls);
@@ -127,7 +129,42 @@ pub fn checkFile(gpa: Allocator, arena: Allocator, tree: Ast, blocks: []const Bl
     var i: usize = 0;
     while (i < instances.items.len) : (i += 1) try file.instance(i);
     try file.uncalled();
+    try file.uncheckedCallees();
     std.mem.sort(Message, summary.notes.items[notes..], {}, earlier);
+}
+
+/// Whether the type `node` of `tree` names its type through comptime code
+/// that zct does not evaluate: a call, a builtin call, an `if`, a
+/// `switch` or a block, inside the type's own syntax or at its top.
+fn comptimeType(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .call_one,
+        .call_one_comma,
+        .call,
+        .call_comma,
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        .if_simple,
+        .@"if",
+        .@"switch",
+        .switch_comma,
+        .block_two,
+        .block_two_semicolon,
+        .block,
+        .block_semicolon,
+        .@"comptime",
+        => true,
+        .optional_type => comptimeType(tree, tree.nodeData(node).node),
+        .error_union => comptimeType(tree, tree.nodeData(node).node_and_node[0]) or comptimeType(tree, tree.nodeData(node).node_and_node[1]),
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => comptimeType(tree, tree.fullPtrType(node).?.ast.child_type),
+        .array_type, .array_type_sentinel => {
+            const array = tree.fullArrayType(node).?;
+            return comptimeType(tree, array.ast.elem_count) or comptimeType(tree, array.ast.elem_type);
+        },
+        else => false,
+    };
 }
 
 fn earlier(_: void, a: Message, b: Message) bool {
@@ -141,8 +178,12 @@ pub const Summary = struct {
     /// counts once, however many of its instances are checked.
     checked: u32 = 0,
     trusted: u32 = 0,
-    /// One note per trusted function and per generic function that no
-    /// checked code calls, at its `fn` token, in the order of the file.
+    /// The calls from checked code to functions zct does not check, each
+    /// counted once, however many paths or instances translate it.
+    unchecked_calls: u32 = 0,
+    /// One note per trusted function, per generic function that no
+    /// checked code calls and per unchecked function that checked code
+    /// calls, at its `fn` token, in the order of the file.
     notes: std.ArrayList(Message) = .empty,
 };
 
@@ -357,6 +398,9 @@ const File = struct {
     /// The instances of checked generic functions to check, in the order
     /// that checked code calls them.
     instances: *std.ArrayList(Instance),
+    /// The calls from checked code to unchecked functions, by call node,
+    /// with the callee's index in `functions`.
+    unchecked: *std.AutoArrayHashMapUnmanaged(Node.Index, u32),
     table: *const Table,
 
     /// Reports each call in `calls`, from a function to one of its own
@@ -444,6 +488,22 @@ const File = struct {
             var buffer: [1]Node.Index = undefined;
             const proto = f.tree.fullFnProto(&buffer, function_.node).?;
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: no checked code calls this generic function", .{function_.name});
+            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+        }
+    }
+
+    /// Counts in the summary the calls from checked code to unchecked
+    /// functions, and lists each such callee once (zig-subset spec, "Calls
+    /// to unchecked functions").
+    fn uncheckedCallees(f: File) Allocator.Error!void {
+        f.summary.unchecked_calls += @intCast(f.unchecked.count());
+        var noted: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (f.unchecked.values()) |index| {
+            if ((try noted.getOrPut(f.arena, index)).found_existing) continue;
+            const function_ = f.functions[index];
+            var buffer: [1]Node.Index = undefined;
+            const proto = f.tree.fullFnProto(&buffer, function_.node).?;
+            const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: zct assumes only its signature where checked code calls it", .{function_.name});
             try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
         }
     }
@@ -1498,6 +1558,9 @@ const Translation = struct {
     /// The functions the body calls whose contracts the translation does
     /// not support.
     opaque_callees: std.ArrayList([]const u8) = .empty,
+    /// The functions the body calls whose return types zct cannot read,
+    /// with each return type, a node of the file's tree.
+    unreadable: std.ArrayList(struct { name: []const u8, ret: Node.Index }) = .empty,
     /// The integer constants of the function's container and of the file.
     constants: std.ArrayList(Local) = .empty,
     /// What each hole claims, by hole number.
@@ -1700,7 +1763,12 @@ const Translation = struct {
         defer t.bindings = saved;
         var it = proto.iterate(&tree);
         while (it.next()) |param| {
-            if (param.comptime_noalias != null or param.anytype_ellipsis3 != null) return;
+            if (param.comptime_noalias != null or param.anytype_ellipsis3 != null) {
+                // Such as `fn pick(comptime big: bool) if (big) u64 else u8`.
+                const ret_node = proto.ast.return_type.unwrap() orelse return;
+                if (comptimeType(tree, ret_node)) try t.unreadable.append(t.c.arena, .{ .name = name, .ret = ret_node });
+                return;
+            }
             const ty = try t.typeOf(param.type_expr orelse return) orelse return;
             const param_name = if (param.name_token) |token| tree.tokenSlice(token) else "_";
             try names.append(t.c.arena, param_name);
@@ -1708,7 +1776,8 @@ const Translation = struct {
             try t.bindings.append(t.c.arena, .{ .name = param_name, .ty = ty, .kind = .value });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return;
-        const ret = try t.inferredErrors(ret_node, try t.typeOf(ret_node) orelse return);
+        const ret = try t.inferredErrors(ret_node, try t.typeOf(ret_node) orelse
+            return t.unreadable.append(t.c.arena, .{ .name = name, .ret = ret_node }));
         const contract: Contract = switch (t.file.status(decl)) {
             .checked, .trusted => try t.file.contract(t.c.arena, decl),
             .unchecked, .malformed => .{},
@@ -4507,6 +4576,10 @@ const Translation = struct {
         else
             return t.unsupported(node);
         const f = args.callee;
+        if (f.function) |index| switch (t.file.functions[index].status) {
+            .unchecked, .malformed => try t.file.unchecked.put(t.file.arena, node, index),
+            .checked, .trusted => {},
+        };
         const scope = args.scope;
         const texts = args.texts;
         try t.recursionMeasure(node, f, scope, texts);
@@ -4574,6 +4647,9 @@ const Translation = struct {
         const tree = t.source.tree;
         const f = t.findCallee(name) orelse {
             if (t.isOpaque(name)) return t.unsupportedAt(tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{name});
+            for (t.unreadable.items) |u| {
+                if (std.mem.eql(u8, u.name, name)) return t.returnTypeError(tree.firstToken(node), name, t.file.tree, u.ret);
+            }
             return t.unsupported(node);
         };
         if (args.len != f.params.len) return t.unsupported(node);
@@ -4671,7 +4747,7 @@ const Translation = struct {
         }
         // The return type and the contract are the callee's.
         const ret_node = proto.ast.return_type.unwrap() orelse return t.unsupported(node);
-        const ret_ty = try t.declType(decl_source, &own, ret_node) orelse return t.unsupportedAt(first, "call of '{s}', whose return type is '{s}'", .{ name, nodeText(decl_tree, ret_node) });
+        const ret_ty = try t.declType(decl_source, &own, ret_node) orelse return t.returnTypeError(first, name, decl_tree, ret_node);
         const saved = t.bindings;
         t.bindings = own;
         defer t.bindings = saved;
@@ -5796,6 +5872,22 @@ const Translation = struct {
         return t.unsupportedAt(main, "{s}", .{name});
     }
 
+    /// The error for the call at `token` of the function `name`, whose
+    /// return type `ret`, a node of `tree`, zct cannot read. When zct would
+    /// have to evaluate comptime code to tell it, the error says so
+    /// (zig-subset spec, "Calls to unchecked functions").
+    fn returnTypeError(t: *Translation, token: Ast.TokenIndex, name: []const u8, tree: Ast, ret: Node.Index) Error {
+        if (t.quiet) return error.Unsupported;
+        const at = t.offset(token);
+        if (comptimeType(tree, ret)) {
+            try t.file.fail(at, "unsupported construct: call of '{s}', whose return type '{s}' needs comptime evaluation", .{ name, nodeText(tree, ret) });
+        } else {
+            try t.file.fail(at, "unsupported construct: call of '{s}', whose return type is '{s}'", .{ name, nodeText(tree, ret) });
+        }
+        try t.file.note(at, "to call it from checked code, wrap it in a '//@ trusted' function with a contract", .{});
+        return error.Unsupported;
+    }
+
     fn unsupportedType(t: *Translation, node: Node.Index) Error {
         return t.unsupportedAt(t.source.tree.firstToken(node), "type '{s}'", .{t.text(node)});
     }
@@ -5936,3 +6028,54 @@ const Translation = struct {
         return p;
     }
 };
+
+test "a return type needs comptime evaluation when a call, if, switch, block or comptime names it" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "Pair(u8)", true },
+        .{ "Pair(u8,)", true },
+        .{ "Map(u8, u16, u32)", true },
+        .{ "Map(u8, u16, u32,)", true },
+        .{ "@Int(.unsigned, 8)", true },
+        .{ "@Int(.unsigned, 8,)", true },
+        .{ "@Pick(u8, u16, u32)", true },
+        .{ "@Pick(u8, u16, u32,)", true },
+        .{ "if (big) u64", true },
+        .{ "if (big) u64 else u8", true },
+        .{ "switch (n) { 0 => u8, else => u16 }", true },
+        .{ "switch (n) { 0 => u8, else => u16, }", true },
+        .{ "blk: { break :blk u8; }", true },
+        .{ "blk: { {} }", true },
+        .{ "blk: { _ = 1; _ = 2; break :blk u8; }", true },
+        .{ "blk: { {} {} {} }", true },
+        .{ "comptime u8", true },
+        .{ "?Pair(u8)", true },
+        .{ "Pair(u8)!u8", true },
+        .{ "anyerror!Pair(u8)", true },
+        .{ "*const Pair(u8)", true },
+        .{ "[*:0]Pair(u8)", true },
+        .{ "*align(4) Pair(u8)", true },
+        .{ "*align(1:0:1) Pair(u8)", true },
+        .{ "[*:0]align(4) Pair(u8)", true },
+        .{ "[@sizeOf(u32)]u8", true },
+        .{ "[4]Pair(u8)", true },
+        .{ "[4:0]Pair(u8)", true },
+        .{ "u32", false },
+        .{ "?*const [4:0]u8", false },
+        .{ "anyerror![]u8", false },
+        .{ "std.ArrayList(u8)", true },
+        .{ "std.mem.Allocator", false },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const text = try std.fmt.allocPrintSentinel(arena.allocator(), "fn f() {s} {{}}", .{case[0]}, 0);
+        const tree = try Ast.parse(arena.allocator(), text, .{});
+        try std.testing.expectEqual(0, tree.errors.len);
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.rootDecls()[0]).?;
+        std.testing.expectEqual(case[1], comptimeType(tree, proto.ast.return_type.unwrap().?)) catch |err| {
+            std.debug.print("return type '{s}'\n", .{case[0]});
+            return err;
+        };
+    }
+}

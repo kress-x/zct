@@ -1,6 +1,6 @@
 //! The summary: after the other messages, one note per trusted function at
 //! its `fn` token, then a last line that counts the functions checked and
-//! trusted.
+//! trusted and the calls to unchecked functions (see `unchecked.zig`).
 //@ check
 const std = @import("std");
 const assert = std.debug.assert;
@@ -27,7 +27,7 @@ fn sum(a: u8, b: u8) u8 {
 }
 
 // expect: 11:1: note: 'zeroAt' is trusted: zct does not check its body
-// expect: zct: 2 functions checked, 1 trusted
+// expect: zct: 2 functions checked, 1 trusted, 0 unchecked calls
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 0 };

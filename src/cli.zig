@@ -49,6 +49,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     var status: Status = .ok;
     var checked: u32 = 0;
     var trusted: u32 = 0;
+    var unchecked_calls: u32 = 0;
     // The summary notes of every file, such as each trusted function,
     // printed after all other messages.
     var notes: std.ArrayList(struct { path: []const u8, text: []const u8, message: source.Message }) = .empty;
@@ -77,6 +78,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
             try source.sortByLocation(arena.allocator(), messages.items);
             checked += summary.checked;
             trusted += summary.trusted;
+            unchecked_calls += summary.unchecked_calls;
             for (summary.notes.items) |message| {
                 try notes.append(arena.allocator(), .{ .path = path, .text = text, .message = message });
             }
@@ -89,15 +91,16 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stde
     for (notes.items) |n| try source.write(stderr, n.path, n.text, n.message);
     // The other counts of the diagnostics spec's summary come with the
     // tasks that add what they count.
-    try stderr.print("zct: {d} function{s} checked, {d} trusted\n", .{ checked, if (checked == 1) "" else "s", trusted });
+    try stderr.print("zct: {d} function{s} checked, {d} trusted, {d} unchecked call{s}\n", .{ checked, if (checked == 1) "" else "s", trusted, unchecked_calls, if (unchecked_calls == 1) "" else "s" });
     return status;
 }
 
 const testing = std.testing;
 
 /// Runs zct with `args` in a directory holding `src/sub/a.zig`, empty,
-/// `bad.zig`, which does not parse, and `trust.zig`, with a checked and a
-/// trusted function. Expects `expected`, and a stderr that is `stderr_part`
+/// `bad.zig`, which does not parse, `trust.zig`, with a checked and a
+/// trusted function, and `once.zig`, whose checked function calls an
+/// unchecked one. Expects `expected`, and a stderr that is `stderr_part`
 /// when `whole` and holds it otherwise.
 fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_part: []const u8) !void {
     var tmp = testing.tmpDir(.{});
@@ -106,6 +109,7 @@ fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_p
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/sub/a.zig", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zig", .data = "const a = ;\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "trust.zig", .data = "//@ check\nfn f(a: u8) u8 {\n    return a + 1;\n}\n//@ trusted\nfn g() void {}\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "once.zig", .data = "fn h(a: u8) u8 {\n    return a;\n}\n//@ check\nfn f(a: u8) u8 {\n    return h(a);\n}\n" });
     var stderr: Io.Writer.Allocating = .init(testing.allocator);
     defer stderr.deinit();
 
@@ -121,7 +125,7 @@ fn expectRun(expected: Status, args: []const [:0]const u8, whole: bool, stderr_p
 }
 
 test "check on a directory exits 0 and prints only the summary" {
-    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 trusted\n");
+    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 trusted, 0 unchecked calls\n");
 }
 
 test "check on a file that does not parse exits 1 with the parse error" {
@@ -136,7 +140,15 @@ test "trust notes follow the other messages of every file, and the summary ends 
         \\trust.zig:3:14: note: the facts allow a = 255
         \\trust.zig:3:14: note: to fix: assert a bound at the start of the function, or use '+%'
         \\trust.zig:6:1: note: 'g' is trusted: zct does not check its body
-        \\zct: 1 function checked, 1 trusted
+        \\zct: 1 function checked, 1 trusted, 0 unchecked calls
+        \\
+    );
+}
+
+test "the summary counts a single unchecked call in the singular" {
+    try expectRun(.ok, &.{ "check", "once.zig" }, true,
+        \\once.zig:1:1: note: 'h' is unchecked: zct assumes only its signature where checked code calls it
+        \\zct: 1 function checked, 0 trusted, 1 unchecked call
         \\
     );
 }

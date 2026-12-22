@@ -41,7 +41,7 @@ test "pivot" {
 }
 ```
 
-This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted`, and exits with status 1.
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 trusted, 0 unchecked calls`, and exits with status 1.
 
 - `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
 - `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
@@ -82,7 +82,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. The last line counts the functions checked and trusted.
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. The last line counts the functions checked and trusted, and the calls from checked code to functions zct does not check.
 
 ## Checking a project
 
@@ -119,7 +119,7 @@ Its `build.zig` adds a `check` step, and makes installing wait for it:
 A passing run proves less than it seems in these cases:
 
 - zct assumes that `trusted` functions meet their contracts.
-- A call to a function zct does not check gives any value of its return type. The summary line does not count these calls yet (task 4.8).
+- A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check, such as a `test` block, may call a checked function without meeting its precondition. zct does not warn about these calls yet (task 4.10); the example's `test` block is one.
 - zct takes `usize` and `isize` as 64 bits wide.
 - zct checks a generic function only for the types that checked code calls it with. It lists a generic function that no checked code calls as unchecked.
@@ -131,7 +131,7 @@ A passing run proves less than it seems in these cases:
 
 zct tracks what slices and pointers point at, by type. A write through a slice or pointer, or a call that may write through a mutable slice or pointer argument, forgets what zct knew about every value of a type the write may reach: the same type, `const` aside, a type that contains it, or one it contains. Lengths survive, and so does an integer just written. Values of types that cannot overlap never share memory, which holds while `@ptrCast` is unsupported. A local whose address a call took may change at any such write, for the rest of the function. A loop that may write forgets all of this at its start, judged from its tokens, and so does an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or` that writes. Once ownership lands (task 5.10), a write through a unique buffer will keep facts about other memory.
 
-These constructs are `unsupported construct` errors for now: `defer`, labeled blocks, `@as`, bitwise operators such as `&`, and calls into the standard library outside its contract table. The table, [`src/std_table.zig`](src/std_table.zig), holds `std.math.maxInt`, `std.math.minInt`, `std.mem.eql`, `std.mem.indexOfScalar`, `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList` for now. An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
+These constructs are `unsupported construct` errors for now: `defer`, labeled blocks, `@as`, bitwise operators such as `&`, calls of a function whose return type zct could only tell by running comptime code, such as `Pair(u8)`, and calls into the standard library outside its contract table. The table, [`src/std_table.zig`](src/std_table.zig), holds `std.math.maxInt`, `std.math.minInt`, `std.mem.eql`, `std.mem.indexOfScalar`, `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList` for now. An error about a call to the standard library notes the way around it: wrap the call in a `//@ trusted` function with a contract.
 
 Optionals and error unions have limits for now: `try`, and a `catch` or `orelse` that returns, breaks or runs a block, work only at the top of a statement, not inside a larger expression. zct does not know which error a value holds or when a callee fails, so `switch` on an error is unsupported and `catch unreachable` is always an error. A caller learns a callee's `ensures` only where it unwraps or returns the call directly. `if (x) |v| else |e|`, `while (x) |v|` and pointer captures `|*v|` are unsupported.
 

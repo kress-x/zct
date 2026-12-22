@@ -202,7 +202,7 @@ fn payload(xs: []const u8, x: u8) u8 {
     if (std.mem.indexOfScalar(u8, xs, x)) |i| return @min(x, i);
     return 0;
 }
-// expect: zct: 26 functions checked, 0 trusted
+// expect: zct: 26 functions checked, 0 trusted, 0 unchecked calls
 
 test "each function runs on values that do not trap" {
     var xs = [_]u8{ 3, 0, 1 };
