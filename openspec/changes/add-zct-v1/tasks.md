@@ -51,6 +51,17 @@ Each task ends with a commit pushed with the kxress identity. Each group ends wi
 - [x] 4.12 Add `examples/bugs/` pairs for an off-by-one loop, an unchecked `.?` and a sum that overflows without its invariant; verify each fails at its seeded line and each twin passes
 - [x] 4.13 Extend the benchmark templates to loops, data, pointers and allocators, and the README with the new gaps; verify `zig build bench` is still under budget
 
+## Real-code support (chosen by Chris on 2026-12-22, before M4)
+
+zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd68, each of its 476 functions had an error, 471 of the 481 errors being unsupported constructs. Each task below reports how many functions zct reads to the end and how many have no error.
+
+- [ ] 4.14 Give each struct, enum and union a type of its own in the core, read only when code looks inside it, so that containers of other files, dotted names such as `core.Value`, `@This()`, files used as structs and containers that contain themselves work, and make a type zct cannot read opaque instead of an error; verify cases for each, and that memory reached through an opaque type is forgotten
+- [ ] 4.15 Translate method calls on the containers of the checked files, `x.f(...)`, `T.f(...)` and `a.b.f(...)`, with Zig's rules for the receiver; verify a contract used through a method and a method that writes through its receiver
+- [ ] 4.16 Support integers of up to 128 bits; verify overflow and range cases for `i128`, `u128` and `u65`
+- [ ] 4.17 Read the standard library's own source for the types and signatures the table lacks, or record why not; verify a call of a function outside the table counts as an unchecked call
+- [ ] 4.18 Translate the constructs that stop the most functions of `src/`, by the count measured after 4.17, listing each here as it lands
+- [ ] 4.19 Triage what zct reports in its own `src/`: fix each real bug, and record the rest; update the README and rerun `zig build bench` under budget
+
 ## 5. M4: Laws, proofs and ownership
 
 - [ ] 5.1 Add laws: allowed statements, hypotheses and claims; verify the law scenarios, including the error for a real statement in a law, and the summary's laws-proven count (from 3.9)

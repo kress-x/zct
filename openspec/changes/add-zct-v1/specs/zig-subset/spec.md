@@ -7,14 +7,14 @@ Defines which Zig code zct can check, what it does with code it cannot translate
 ## ADDED Requirements
 
 ### Requirement: Supported constructs
-zct SHALL translate these constructs in checked functions: `const` and `var`, assignment, `if`, `switch`, `while` and `for` with `break` and `continue`, calls, `return`, integer and bool operators, slices and arrays, optionals, error unions with `try`, `catch` and `orelse`, structs, enums, tagged unions, single-item pointers `*T` and `*const T`, allocator calls, `defer` and `errdefer`.
+zct SHALL translate these constructs in checked functions: `const` and `var`, assignment, `if`, `switch`, `while` and `for` with `break` and `continue`, calls of functions and of methods, `return`, integer and bool operators, slices and arrays, optionals, error unions with `try`, `catch` and `orelse`, structs, enums, tagged unions, single-item pointers `*T` and `*const T`, allocator calls, `defer` and `errdefer`.
 
 #### Scenario: Function using every supported construct family
 - **WHEN** a checked function allocates a buffer, fills it in a `for` loop, switches on a tagged union and returns an error union, with `defer` freeing the buffer
 - **THEN** zct checks it without an unsupported-construct error
 
 ### Requirement: Unsupported code is an error
-A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include many-item pointers `[*]T`, `anyopaque`, async, threads, inline assembly, `packed` and `extern` types, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`.
+A construct zct cannot translate in a checked function SHALL be an error at that construct, never a silent pass. Unsupported constructs in v1 SHALL include async, threads, inline assembly, `@ptrCast`, and comptime metaprogramming such as `inline for` and `@typeInfo`. A type zct cannot read, such as `[*]T`, `anyopaque`, or a `packed` or `extern` type, SHALL be opaque.
 
 #### Scenario: Inline assembly in a checked function
 - **WHEN** a checked function contains `asm volatile`
@@ -24,8 +24,34 @@ A construct zct cannot translate in a checked function SHALL be an error at that
 - **WHEN** a `trusted` function uses `@ptrCast`
 - **THEN** zct reports no error for it, because it does not check trusted bodies
 
+### Requirement: Opaque types
+A value of an opaque type SHALL be usable where only its type matters: as a parameter, a local, a field, an argument, a return value or a payload. Any other operation on it SHALL be an unsupported-construct error at the operation. zct SHALL assume that an opaque value may hold or point at a value of any type, so code that may write through one makes zct forget all of memory.
+
+#### Scenario: Opaque field left alone
+- **WHEN** a checked function reads the `usize` field of a struct whose other field is a `[*]u8`
+- **THEN** zct checks it without an unsupported-construct error
+
+#### Scenario: Operation on an opaque value
+- **WHEN** a checked function indexes a `[*]u8`
+- **THEN** zct reports an unsupported-construct error at the index
+
+#### Scenario: Write through an opaque value
+- **WHEN** a checked function asserts a fact about `xs[0]` that held before it passed a `*anyopaque` to a call
+- **THEN** zct reports that it cannot prove the assert
+
+### Requirement: Containers are read by declaration
+A struct, enum or union SHALL be the same type wherever its declaration is named: in its file, through an `@import`, by a dotted name, by an alias, or by `@This()`. zct SHALL read the fields of a container that contains itself through a pointer or slice.
+
+#### Scenario: Struct of another file
+- **WHEN** a checked function takes a `*const geometry.Point`, where `geometry` is an `@import`, and reads its field
+- **THEN** zct checks it as it would a struct of the same file
+
+#### Scenario: Linked struct
+- **WHEN** a checked function walks `next: ?*Node` from a `*Node`
+- **THEN** zct checks it without an unsupported-construct error
+
 ### Requirement: Zig types map to exact ranges
-Each integer type from `u8` to `u64` and `i8` to `i64` SHALL be the integers in its range. `usize` and `isize` SHALL be treated as 64-bit. `comptime_int` SHALL be unbounded. `f32` and `f64` SHALL be opaque, with uninterpreted operations.
+Each integer type of up to 128 bits SHALL be the integers in its range. `usize` and `isize` SHALL be treated as 64-bit. `comptime_int` SHALL be unbounded. `f32` and `f64` SHALL be opaque, with uninterpreted operations.
 
 #### Scenario: usize bound
 - **WHEN** a checked function adds two `usize` values with no precondition
@@ -58,7 +84,7 @@ zct SHALL hold built-in contracts for a fixed table of standard library function
 - **THEN** zct reports an unsupported-construct error that suggests a `trusted` wrapper with a contract
 
 ### Requirement: Calls to unchecked functions
-A call from checked code to an unchecked function SHALL return any value of its Zig return type and create no obligation. The summary SHALL count these calls and name the functions. When zct cannot tell the return type without evaluating comptime code, the call SHALL be an unsupported-construct error.
+A call from checked code to an unchecked function SHALL return any value of its Zig return type and create no obligation. The summary SHALL count these calls and name the functions. When zct cannot tell the return type without evaluating comptime code, the result SHALL be opaque.
 
 #### Scenario: Unchecked callee
 - **WHEN** a checked function calls an unchecked `fn parse(s: []const u8) u32`

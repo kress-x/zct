@@ -65,7 +65,7 @@ fn getFirst(xs: []const u8) void {
 
 **Non-Goals:**
 
-- Many-item pointers `[*]T`, `anyopaque`, async, threads, inline assembly, `packed` and `extern` types, and comptime metaprogramming such as `inline for` and `@typeInfo`. Pointers `*T` and `*const T`, allocators, `defer` and `errdefer` are in v1, as Chris chose on 2026-12-21 ("Ownership checks in v1").
+- Async, threads, inline assembly, and comptime metaprogramming such as `inline for` and `@typeInfo`. Many-item pointers `[*]T`, `anyopaque`, and `packed` and `extern` types are opaque: checked code may pass their values on, and zct proves nothing about them. Pointers `*T` and `*const T`, allocators, `defer` and `errdefer` are in v1, as Chris chose on 2026-12-21 ("Ownership checks in v1").
 - An SMT solver or a tactic language. Automation is one procedure for linear integer arithmetic; everything else is a proof step written in Zig.
 - Interaction nets or optimal evaluation inside the checker, apart from the M5 comparison, and compiling the core to anything.
 - An editor plugin or language server.
