@@ -5,8 +5,12 @@
 //@ check
 const std = @import("std");
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 
 const Shade = enum { light, mid, dark };
+const Point = struct { x: u8, y: u8, label: ?u8 = null };
+const Shape = union(enum) { circle: u8, square: u8, none };
+const Error = error{TooBig};
 
 /// Adds two values that the precondition bounds.
 fn boundedAdd0(a: u32, b: u32) u32 {
@@ -193,19 +197,217 @@ fn shift0(a: u8, b: u3) u8 {
 fn scale0(a: f64, b: f64) f64 {
     return a * b + a / b;
 }
+/// The invariant bounds the total, so it fits.
+//@ ensures |r| r <= xs.len * 255
+fn sumAll0(xs: []const u8) u32 {
+    assert(xs.len <= 4294967295 / 255);
+    var total: u32 = 0;
+    //@ invariant |n| total <= n * 255
+    for (xs) |x| {
+        total += x;
+    }
+    return total;
+}
+/// The invariant keeps `mid` in bounds, and the range shrinks each time.
+fn search0(xs: []const u8, v: u8) bool {
+    var lo: usize = 0;
+    var hi: usize = xs.len;
+    //@ invariant lo <= hi and hi <= xs.len
+    //@ decreases hi - lo
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (xs[mid] == v) return true;
+        if (xs[mid] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+/// `continue`, `break` and the loop's `else`.
+//@ ensures |r| r <= xs.len
+fn indexOf0(xs: []const u8, v: u8) usize {
+    var i: usize = 0;
+    //@ invariant i <= xs.len
+    while (i < xs.len) : (i += 1) {
+        if (xs[i] == 254) continue;
+        if (xs[i] == v) break;
+    } else {
+        return xs.len;
+    }
+    return i;
+}
+/// An index capture, and a labeled `break` out of the inner loop.
+fn share0(xs: []const u8, ys: []const u8) bool {
+    var found = false;
+    outer: for (xs, 0..) |x, i| {
+        if (xs[i] >= 126) continue;
+        for (ys) |y| {
+            if (x == y) {
+                found = true;
+                break :outer;
+            }
+        }
+    }
+    return found;
+}
+/// A range counts from its start.
+//@ ensures |r| r <= 7070
+fn rangeSum0() usize {
+    var r: usize = 0;
+    //@ invariant |n| r <= n * 101
+    for (32..102) |k| {
+        r += k;
+    }
+    return r;
+}
+//@ decreases n
+fn countdown0(n: u16) u16 {
+    if (n == 0) return 0;
+    return countdown0(n - 1);
+}
+/// A test, a capture and `orelse` each prove what they unwrap.
+fn pick0(xs: []const u8, i: ?usize, j: ?usize) u8 {
+    if (i != null and i.? < xs.len) return xs[i.?];
+    if (j) |k| {
+        if (k < xs.len) return xs[k];
+    }
+    const m = i orelse return 222;
+    if (m < xs.len) return xs[m];
+    return 222;
+}
+//@ ensures |r| r < 53
+fn limited0(x: u32) Error!u32 {
+    if (x >= 53) return error.TooBig;
+    return x;
+}
+
+/// After `try` or `catch`, `limited0`'s postcondition bounds the index.
+fn lookup0(xs: []const u8, x: u32, y: u32) Error!u8 {
+    assert(xs.len == 53);
+    const i = try limited0(x);
+    const j = limited0(y) catch return 0;
+    return xs[i] +% xs[j];
+}
+
+/// `errdefer` frees the slice on the path where `try` fails.
+fn made0(gpa: Allocator, n: usize, x: u32) ![]u8 {
+    const xs = try gpa.alloc(u8, n);
+    errdefer gpa.free(xs);
+    const i = try limited0(x);
+    if (i < xs.len) xs[i] = 241;
+    return xs;
+}
+/// A write to a field keeps the others, and the test bounds the sum.
+fn moved0(p: Point) Point {
+    var q = p;
+    if (q.x > 118) return q;
+    q.x += 137;
+    assert(q.y == p.y);
+    if (q.label) |l| q.y = l;
+    return q;
+}
+
+/// A write through a pointer keeps the field beside it.
+fn bump0(p: *Point) void {
+    const y = p.y;
+    if (p.x > 118) return;
+    p.x = p.x + 137;
+    assert(p.y == y);
+}
+/// Each prong's capture is the payload of its variant.
+fn size0(s: Shape) u16 {
+    switch (s) {
+        .circle => |r| {
+            const w: u16 = r;
+            return w * 40;
+        },
+        .square => |x| {
+            if (x < 138) return x + 118;
+            return 255;
+        },
+        .none => return 0,
+    }
+}
+fn setTo0(out: *u32) void {
+    out.* = 2076733635;
+}
+
+/// A call given `&x` may change `x`, so only the test bounds it.
+fn viaOut0() u32 {
+    var x: u32 = 0;
+    setTo0(&x);
+    if (x > 1478238683) return 0;
+    return x + 1;
+}
+/// A write keeps the length and shows the value written, and a capture is
+/// the element it reads.
+fn front0(xs: []u8, v: u8) u8 {
+    if (xs.len < 24) return 0;
+    xs[20] = v;
+    assert(xs[20] == v);
+    for (xs, 0..) |x, i| assert(x == xs[i]);
+    return xs[23];
+}
+/// `alloc` gives the length asked for, and `defer` frees it on each path.
+fn scratch0(gpa: Allocator, n: usize) !u8 {
+    if (n < 9) return 0;
+    const xs = try gpa.alloc(u8, n);
+    defer gpa.free(xs);
+    xs[5] = 204;
+    return xs[5];
+}
+
+/// `dupe` keeps the length, and `create` gives a pointer that `destroy`
+/// takes back.
+fn copyBox0(gpa: Allocator, src: []const u8) !u8 {
+    const ys = try gpa.dupe(u8, src);
+    defer gpa.free(ys);
+    const p = try gpa.create(u8);
+    defer gpa.destroy(p);
+    p.* = 0;
+    if (src.len > 5) p.* = ys[5];
+    return p.*;
+}
+
+/// A test of the list's length lets the code index it.
+fn listed0(gpa: Allocator, n: u32) !u32 {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, n);
+    if (list.items.len == 0) return 0;
+    return list.items[0];
+}
+//@ ensures |r| r >= a
+//@ ensures |r| r >= b
+fn max0(comptime T: type, a: T, b: T) T {
+    if (a > b) return a;
+    return b;
+}
+
+/// `max0`'s postcondition keeps the difference from going below 0.
+fn spread0(a: u32, b: u32) u32 {
+    return max0(u32, a, b) - b;
+}
+/// The index `indexOfScalar` finds is in bounds of the slice it searched.
+fn after0(xs: []const u8) []const u8 {
+    const i = std.mem.indexOfScalar(u8, xs, 148) orelse return xs[0..0];
+    return xs[i + 1 ..];
+}
 /// Adds two values that the precondition bounds.
-fn boundedAdd1(a: u16, b: u16) u16 {
-    assert(a <= 28405);
-    assert(b <= 37130);
+fn boundedAdd1(a: u64, b: u64) u64 {
+    assert(a <= 905396826045564247);
+    assert(b <= 17541347247663987368);
     return a + b;
 }
 /// Wrapping operators have no obligation.
 fn wrapMix1(a: u16, b: u16) u16 {
     const s = a +% b;
-    return (s *% 129) -% a;
+    return (s *% 160) -% a;
 }
 /// The divisor is checked, and the remainder is below it.
-fn quotient1(a: u8, d: u8) u8 {
+fn quotient1(a: u64, d: u64) u64 {
     if (d == 0) return 0;
     const m = a % d;
     assert(m < d);
@@ -217,14 +419,14 @@ fn halve1(x: u16) u16 {
     h /= 2;
     {
         const s = h + 1;
-        if (s > 7150) return s;
+        if (s > 12860) return s;
     }
     return h;
 }
 /// The branch condition keeps the index in bounds.
 fn byteAt1(xs: []const u8, i: usize) u8 {
     if (i < xs.len) return xs[i];
-    return 209;
+    return 157;
 }
 /// At most `n` bytes from `a`, clamped to `xs`.
 fn window1(xs: []const u8, a: usize, n: usize) []const u8 {
@@ -239,30 +441,30 @@ fn copyPrefix1(dst: []u8, src: []const u8) void {
 }
 fn shadeCode1(s: Shade) u8 {
     return switch (s) {
-        .light => 241,
-        .mid => 119,
-        .dark => 180,
+        .light => 254,
+        .mid => 230,
+        .dark => 71,
     };
 }
 /// A prong knows which values reach it.
 fn weight1(c: u8) u8 {
     switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 100,
-        '0'...'9' => return c + 151,
+        'a', 'e', 'i', 'o', 'u' => return 23,
+        '0'...'9' => return c + 158,
         else => return c / 2,
     }
 }
-/// Each path adds at most 180.
+/// Each path adds at most 120.
 fn tally1(a: bool, b: bool, c: bool) u8 {
     var n: u8 = 0;
-    if (a) n += 74;
-    if (b) n += 32;
-    if (c) n += 74;
+    if (a) n += 67;
+    if (b) n += 8;
+    if (c) n += 45;
     return n;
 }
 //@ ensures |r| r >= lo
 //@ ensures |r| r <= hi
-fn clamp1(x: u8, lo: u8, hi: u8) u8 {
+fn clamp1(x: u16, lo: u16, hi: u16) u16 {
     assert(lo <= hi);
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -270,10 +472,10 @@ fn clamp1(x: u8, lo: u8, hi: u8) u8 {
 }
 
 /// Both of `clamp1`'s postconditions keep the index in bounds.
-fn band1(table: []const u8, x: u8) u8 {
-    assert(table.len == 32);
-    const c = clamp1(x, 22, 53);
-    return table[c - 22];
+fn band1(table: []const u8, x: u16) u8 {
+    assert(table.len == 42);
+    const c = clamp1(x, 89, 130);
+    return table[c - 89];
 }
 /// Wraps a call zct does not translate, so its contract is assumed.
 //@ trusted
@@ -294,8 +496,8 @@ fn get1(xs: []const u8, i: usize) u8 {
 
 /// Keeps `get1`'s precondition at both calls.
 fn pair1(xs: []const u8) u8 {
-    assert(xs.len > 44);
-    return get1(xs, 0) +% get1(xs, 44);
+    assert(xs.len > 57);
+    return get1(xs, 0) +% get1(xs, 57);
 }
 /// A ghost `if` proves each assert on its own path.
 fn digit1(x: u8) u8 {
@@ -312,10 +514,10 @@ fn digit1(x: u8) u8 {
 fn small1(x: u8) u8 {
     assert(x < 3);
     const y = x;
-    //@ const m = y + 163;
+    //@ const m = y + 26;
     //@ switch (y) {
-    //@     0 => assert(m == 163),
-    //@     1, 2 => assert(m > 163),
+    //@     0 => assert(m == 26),
+    //@     1, 2 => assert(m > 26),
     //@ }
     //@ if (y > 5) unreachable;
     return y;
@@ -328,7 +530,7 @@ fn between1(xs: []const u8, i: usize, j: usize) u8 {
     //@ assert(k < xs.len);
     return xs[k];
 }
-const word1: u32 = 52;
+const word1: u32 = 41;
 
 /// The compiler proves the comptime assert, so zct takes it as a fact.
 fn words1(bytes: u32) u32 {
@@ -337,9 +539,9 @@ fn words1(bytes: u32) u32 {
 }
 /// The precondition makes the `unreachable` path impossible.
 fn level1(x: u8) u8 {
-    assert(x < 247);
-    if (x >= 247) unreachable;
-    return x + 6;
+    assert(x < 178);
+    if (x >= 178) unreachable;
+    return x + 18;
 }
 /// `!`, `and` and `or` decide one condition after the other.
 fn step1(xs: []const u8, i: usize, done: bool) usize {
@@ -353,7 +555,7 @@ fn signedParts1(a: i32, b: i32) i32 {
     return @divTrunc(a, b) +% @rem(a, b) +% @mod(a, b);
 }
 
-fn sign1(x: i16) i8 {
+fn sign1(x: i32) i8 {
     if (x < 0) {
         return -1;
     } else if (x == 0) {
@@ -367,7 +569,7 @@ fn narrow1(x: usize) u8 {
     if (x > 255) return 0;
     const y: u8 = @intCast(x);
     const z: u8 = @truncate(x);
-    return (y >> 5) +% (z << 5);
+    return (y >> 3) +% (z << 3);
 }
 
 /// A `u3` amount is less than the width of `u8`.
@@ -378,38 +580,236 @@ fn shift1(a: u8, b: u3) u8 {
 fn scale1(a: f64, b: f64) f64 {
     return a * b + a / b;
 }
+/// The invariant bounds the total, so it fits.
+//@ ensures |r| r <= xs.len * 255
+fn sumAll1(xs: []const u8) u64 {
+    assert(xs.len <= 18446744073709551615 / 255);
+    var total: u64 = 0;
+    //@ invariant |n| total <= n * 255
+    for (xs) |x| {
+        total += x;
+    }
+    return total;
+}
+/// The invariant keeps `mid` in bounds, and the range shrinks each time.
+fn search1(xs: []const u8, v: u8) bool {
+    var lo: usize = 0;
+    var hi: usize = xs.len;
+    //@ invariant lo <= hi and hi <= xs.len
+    //@ decreases hi - lo
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (xs[mid] == v) return true;
+        if (xs[mid] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+/// `continue`, `break` and the loop's `else`.
+//@ ensures |r| r <= xs.len
+fn indexOf1(xs: []const u8, v: u8) usize {
+    var i: usize = 0;
+    //@ invariant i <= xs.len
+    while (i < xs.len) : (i += 1) {
+        if (xs[i] == 166) continue;
+        if (xs[i] == v) break;
+    } else {
+        return xs.len;
+    }
+    return i;
+}
+/// An index capture, and a labeled `break` out of the inner loop.
+fn share1(xs: []const u8, ys: []const u8) bool {
+    var found = false;
+    outer: for (xs, 0..) |x, i| {
+        if (xs[i] >= 18) continue;
+        for (ys) |y| {
+            if (x == y) {
+                found = true;
+                break :outer;
+            }
+        }
+    }
+    return found;
+}
+/// A range counts from its start.
+//@ ensures |r| r <= 85
+fn rangeSum1() usize {
+    var r: usize = 0;
+    //@ invariant |n| r <= n * 17
+    for (13..18) |k| {
+        r += k;
+    }
+    return r;
+}
+//@ decreases n
+fn countdown1(n: u8) u8 {
+    if (n == 0) return 0;
+    return countdown1(n - 1);
+}
+/// A test, a capture and `orelse` each prove what they unwrap.
+fn pick1(xs: []const u8, i: ?usize, j: ?usize) u8 {
+    if (i != null and i.? < xs.len) return xs[i.?];
+    if (j) |k| {
+        if (k < xs.len) return xs[k];
+    }
+    const m = i orelse return 15;
+    if (m < xs.len) return xs[m];
+    return 15;
+}
+//@ ensures |r| r < 14
+fn limited1(x: u32) Error!u32 {
+    if (x >= 14) return error.TooBig;
+    return x;
+}
+
+/// After `try` or `catch`, `limited1`'s postcondition bounds the index.
+fn lookup1(xs: []const u8, x: u32, y: u32) Error!u8 {
+    assert(xs.len == 14);
+    const i = try limited1(x);
+    const j = limited1(y) catch return 0;
+    return xs[i] +% xs[j];
+}
+
+/// `errdefer` frees the slice on the path where `try` fails.
+fn made1(gpa: Allocator, n: usize, x: u32) ![]u8 {
+    const xs = try gpa.alloc(u8, n);
+    errdefer gpa.free(xs);
+    const i = try limited1(x);
+    if (i < xs.len) xs[i] = 240;
+    return xs;
+}
+/// A write to a field keeps the others, and the test bounds the sum.
+fn moved1(p: Point) Point {
+    var q = p;
+    if (q.x > 103) return q;
+    q.x += 152;
+    assert(q.y == p.y);
+    if (q.label) |l| q.y = l;
+    return q;
+}
+
+/// A write through a pointer keeps the field beside it.
+fn bump1(p: *Point) void {
+    const y = p.y;
+    if (p.x > 103) return;
+    p.x = p.x + 152;
+    assert(p.y == y);
+}
+/// Each prong's capture is the payload of its variant.
+fn size1(s: Shape) u16 {
+    switch (s) {
+        .circle => |r| {
+            const w: u16 = r;
+            return w * 41;
+        },
+        .square => |x| {
+            if (x < 199) return x + 57;
+            return 255;
+        },
+        .none => return 0,
+    }
+}
+fn setTo1(out: *u32) void {
+    out.* = 1356209691;
+}
+
+/// A call given `&x` may change `x`, so only the test bounds it.
+fn viaOut1() u32 {
+    var x: u32 = 0;
+    setTo1(&x);
+    if (x > 534035511) return 0;
+    return x + 1;
+}
+/// A write keeps the length and shows the value written, and a capture is
+/// the element it reads.
+fn front1(xs: []u8, v: u8) u8 {
+    if (xs.len < 61) return 0;
+    xs[28] = v;
+    assert(xs[28] == v);
+    for (xs, 0..) |x, i| assert(x == xs[i]);
+    return xs[60];
+}
+/// `alloc` gives the length asked for, and `defer` frees it on each path.
+fn scratch1(gpa: Allocator, n: usize) !u8 {
+    if (n < 26) return 0;
+    const xs = try gpa.alloc(u8, n);
+    defer gpa.free(xs);
+    xs[5] = 248;
+    return xs[5];
+}
+
+/// `dupe` keeps the length, and `create` gives a pointer that `destroy`
+/// takes back.
+fn copyBox1(gpa: Allocator, src: []const u8) !u8 {
+    const ys = try gpa.dupe(u8, src);
+    defer gpa.free(ys);
+    const p = try gpa.create(u8);
+    defer gpa.destroy(p);
+    p.* = 0;
+    if (src.len > 5) p.* = ys[5];
+    return p.*;
+}
+
+/// A test of the list's length lets the code index it.
+fn listed1(gpa: Allocator, n: u32) !u32 {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, n);
+    if (list.items.len == 0) return 0;
+    return list.items[0];
+}
+//@ ensures |r| r >= a
+//@ ensures |r| r >= b
+fn max1(comptime T: type, a: T, b: T) T {
+    if (a > b) return a;
+    return b;
+}
+
+/// `max1`'s postcondition keeps the difference from going below 0.
+fn spread1(a: u8, b: u8) u8 {
+    return max1(u8, a, b) - b;
+}
+/// The index `indexOfScalar` finds is in bounds of the slice it searched.
+fn after1(xs: []const u8) []const u8 {
+    const i = std.mem.indexOfScalar(u8, xs, 214) orelse return xs[0..0];
+    return xs[i + 1 ..];
+}
 /// Adds two values that the precondition bounds.
-fn boundedAdd2(a: u32, b: u32) u32 {
-    assert(a <= 1823075096);
-    assert(b <= 2471892199);
+fn boundedAdd2(a: u64, b: u64) u64 {
+    assert(a <= 6291414467306764730);
+    assert(b <= 12155329606402786885);
     return a + b;
 }
 /// Wrapping operators have no obligation.
-fn wrapMix2(a: u32, b: u32) u32 {
+fn wrapMix2(a: u64, b: u64) u64 {
     const s = a +% b;
-    return (s *% 170) -% a;
+    return (s *% 62) -% a;
 }
 /// The divisor is checked, and the remainder is below it.
-fn quotient2(a: u32, d: u32) u32 {
+fn quotient2(a: u8, d: u8) u8 {
     if (d == 0) return 0;
     const m = a % d;
     assert(m < d);
     return a / d;
 }
 /// The halved value plus one cannot overflow.
-fn halve2(x: u32) u32 {
+fn halve2(x: u16) u16 {
     var h = x;
     h /= 2;
     {
         const s = h + 1;
-        if (s > 1723927202) return s;
+        if (s > 31762) return s;
     }
     return h;
 }
 /// The branch condition keeps the index in bounds.
 fn byteAt2(xs: []const u8, i: usize) u8 {
     if (i < xs.len) return xs[i];
-    return 27;
+    return 208;
 }
 /// At most `n` bytes from `a`, clamped to `xs`.
 fn window2(xs: []const u8, a: usize, n: usize) []const u8 {
@@ -424,25 +824,25 @@ fn copyPrefix2(dst: []u8, src: []const u8) void {
 }
 fn shadeCode2(s: Shade) u8 {
     return switch (s) {
-        .light => 161,
-        .mid => 188,
-        .dark => 23,
+        .light => 193,
+        .mid => 141,
+        .dark => 170,
     };
 }
 /// A prong knows which values reach it.
 fn weight2(c: u8) u8 {
     switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 58,
-        '0'...'9' => return c + 164,
+        'a', 'e', 'i', 'o', 'u' => return 119,
+        '0'...'9' => return c + 27,
         else => return c / 2,
     }
 }
-/// Each path adds at most 72.
+/// Each path adds at most 176.
 fn tally2(a: bool, b: bool, c: bool) u8 {
     var n: u8 = 0;
-    if (a) n += 56;
-    if (b) n += 6;
-    if (c) n += 10;
+    if (a) n += 65;
+    if (b) n += 54;
+    if (c) n += 57;
     return n;
 }
 //@ ensures |r| r >= lo
@@ -456,9 +856,9 @@ fn clamp2(x: u8, lo: u8, hi: u8) u8 {
 
 /// Both of `clamp2`'s postconditions keep the index in bounds.
 fn band2(table: []const u8, x: u8) u8 {
-    assert(table.len == 46);
-    const c = clamp2(x, 11, 56);
-    return table[c - 11];
+    assert(table.len == 29);
+    const c = clamp2(x, 192, 220);
+    return table[c - 192];
 }
 /// Wraps a call zct does not translate, so its contract is assumed.
 //@ trusted
@@ -479,8 +879,8 @@ fn get2(xs: []const u8, i: usize) u8 {
 
 /// Keeps `get2`'s precondition at both calls.
 fn pair2(xs: []const u8) u8 {
-    assert(xs.len > 14);
-    return get2(xs, 0) +% get2(xs, 14);
+    assert(xs.len > 9);
+    return get2(xs, 0) +% get2(xs, 9);
 }
 /// A ghost `if` proves each assert on its own path.
 fn digit2(x: u8) u8 {
@@ -497,10 +897,10 @@ fn digit2(x: u8) u8 {
 fn small2(x: u8) u8 {
     assert(x < 3);
     const y = x;
-    //@ const m = y + 235;
+    //@ const m = y + 84;
     //@ switch (y) {
-    //@     0 => assert(m == 235),
-    //@     1, 2 => assert(m > 235),
+    //@     0 => assert(m == 84),
+    //@     1, 2 => assert(m > 84),
     //@ }
     //@ if (y > 5) unreachable;
     return y;
@@ -513,7 +913,7 @@ fn between2(xs: []const u8, i: usize, j: usize) u8 {
     //@ assert(k < xs.len);
     return xs[k];
 }
-const word2: u32 = 27;
+const word2: u32 = 16;
 
 /// The compiler proves the comptime assert, so zct takes it as a fact.
 fn words2(bytes: u32) u32 {
@@ -522,9 +922,9 @@ fn words2(bytes: u32) u32 {
 }
 /// The precondition makes the `unreachable` path impossible.
 fn level2(x: u8) u8 {
-    assert(x < 199);
-    if (x >= 199) unreachable;
-    return x + 9;
+    assert(x < 246);
+    if (x >= 246) unreachable;
+    return x + 10;
 }
 /// `!`, `and` and `or` decide one condition after the other.
 fn step2(xs: []const u8, i: usize, done: bool) usize {
@@ -538,7 +938,7 @@ fn signedParts2(a: i32, b: i32) i32 {
     return @divTrunc(a, b) +% @rem(a, b) +% @mod(a, b);
 }
 
-fn sign2(x: i32) i8 {
+fn sign2(x: i16) i8 {
     if (x < 0) {
         return -1;
     } else if (x == 0) {
@@ -552,7 +952,7 @@ fn narrow2(x: usize) u8 {
     if (x > 255) return 0;
     const y: u8 = @intCast(x);
     const z: u8 = @truncate(x);
-    return (y >> 2) +% (z << 2);
+    return (y >> 3) +% (z << 3);
 }
 
 /// A `u3` amount is less than the width of `u8`.
@@ -563,560 +963,203 @@ fn shift2(a: u8, b: u3) u8 {
 fn scale2(a: f64, b: f64) f64 {
     return a * b + a / b;
 }
-/// Adds two values that the precondition bounds.
-fn boundedAdd3(a: u16, b: u16) u16 {
-    assert(a <= 14839);
-    assert(b <= 50696);
-    return a + b;
-}
-/// Wrapping operators have no obligation.
-fn wrapMix3(a: u16, b: u16) u16 {
-    const s = a +% b;
-    return (s *% 44) -% a;
-}
-/// The divisor is checked, and the remainder is below it.
-fn quotient3(a: u8, d: u8) u8 {
-    if (d == 0) return 0;
-    const m = a % d;
-    assert(m < d);
-    return a / d;
-}
-/// The halved value plus one cannot overflow.
-fn halve3(x: u8) u8 {
-    var h = x;
-    h /= 2;
-    {
-        const s = h + 1;
-        if (s > 123) return s;
+/// The invariant bounds the total, so it fits.
+//@ ensures |r| r <= xs.len * 255
+fn sumAll2(xs: []const u8) u32 {
+    assert(xs.len <= 4294967295 / 255);
+    var total: u32 = 0;
+    //@ invariant |n| total <= n * 255
+    for (xs) |x| {
+        total += x;
     }
-    return h;
+    return total;
 }
-/// The branch condition keeps the index in bounds.
-fn byteAt3(xs: []const u8, i: usize) u8 {
-    if (i < xs.len) return xs[i];
-    return 107;
-}
-/// At most `n` bytes from `a`, clamped to `xs`.
-fn window3(xs: []const u8, a: usize, n: usize) []const u8 {
-    if (a > xs.len) return xs[0..0];
-    if (n > xs.len - a) return xs[a..];
-    return xs[a .. a + n];
-}
-/// Copies `src` to the start of `dst` when it fits.
-fn copyPrefix3(dst: []u8, src: []const u8) void {
-    if (src.len > dst.len) return;
-    @memcpy(dst[0..src.len], src);
-}
-fn shadeCode3(s: Shade) u8 {
-    return switch (s) {
-        .light => 116,
-        .mid => 39,
-        .dark => 80,
-    };
-}
-/// A prong knows which values reach it.
-fn weight3(c: u8) u8 {
-    switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 236,
-        '0'...'9' => return c + 92,
-        else => return c / 2,
+/// The invariant keeps `mid` in bounds, and the range shrinks each time.
+fn search2(xs: []const u8, v: u8) bool {
+    var lo: usize = 0;
+    var hi: usize = xs.len;
+    //@ invariant lo <= hi and hi <= xs.len
+    //@ decreases hi - lo
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (xs[mid] == v) return true;
+        if (xs[mid] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
+    return false;
 }
-/// Each path adds at most 182.
-fn tally3(a: bool, b: bool, c: bool) u8 {
-    var n: u8 = 0;
-    if (a) n += 70;
-    if (b) n += 65;
-    if (c) n += 47;
-    return n;
+/// `continue`, `break` and the loop's `else`.
+//@ ensures |r| r <= xs.len
+fn indexOf2(xs: []const u8, v: u8) usize {
+    var i: usize = 0;
+    //@ invariant i <= xs.len
+    while (i < xs.len) : (i += 1) {
+        if (xs[i] == 204) continue;
+        if (xs[i] == v) break;
+    } else {
+        return xs.len;
+    }
+    return i;
 }
-//@ ensures |r| r >= lo
-//@ ensures |r| r <= hi
-fn clamp3(x: u16, lo: u16, hi: u16) u16 {
-    assert(lo <= hi);
-    if (x < lo) return lo;
-    if (x > hi) return hi;
+/// An index capture, and a labeled `break` out of the inner loop.
+fn share2(xs: []const u8, ys: []const u8) bool {
+    var found = false;
+    outer: for (xs, 0..) |x, i| {
+        if (xs[i] >= 46) continue;
+        for (ys) |y| {
+            if (x == y) {
+                found = true;
+                break :outer;
+            }
+        }
+    }
+    return found;
+}
+/// A range counts from its start.
+//@ ensures |r| r <= 1702
+fn rangeSum2() usize {
+    var r: usize = 0;
+    //@ invariant |n| r <= n * 74
+    for (52..75) |k| {
+        r += k;
+    }
+    return r;
+}
+//@ decreases n
+fn countdown2(n: u64) u64 {
+    if (n == 0) return 0;
+    return countdown2(n - 1);
+}
+/// A test, a capture and `orelse` each prove what they unwrap.
+fn pick2(xs: []const u8, i: ?usize, j: ?usize) u8 {
+    if (i != null and i.? < xs.len) return xs[i.?];
+    if (j) |k| {
+        if (k < xs.len) return xs[k];
+    }
+    const m = i orelse return 252;
+    if (m < xs.len) return xs[m];
+    return 252;
+}
+//@ ensures |r| r < 8
+fn limited2(x: u32) Error!u32 {
+    if (x >= 8) return error.TooBig;
     return x;
 }
 
-/// Both of `clamp3`'s postconditions keep the index in bounds.
-fn band3(table: []const u8, x: u16) u8 {
-    assert(table.len == 25);
-    const c = clamp3(x, 26, 50);
-    return table[c - 26];
-}
-/// Wraps a call zct does not translate, so its contract is assumed.
-//@ trusted
-//@ ensures |r| r <= xs.len
-fn countByte3(xs: []const u8, v: u8) usize {
-    return std.mem.count(u8, xs, &.{v});
+/// After `try` or `catch`, `limited2`'s postcondition bounds the index.
+fn lookup2(xs: []const u8, x: u32, y: u32) Error!u8 {
+    assert(xs.len == 8);
+    const i = try limited2(x);
+    const j = limited2(y) catch return 0;
+    return xs[i] +% xs[j];
 }
 
-fn lastMatch3(xs: []const u8, v: u8) u8 {
-    const n = countByte3(xs, v);
-    if (n > 0) return xs[n - 1];
-    return 0;
+/// `errdefer` frees the slice on the path where `try` fails.
+fn made2(gpa: Allocator, n: usize, x: u32) ![]u8 {
+    const xs = try gpa.alloc(u8, n);
+    errdefer gpa.free(xs);
+    const i = try limited2(x);
+    if (i < xs.len) xs[i] = 206;
+    return xs;
 }
-fn get3(xs: []const u8, i: usize) u8 {
-    assert(i < xs.len);
-    return xs[i];
-}
-
-/// Keeps `get3`'s precondition at both calls.
-fn pair3(xs: []const u8) u8 {
-    assert(xs.len > 49);
-    return get3(xs, 0) +% get3(xs, 49);
-}
-/// A ghost `if` proves each assert on its own path.
-fn digit3(x: u8) u8 {
-    assert(x < 10);
-    const d = '0' + x;
-    //@ if (x < 5) {
-    //@     assert(d < '5');
-    //@ } else {
-    //@     assert(d >= '5');
-    //@ }
-    return d;
-}
-/// A ghost `const`, `switch` and `unreachable`.
-fn small3(x: u8) u8 {
-    assert(x < 3);
-    const y = x;
-    //@ const m = y + 156;
-    //@ switch (y) {
-    //@     0 => assert(m == 156),
-    //@     1, 2 => assert(m > 156),
-    //@ }
-    //@ if (y > 5) unreachable;
-    return y;
-}
-/// A later ghost assert, proved from the precondition.
-fn between3(xs: []const u8, i: usize, j: usize) u8 {
-    assert(i < j);
-    assert(j <= xs.len);
-    const k = i;
-    //@ assert(k < xs.len);
-    return xs[k];
-}
-const word3: u32 = 43;
-
-/// The compiler proves the comptime assert, so zct takes it as a fact.
-fn words3(bytes: u32) u32 {
-    comptime assert(word3 > 0);
-    return bytes / word3;
-}
-/// The precondition makes the `unreachable` path impossible.
-fn level3(x: u8) u8 {
-    assert(x < 114);
-    if (x >= 114) unreachable;
-    return x + 142;
-}
-/// `!`, `and` and `or` decide one condition after the other.
-fn step3(xs: []const u8, i: usize, done: bool) usize {
-    if (!done and i < xs.len) return i + 1;
-    if (i >= xs.len or i == 0) return 0;
-    return i - 1;
-}
-/// Signed division by neither 0 nor -1 cannot fail.
-fn signedParts3(a: i32, b: i32) i32 {
-    if (b == 0 or b == -1) return 0;
-    return @divTrunc(a, b) +% @rem(a, b) +% @mod(a, b);
+/// A write to a field keeps the others, and the test bounds the sum.
+fn moved2(p: Point) Point {
+    var q = p;
+    if (q.x > 150) return q;
+    q.x += 105;
+    assert(q.y == p.y);
+    if (q.label) |l| q.y = l;
+    return q;
 }
 
-fn sign3(x: i64) i8 {
-    if (x < 0) {
-        return -1;
-    } else if (x == 0) {
-        return 0;
-    } else {
-        return 1;
+/// A write through a pointer keeps the field beside it.
+fn bump2(p: *Point) void {
+    const y = p.y;
+    if (p.x > 150) return;
+    p.x = p.x + 105;
+    assert(p.y == y);
+}
+/// Each prong's capture is the payload of its variant.
+fn size2(s: Shape) u16 {
+    switch (s) {
+        .circle => |r| {
+            const w: u16 = r;
+            return w * 105;
+        },
+        .square => |x| {
+            if (x < 20) return x + 236;
+            return 255;
+        },
+        .none => return 0,
     }
 }
-/// The guard makes `@intCast` fit, and shifts by a literal are exact.
-fn narrow3(x: usize) u8 {
-    if (x > 255) return 0;
-    const y: u8 = @intCast(x);
-    const z: u8 = @truncate(x);
-    return (y >> 7) +% (z << 7);
+fn setTo2(out: *u32) void {
+    out.* = 2777023000;
 }
 
-/// A `u3` amount is less than the width of `u8`.
-fn shift3(a: u8, b: u3) u8 {
-    return (a << b) +% (a >> b);
+/// A call given `&x` may change `x`, so only the test bounds it.
+fn viaOut2() u32 {
+    var x: u32 = 0;
+    setTo2(&x);
+    if (x > 3003986517) return 0;
+    return x + 1;
 }
-/// Floats are opaque, so they carry no obligation.
-fn scale3(a: f64, b: f64) f64 {
-    return a * b + a / b;
+/// A write keeps the length and shows the value written, and a capture is
+/// the element it reads.
+fn front2(xs: []u8, v: u8) u8 {
+    if (xs.len < 33) return 0;
+    xs[13] = v;
+    assert(xs[13] == v);
+    for (xs, 0..) |x, i| assert(x == xs[i]);
+    return xs[32];
 }
-/// Adds two values that the precondition bounds.
-fn boundedAdd4(a: u16, b: u16) u16 {
-    assert(a <= 30373);
-    assert(b <= 35162);
-    return a + b;
-}
-/// Wrapping operators have no obligation.
-fn wrapMix4(a: u16, b: u16) u16 {
-    const s = a +% b;
-    return (s *% 3) -% a;
-}
-/// The divisor is checked, and the remainder is below it.
-fn quotient4(a: u16, d: u16) u16 {
-    if (d == 0) return 0;
-    const m = a % d;
-    assert(m < d);
-    return a / d;
-}
-/// The halved value plus one cannot overflow.
-fn halve4(x: u16) u16 {
-    var h = x;
-    h /= 2;
-    {
-        const s = h + 1;
-        if (s > 18036) return s;
-    }
-    return h;
-}
-/// The branch condition keeps the index in bounds.
-fn byteAt4(xs: []const u8, i: usize) u8 {
-    if (i < xs.len) return xs[i];
-    return 139;
-}
-/// At most `n` bytes from `a`, clamped to `xs`.
-fn window4(xs: []const u8, a: usize, n: usize) []const u8 {
-    if (a > xs.len) return xs[0..0];
-    if (n > xs.len - a) return xs[a..];
-    return xs[a .. a + n];
-}
-/// Copies `src` to the start of `dst` when it fits.
-fn copyPrefix4(dst: []u8, src: []const u8) void {
-    if (src.len > dst.len) return;
-    @memcpy(dst[0..src.len], src);
-}
-fn shadeCode4(s: Shade) u8 {
-    return switch (s) {
-        .light => 204,
-        .mid => 46,
-        .dark => 27,
-    };
-}
-/// A prong knows which values reach it.
-fn weight4(c: u8) u8 {
-    switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 157,
-        '0'...'9' => return c + 119,
-        else => return c / 2,
-    }
-}
-/// Each path adds at most 164.
-fn tally4(a: bool, b: bool, c: bool) u8 {
-    var n: u8 = 0;
-    if (a) n += 84;
-    if (b) n += 11;
-    if (c) n += 69;
-    return n;
-}
-//@ ensures |r| r >= lo
-//@ ensures |r| r <= hi
-fn clamp4(x: u16, lo: u16, hi: u16) u16 {
-    assert(lo <= hi);
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
+/// `alloc` gives the length asked for, and `defer` frees it on each path.
+fn scratch2(gpa: Allocator, n: usize) !u8 {
+    if (n < 35) return 0;
+    const xs = try gpa.alloc(u8, n);
+    defer gpa.free(xs);
+    xs[3] = 222;
+    return xs[3];
 }
 
-/// Both of `clamp4`'s postconditions keep the index in bounds.
-fn band4(table: []const u8, x: u16) u8 {
-    assert(table.len == 26);
-    const c = clamp4(x, 188, 213);
-    return table[c - 188];
-}
-/// Wraps a call zct does not translate, so its contract is assumed.
-//@ trusted
-//@ ensures |r| r <= xs.len
-fn countByte4(xs: []const u8, v: u8) usize {
-    return std.mem.count(u8, xs, &.{v});
-}
-
-fn lastMatch4(xs: []const u8, v: u8) u8 {
-    const n = countByte4(xs, v);
-    if (n > 0) return xs[n - 1];
-    return 0;
-}
-fn get4(xs: []const u8, i: usize) u8 {
-    assert(i < xs.len);
-    return xs[i];
+/// `dupe` keeps the length, and `create` gives a pointer that `destroy`
+/// takes back.
+fn copyBox2(gpa: Allocator, src: []const u8) !u8 {
+    const ys = try gpa.dupe(u8, src);
+    defer gpa.free(ys);
+    const p = try gpa.create(u8);
+    defer gpa.destroy(p);
+    p.* = 0;
+    if (src.len > 3) p.* = ys[3];
+    return p.*;
 }
 
-/// Keeps `get4`'s precondition at both calls.
-fn pair4(xs: []const u8) u8 {
-    assert(xs.len > 7);
-    return get4(xs, 0) +% get4(xs, 7);
+/// A test of the list's length lets the code index it.
+fn listed2(gpa: Allocator, n: u32) !u32 {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, n);
+    if (list.items.len == 0) return 0;
+    return list.items[0];
 }
-/// A ghost `if` proves each assert on its own path.
-fn digit4(x: u8) u8 {
-    assert(x < 10);
-    const d = '0' + x;
-    //@ if (x < 5) {
-    //@     assert(d < '5');
-    //@ } else {
-    //@     assert(d >= '5');
-    //@ }
-    return d;
-}
-/// A ghost `const`, `switch` and `unreachable`.
-fn small4(x: u8) u8 {
-    assert(x < 3);
-    const y = x;
-    //@ const m = y + 84;
-    //@ switch (y) {
-    //@     0 => assert(m == 84),
-    //@     1, 2 => assert(m > 84),
-    //@ }
-    //@ if (y > 5) unreachable;
-    return y;
-}
-/// A later ghost assert, proved from the precondition.
-fn between4(xs: []const u8, i: usize, j: usize) u8 {
-    assert(i < j);
-    assert(j <= xs.len);
-    const k = i;
-    //@ assert(k < xs.len);
-    return xs[k];
-}
-const word4: u32 = 33;
-
-/// The compiler proves the comptime assert, so zct takes it as a fact.
-fn words4(bytes: u32) u32 {
-    comptime assert(word4 > 0);
-    return bytes / word4;
-}
-/// The precondition makes the `unreachable` path impossible.
-fn level4(x: u8) u8 {
-    assert(x < 187);
-    if (x >= 187) unreachable;
-    return x + 51;
-}
-/// `!`, `and` and `or` decide one condition after the other.
-fn step4(xs: []const u8, i: usize, done: bool) usize {
-    if (!done and i < xs.len) return i + 1;
-    if (i >= xs.len or i == 0) return 0;
-    return i - 1;
-}
-/// Signed division by neither 0 nor -1 cannot fail.
-fn signedParts4(a: i32, b: i32) i32 {
-    if (b == 0 or b == -1) return 0;
-    return @divTrunc(a, b) +% @rem(a, b) +% @mod(a, b);
+//@ ensures |r| r >= a
+//@ ensures |r| r >= b
+fn max2(comptime T: type, a: T, b: T) T {
+    if (a > b) return a;
+    return b;
 }
 
-fn sign4(x: i16) i8 {
-    if (x < 0) {
-        return -1;
-    } else if (x == 0) {
-        return 0;
-    } else {
-        return 1;
-    }
+/// `max2`'s postcondition keeps the difference from going below 0.
+fn spread2(a: u8, b: u8) u8 {
+    return max2(u8, a, b) - b;
 }
-/// The guard makes `@intCast` fit, and shifts by a literal are exact.
-fn narrow4(x: usize) u8 {
-    if (x > 255) return 0;
-    const y: u8 = @intCast(x);
-    const z: u8 = @truncate(x);
-    return (y >> 7) +% (z << 7);
-}
-
-/// A `u3` amount is less than the width of `u8`.
-fn shift4(a: u8, b: u3) u8 {
-    return (a << b) +% (a >> b);
-}
-/// Floats are opaque, so they carry no obligation.
-fn scale4(a: f64, b: f64) f64 {
-    return a * b + a / b;
-}
-/// Adds two values that the precondition bounds.
-fn boundedAdd5(a: u8, b: u8) u8 {
-    assert(a <= 4);
-    assert(b <= 251);
-    return a + b;
-}
-/// Wrapping operators have no obligation.
-fn wrapMix5(a: u32, b: u32) u32 {
-    const s = a +% b;
-    return (s *% 31) -% a;
-}
-/// The divisor is checked, and the remainder is below it.
-fn quotient5(a: u8, d: u8) u8 {
-    if (d == 0) return 0;
-    const m = a % d;
-    assert(m < d);
-    return a / d;
-}
-/// The halved value plus one cannot overflow.
-fn halve5(x: u16) u16 {
-    var h = x;
-    h /= 2;
-    {
-        const s = h + 1;
-        if (s > 11830) return s;
-    }
-    return h;
-}
-/// The branch condition keeps the index in bounds.
-fn byteAt5(xs: []const u8, i: usize) u8 {
-    if (i < xs.len) return xs[i];
-    return 98;
-}
-/// At most `n` bytes from `a`, clamped to `xs`.
-fn window5(xs: []const u8, a: usize, n: usize) []const u8 {
-    if (a > xs.len) return xs[0..0];
-    if (n > xs.len - a) return xs[a..];
-    return xs[a .. a + n];
-}
-/// Copies `src` to the start of `dst` when it fits.
-fn copyPrefix5(dst: []u8, src: []const u8) void {
-    if (src.len > dst.len) return;
-    @memcpy(dst[0..src.len], src);
-}
-fn shadeCode5(s: Shade) u8 {
-    return switch (s) {
-        .light => 145,
-        .mid => 146,
-        .dark => 84,
-    };
-}
-/// A prong knows which values reach it.
-fn weight5(c: u8) u8 {
-    switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 70,
-        '0'...'9' => return c + 184,
-        else => return c / 2,
-    }
-}
-/// Each path adds at most 119.
-fn tally5(a: bool, b: bool, c: bool) u8 {
-    var n: u8 = 0;
-    if (a) n += 78;
-    if (b) n += 30;
-    if (c) n += 11;
-    return n;
-}
-//@ ensures |r| r >= lo
-//@ ensures |r| r <= hi
-fn clamp5(x: u16, lo: u16, hi: u16) u16 {
-    assert(lo <= hi);
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
-}
-
-/// Both of `clamp5`'s postconditions keep the index in bounds.
-fn band5(table: []const u8, x: u16) u8 {
-    assert(table.len == 36);
-    const c = clamp5(x, 53, 88);
-    return table[c - 53];
-}
-/// Wraps a call zct does not translate, so its contract is assumed.
-//@ trusted
-//@ ensures |r| r <= xs.len
-fn countByte5(xs: []const u8, v: u8) usize {
-    return std.mem.count(u8, xs, &.{v});
-}
-
-fn lastMatch5(xs: []const u8, v: u8) u8 {
-    const n = countByte5(xs, v);
-    if (n > 0) return xs[n - 1];
-    return 0;
-}
-fn get5(xs: []const u8, i: usize) u8 {
-    assert(i < xs.len);
-    return xs[i];
-}
-
-/// Keeps `get5`'s precondition at both calls.
-fn pair5(xs: []const u8) u8 {
-    assert(xs.len > 39);
-    return get5(xs, 0) +% get5(xs, 39);
-}
-/// A ghost `if` proves each assert on its own path.
-fn digit5(x: u8) u8 {
-    assert(x < 10);
-    const d = '0' + x;
-    //@ if (x < 5) {
-    //@     assert(d < '5');
-    //@ } else {
-    //@     assert(d >= '5');
-    //@ }
-    return d;
-}
-/// A ghost `const`, `switch` and `unreachable`.
-fn small5(x: u8) u8 {
-    assert(x < 3);
-    const y = x;
-    //@ const m = y + 72;
-    //@ switch (y) {
-    //@     0 => assert(m == 72),
-    //@     1, 2 => assert(m > 72),
-    //@ }
-    //@ if (y > 5) unreachable;
-    return y;
-}
-/// A later ghost assert, proved from the precondition.
-fn between5(xs: []const u8, i: usize, j: usize) u8 {
-    assert(i < j);
-    assert(j <= xs.len);
-    const k = i;
-    //@ assert(k < xs.len);
-    return xs[k];
-}
-const word5: u32 = 15;
-
-/// The compiler proves the comptime assert, so zct takes it as a fact.
-fn words5(bytes: u32) u32 {
-    comptime assert(word5 > 0);
-    return bytes / word5;
-}
-/// The precondition makes the `unreachable` path impossible.
-fn level5(x: u8) u8 {
-    assert(x < 108);
-    if (x >= 108) unreachable;
-    return x + 69;
-}
-/// `!`, `and` and `or` decide one condition after the other.
-fn step5(xs: []const u8, i: usize, done: bool) usize {
-    if (!done and i < xs.len) return i + 1;
-    if (i >= xs.len or i == 0) return 0;
-    return i - 1;
-}
-/// Signed division by neither 0 nor -1 cannot fail.
-fn signedParts5(a: i32, b: i32) i32 {
-    if (b == 0 or b == -1) return 0;
-    return @divTrunc(a, b) +% @rem(a, b) +% @mod(a, b);
-}
-
-fn sign5(x: i32) i8 {
-    if (x < 0) {
-        return -1;
-    } else if (x == 0) {
-        return 0;
-    } else {
-        return 1;
-    }
-}
-/// The guard makes `@intCast` fit, and shifts by a literal are exact.
-fn narrow5(x: usize) u8 {
-    if (x > 255) return 0;
-    const y: u8 = @intCast(x);
-    const z: u8 = @truncate(x);
-    return (y >> 1) +% (z << 1);
-}
-
-/// A `u3` amount is less than the width of `u8`.
-fn shift5(a: u8, b: u3) u8 {
-    return (a << b) +% (a >> b);
-}
-/// Floats are opaque, so they carry no obligation.
-fn scale5(a: f64, b: f64) f64 {
-    return a * b + a / b;
+/// The index `indexOfScalar` finds is in bounds of the slice it searched.
+fn after2(xs: []const u8) []const u8 {
+    const i = std.mem.indexOfScalar(u8, xs, 49) orelse return xs[0..0];
+    return xs[i + 1 ..];
 }
 test "every generated function compiles" {
     _ = &boundedAdd0;
@@ -1146,6 +1189,27 @@ test "every generated function compiles" {
     _ = &narrow0;
     _ = &shift0;
     _ = &scale0;
+    _ = &sumAll0;
+    _ = &search0;
+    _ = &indexOf0;
+    _ = &share0;
+    _ = &rangeSum0;
+    _ = &countdown0;
+    _ = &pick0;
+    _ = &limited0;
+    _ = &lookup0;
+    _ = &made0;
+    _ = &moved0;
+    _ = &bump0;
+    _ = &size0;
+    _ = &setTo0;
+    _ = &viaOut0;
+    _ = &front0;
+    _ = &scratch0;
+    _ = &copyBox0;
+    _ = &listed0;
+    _ = &spread0;
+    _ = &after0;
     _ = &boundedAdd1;
     _ = &wrapMix1;
     _ = &quotient1;
@@ -1173,6 +1237,27 @@ test "every generated function compiles" {
     _ = &narrow1;
     _ = &shift1;
     _ = &scale1;
+    _ = &sumAll1;
+    _ = &search1;
+    _ = &indexOf1;
+    _ = &share1;
+    _ = &rangeSum1;
+    _ = &countdown1;
+    _ = &pick1;
+    _ = &limited1;
+    _ = &lookup1;
+    _ = &made1;
+    _ = &moved1;
+    _ = &bump1;
+    _ = &size1;
+    _ = &setTo1;
+    _ = &viaOut1;
+    _ = &front1;
+    _ = &scratch1;
+    _ = &copyBox1;
+    _ = &listed1;
+    _ = &spread1;
+    _ = &after1;
     _ = &boundedAdd2;
     _ = &wrapMix2;
     _ = &quotient2;
@@ -1200,85 +1285,25 @@ test "every generated function compiles" {
     _ = &narrow2;
     _ = &shift2;
     _ = &scale2;
-    _ = &boundedAdd3;
-    _ = &wrapMix3;
-    _ = &quotient3;
-    _ = &halve3;
-    _ = &byteAt3;
-    _ = &window3;
-    _ = &copyPrefix3;
-    _ = &shadeCode3;
-    _ = &weight3;
-    _ = &tally3;
-    _ = &clamp3;
-    _ = &band3;
-    _ = &countByte3;
-    _ = &lastMatch3;
-    _ = &get3;
-    _ = &pair3;
-    _ = &digit3;
-    _ = &small3;
-    _ = &between3;
-    _ = &words3;
-    _ = &level3;
-    _ = &step3;
-    _ = &signedParts3;
-    _ = &sign3;
-    _ = &narrow3;
-    _ = &shift3;
-    _ = &scale3;
-    _ = &boundedAdd4;
-    _ = &wrapMix4;
-    _ = &quotient4;
-    _ = &halve4;
-    _ = &byteAt4;
-    _ = &window4;
-    _ = &copyPrefix4;
-    _ = &shadeCode4;
-    _ = &weight4;
-    _ = &tally4;
-    _ = &clamp4;
-    _ = &band4;
-    _ = &countByte4;
-    _ = &lastMatch4;
-    _ = &get4;
-    _ = &pair4;
-    _ = &digit4;
-    _ = &small4;
-    _ = &between4;
-    _ = &words4;
-    _ = &level4;
-    _ = &step4;
-    _ = &signedParts4;
-    _ = &sign4;
-    _ = &narrow4;
-    _ = &shift4;
-    _ = &scale4;
-    _ = &boundedAdd5;
-    _ = &wrapMix5;
-    _ = &quotient5;
-    _ = &halve5;
-    _ = &byteAt5;
-    _ = &window5;
-    _ = &copyPrefix5;
-    _ = &shadeCode5;
-    _ = &weight5;
-    _ = &tally5;
-    _ = &clamp5;
-    _ = &band5;
-    _ = &countByte5;
-    _ = &lastMatch5;
-    _ = &get5;
-    _ = &pair5;
-    _ = &digit5;
-    _ = &small5;
-    _ = &between5;
-    _ = &words5;
-    _ = &level5;
-    _ = &step5;
-    _ = &signedParts5;
-    _ = &sign5;
-    _ = &narrow5;
-    _ = &shift5;
-    _ = &scale5;
+    _ = &sumAll2;
+    _ = &search2;
+    _ = &indexOf2;
+    _ = &share2;
+    _ = &rangeSum2;
+    _ = &countdown2;
+    _ = &pick2;
+    _ = &limited2;
+    _ = &lookup2;
+    _ = &made2;
+    _ = &moved2;
+    _ = &bump2;
+    _ = &size2;
+    _ = &setTo2;
+    _ = &viaOut2;
+    _ = &front2;
+    _ = &scratch2;
+    _ = &copyBox2;
+    _ = &listed2;
+    _ = &spread2;
+    _ = &after2;
 }

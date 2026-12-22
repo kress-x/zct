@@ -40,8 +40,12 @@ fn generate(arena: Allocator, w: *Io.Writer) !void {
         \\//@ check
         \\const std = @import("std");
         \\const assert = std.debug.assert;
+        \\const Allocator = std.mem.Allocator;
         \\
         \\const Shade = enum {{ light, mid, dark }};
+        \\const Point = struct {{ x: u8, y: u8, label: ?u8 = null }};
+        \\const Shape = union(enum) {{ circle: u8, square: u8, none }};
+        \\const Error = error{{TooBig}};
         \\
     , .{seed});
     var lines: usize = 0;
@@ -53,12 +57,14 @@ fn generate(arena: Allocator, w: *Io.Writer) !void {
             lines += std.mem.count(u8, text, "\n") + 1;
         }
     }
-    // Taking each function's address makes Zig analyze its body.
+    // Taking each function's address makes Zig analyze its body. A generic
+    // function has no address, and its calls analyze it.
     try w.writeAll("\ntest \"every generated function compiles\" {\n");
     var it = std.mem.splitScalar(u8, w.buffered(), '\n');
     var names: std.ArrayList([]const u8) = .empty;
     while (it.next()) |line| {
         if (!std.mem.startsWith(u8, line, "fn ")) continue;
+        if (std.mem.indexOf(u8, line, "comptime ") != null) continue;
         try names.append(arena, line[3..std.mem.indexOfScalar(u8, line, '(').?]);
     }
     for (names.items) |name| try w.print("    _ = &{s};\n", .{name});
@@ -96,6 +102,16 @@ const signed = [_][]const u8{ "i8", "i16", "i32", "i64" };
 
 fn int(arena: Allocator, n: anytype) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{d}", .{n});
+}
+
+/// The round and a random byte.
+fn roundByte(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, r.int(u8)) });
+}
+
+/// The round and a random unsigned type.
+fn roundType(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ try int(arena, round), unsigned[r.uintLessThan(usize, unsigned.len)].name });
 }
 
 /// The round alone.
@@ -405,4 +421,271 @@ const templates = [_]Template{
     \\    return a * b + a / b;
     \\}
     , .args = roundOnly },
+    .{ .text =
+    \\/// The invariant bounds the total, so it fits.
+    \\//@ ensures |r| r <= xs.len * 255
+    \\fn sumAll$0(xs: []const u8) $1 {
+    \\    assert(xs.len <= $2 / 255);
+    \\    var total: $1 = 0;
+    \\    //@ invariant |n| total <= n * 255
+    \\    for (xs) |x| {
+    \\        total += x;
+    \\    }
+    \\    return total;
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const t = unsigned[r.intRangeAtMost(usize, 2, 3)];
+            return arena.dupe([]const u8, &.{ try int(arena, round), t.name, try int(arena, t.max) });
+        }
+    }.f },
+    .{ .text =
+    \\/// The invariant keeps `mid` in bounds, and the range shrinks each time.
+    \\fn search$0(xs: []const u8, v: u8) bool {
+    \\    var lo: usize = 0;
+    \\    var hi: usize = xs.len;
+    \\    //@ invariant lo <= hi and hi <= xs.len
+    \\    //@ decreases hi - lo
+    \\    while (lo < hi) {
+    \\        const mid = lo + (hi - lo) / 2;
+    \\        if (xs[mid] == v) return true;
+    \\        if (xs[mid] < v) {
+    \\            lo = mid + 1;
+    \\        } else {
+    \\            hi = mid;
+    \\        }
+    \\    }
+    \\    return false;
+    \\}
+    , .args = roundOnly },
+    .{ .text =
+    \\/// `continue`, `break` and the loop's `else`.
+    \\//@ ensures |r| r <= xs.len
+    \\fn indexOf$0(xs: []const u8, v: u8) usize {
+    \\    var i: usize = 0;
+    \\    //@ invariant i <= xs.len
+    \\    while (i < xs.len) : (i += 1) {
+    \\        if (xs[i] == $1) continue;
+    \\        if (xs[i] == v) break;
+    \\    } else {
+    \\        return xs.len;
+    \\    }
+    \\    return i;
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\/// An index capture, and a labeled `break` out of the inner loop.
+    \\fn share$0(xs: []const u8, ys: []const u8) bool {
+    \\    var found = false;
+    \\    outer: for (xs, 0..) |x, i| {
+    \\        if (xs[i] >= $1) continue;
+    \\        for (ys) |y| {
+    \\            if (x == y) {
+    \\                found = true;
+    \\                break :outer;
+    \\            }
+    \\        }
+    \\    }
+    \\    return found;
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\/// A range counts from its start.
+    \\//@ ensures |r| r <= $4
+    \\fn rangeSum$0() usize {
+    \\    var r: usize = 0;
+    \\    //@ invariant |n| r <= n * $3
+    \\    for ($1..$2) |k| {
+    \\        r += k;
+    \\    }
+    \\    return r;
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const a = r.uintAtMost(u16, 100);
+            const b = a + r.intRangeAtMost(u16, 1, 100);
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, a), try int(arena, b), try int(arena, b - 1), try int(arena, @as(u32, b - a) * (b - 1)) });
+        }
+    }.f },
+    .{ .text =
+    \\//@ decreases n
+    \\fn countdown$0(n: $1) $1 {
+    \\    if (n == 0) return 0;
+    \\    return countdown$0(n - 1);
+    \\}
+    , .args = roundType },
+    .{ .text =
+    \\/// A test, a capture and `orelse` each prove what they unwrap.
+    \\fn pick$0(xs: []const u8, i: ?usize, j: ?usize) u8 {
+    \\    if (i != null and i.? < xs.len) return xs[i.?];
+    \\    if (j) |k| {
+    \\        if (k < xs.len) return xs[k];
+    \\    }
+    \\    const m = i orelse return $1;
+    \\    if (m < xs.len) return xs[m];
+    \\    return $1;
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\//@ ensures |r| r < $1
+    \\fn limited$0(x: u32) Error!u32 {
+    \\    if (x >= $1) return error.TooBig;
+    \\    return x;
+    \\}
+    \\
+    \\/// After `try` or `catch`, `limited$0`'s postcondition bounds the index.
+    \\fn lookup$0(xs: []const u8, x: u32, y: u32) Error!u8 {
+    \\    assert(xs.len == $1);
+    \\    const i = try limited$0(x);
+    \\    const j = limited$0(y) catch return 0;
+    \\    return xs[i] +% xs[j];
+    \\}
+    \\
+    \\/// `errdefer` frees the slice on the path where `try` fails.
+    \\fn made$0(gpa: Allocator, n: usize, x: u32) ![]u8 {
+    \\    const xs = try gpa.alloc(u8, n);
+    \\    errdefer gpa.free(xs);
+    \\    const i = try limited$0(x);
+    \\    if (i < xs.len) xs[i] = $2;
+    \\    return xs;
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, r.intRangeAtMost(u8, 1, 64)), try int(arena, r.int(u8)) });
+        }
+    }.f },
+    .{ .text =
+    \\/// A write to a field keeps the others, and the test bounds the sum.
+    \\fn moved$0(p: Point) Point {
+    \\    var q = p;
+    \\    if (q.x > $1) return q;
+    \\    q.x += $2;
+    \\    assert(q.y == p.y);
+    \\    if (q.label) |l| q.y = l;
+    \\    return q;
+    \\}
+    \\
+    \\/// A write through a pointer keeps the field beside it.
+    \\fn bump$0(p: *Point) void {
+    \\    const y = p.y;
+    \\    if (p.x > $1) return;
+    \\    p.x = p.x + $2;
+    \\    assert(p.y == y);
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const a = r.uintAtMost(u8, 254);
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, a), try int(arena, 255 - a) });
+        }
+    }.f },
+    .{ .text =
+    \\/// Each prong's capture is the payload of its variant.
+    \\fn size$0(s: Shape) u16 {
+    \\    switch (s) {
+    \\        .circle => |r| {
+    \\            const w: u16 = r;
+    \\            return w * $3;
+    \\        },
+    \\        .square => |x| {
+    \\            if (x < $1) return x + $2;
+    \\            return 255;
+    \\        },
+    \\        .none => return 0,
+    \\    }
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const a = r.intRangeAtMost(u16, 1, 255);
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, a), try int(arena, 256 - a), try int(arena, r.intRangeAtMost(u16, 1, 257)) });
+        }
+    }.f },
+    .{ .text =
+    \\fn setTo$0(out: *u32) void {
+    \\    out.* = $1;
+    \\}
+    \\
+    \\/// A call given `&x` may change `x`, so only the test bounds it.
+    \\fn viaOut$0() u32 {
+    \\    var x: u32 = 0;
+    \\    setTo$0(&x);
+    \\    if (x > $2) return 0;
+    \\    return x + 1;
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, r.int(u32)), try int(arena, r.uintAtMost(u32, std.math.maxInt(u32) - 1)) });
+        }
+    }.f },
+    .{ .text =
+    \\/// A write keeps the length and shows the value written, and a capture is
+    \\/// the element it reads.
+    \\fn front$0(xs: []u8, v: u8) u8 {
+    \\    if (xs.len < $1) return 0;
+    \\    xs[$2] = v;
+    \\    assert(xs[$2] == v);
+    \\    for (xs, 0..) |x, i| assert(x == xs[i]);
+    \\    return xs[$3];
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const len = r.intRangeAtMost(u8, 1, 64);
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, len), try int(arena, r.uintLessThan(u8, len)), try int(arena, len - 1) });
+        }
+    }.f },
+    .{ .text =
+    \\/// `alloc` gives the length asked for, and `defer` frees it on each path.
+    \\fn scratch$0(gpa: Allocator, n: usize) !u8 {
+    \\    if (n < $1) return 0;
+    \\    const xs = try gpa.alloc(u8, n);
+    \\    defer gpa.free(xs);
+    \\    xs[$2] = $3;
+    \\    return xs[$2];
+    \\}
+    \\
+    \\/// `dupe` keeps the length, and `create` gives a pointer that `destroy`
+    \\/// takes back.
+    \\fn copyBox$0(gpa: Allocator, src: []const u8) !u8 {
+    \\    const ys = try gpa.dupe(u8, src);
+    \\    defer gpa.free(ys);
+    \\    const p = try gpa.create(u8);
+    \\    defer gpa.destroy(p);
+    \\    p.* = 0;
+    \\    if (src.len > $2) p.* = ys[$2];
+    \\    return p.*;
+    \\}
+    \\
+    \\/// A test of the list's length lets the code index it.
+    \\fn listed$0(gpa: Allocator, n: u32) !u32 {
+    \\    var list: std.ArrayList(u32) = .empty;
+    \\    defer list.deinit(gpa);
+    \\    try list.append(gpa, n);
+    \\    if (list.items.len == 0) return 0;
+    \\    return list.items[0];
+    \\}
+    , .args = struct {
+        fn f(arena: Allocator, r: std.Random, round: usize) Allocator.Error![]const []const u8 {
+            const len = r.intRangeAtMost(u8, 1, 64);
+            return arena.dupe([]const u8, &.{ try int(arena, round), try int(arena, len), try int(arena, r.uintLessThan(u8, len)), try int(arena, r.int(u8)) });
+        }
+    }.f },
+    .{ .text =
+    \\//@ ensures |r| r >= a
+    \\//@ ensures |r| r >= b
+    \\fn max$0(comptime T: type, a: T, b: T) T {
+    \\    if (a > b) return a;
+    \\    return b;
+    \\}
+    \\
+    \\/// `max$0`'s postcondition keeps the difference from going below 0.
+    \\fn spread$0(a: $1, b: $1) $1 {
+    \\    return max$0($1, a, b) - b;
+    \\}
+    , .args = roundType },
+    .{ .text =
+    \\/// The index `indexOfScalar` finds is in bounds of the slice it searched.
+    \\fn after$0(xs: []const u8) []const u8 {
+    \\    const i = std.mem.indexOfScalar(u8, xs, $1) orelse return xs[0..0];
+    \\    return xs[i + 1 ..];
+    \\}
+    , .args = roundByte },
 };
