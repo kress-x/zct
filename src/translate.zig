@@ -27,6 +27,14 @@
 //! yields a value joins its paths in a `Subset` of the value's type, whose
 //! proof carries the type's range past the join.
 //!
+//! Ghost code, the `//@` lines that are not a word, joins the statements
+//! it sits among: a ghost block before a statement comes before it, and one
+//! before a block's closing brace comes last. Its names are locals that
+//! real code does not see. It may read real variables but not assign them,
+//! write memory or return, since the compiled program never runs it, and a
+//! ghost `switch` on an integer must cover every value, since Zig does not
+//! check it.
+//!
 //! Wrapping arithmetic, `@truncate` and `<<` by a literal are exact modular
 //! arithmetic: `x` wraps to `x - k * 2^n`, where `k` is the floor of `(x -
 //! min) / 2^n`. Signed division and remainder, and shifts by a variable,
@@ -35,7 +43,8 @@
 //! So far a checked function may use `const` and `var` declarations, `=`,
 //! compound assignments of the operators below, `if`, `switch` on integers,
 //! enums and bools, blocks, calls to the file's functions, `assert`,
-//! `comptime assert`, `@memcpy`, `unreachable` and `return`, with
+//! `comptime assert`, `@memcpy`, `unreachable`, `return` and ghost code
+//! of `const`, `if`, `switch`, blocks, `assert` and `unreachable`, with
 //! expressions of parameters, locals, the file's integer constants,
 //! integer, char, bool and enum literals, `+`, `-`, `*`, their wrapping
 //! forms, `/`, `%`, `<<`, `>>`, unary `-` and `-%`, `@divTrunc`,
@@ -496,7 +505,8 @@ const Obligation = struct {
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
-const Local = struct { name: []const u8, value: Value, mutable: bool };
+/// Real code does not see a `ghost` one, which ghost code declares.
+const Local = struct { name: []const u8, value: Value, mutable: bool, ghost: bool = false };
 
 /// A function of the file that the body calls, bound by a lambda of its
 /// type (design D4).
@@ -514,8 +524,15 @@ const Callee = struct {
 /// An integer or float operand of a contract's comparison, as a term.
 const Atom = struct { term: Term, float: ?u8 = null };
 
+/// The tree that statements come from: the file's, or a ghost block's,
+/// whose byte `i` is byte `base + i` of the file. Provisional name.
+const Source = struct { tree: Ast, base: usize, ghost: bool };
+
+/// A statement, and the tree it comes from. Provisional name.
+const Statement = struct { node: Node.Index, source: *const Source };
+
 /// Statements left to translate: those of a block, then those after it.
-const Frame = struct { statements: []const Node.Index, next: ?*const Frame };
+const Frame = struct { statements: []const Statement, next: ?*const Frame };
 
 /// What a path does once its condition is decided: run statements, decide
 /// another condition, yield a value of an `if` or `switch`, or yield a bool.
@@ -603,12 +620,20 @@ const Translation = struct {
     quiet: bool = false,
     /// How many calls the body has made, which numbers the next one.
     calls: u32 = 0,
+    /// The file's tree, and the tree of the statement being translated,
+    /// which is a ghost block's in ghost code.
+    real: *const Source = undefined,
+    source: *const Source = undefined,
 
     /// `Unsupported` means the error is reported and the translation ends.
     const Error = Allocator.Error || error{Unsupported};
 
     fn run(t: *Translation) Error!void {
         const tree = t.file.tree;
+        const file_source = try t.c.arena.create(Source);
+        file_source.* = .{ .tree = tree, .base = 0, .ghost = false };
+        t.real = file_source;
+        t.source = file_source;
         var proto_buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buffer, t.node).?;
         t.fn_token = proto.ast.fn_token;
@@ -634,7 +659,6 @@ const Translation = struct {
         t.return_type = try t.returnType(proto);
         t.return_motive = try t.coreType(t.return_type);
         const term = try t.sequence(.{ .statements = try t.statements(body), .next = null });
-        try t.noBlockAt(tree.lastToken(body));
         try t.finish(term);
     }
 
@@ -882,7 +906,7 @@ const Translation = struct {
     /// The type the type expression `node` names, if the translation
     /// supports it.
     fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!?Type {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .identifier => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
@@ -1129,7 +1153,11 @@ const Translation = struct {
     }
 
     /// The end of a function's body: the end of a `void` function returns.
+    /// The last statement may be ghost code, so this reads the file's tree.
     fn fallOff(t: *Translation) Error!Term {
+        const source = t.source;
+        defer t.source = source;
+        t.source = t.real;
         if (t.return_type != .void) return t.unsupportedAt(t.fn_token, "function without 'return'", .{});
         try t.postconditions(t.file.tree.lastToken(t.node), null);
         return t.unit();
@@ -1141,7 +1169,7 @@ const Translation = struct {
     /// callers prove, and for a `comptime assert`, which Zig proves.
     fn assertion(t: *Translation, node: Node.Index, cond: Node.Index, rest: *const Frame, assumed: bool) Error!Term {
         const holds = try t.kPointer(.{ .frame = rest.* });
-        const fails = try t.kPointer(.{ .absurd = .{ .token = t.file.tree.firstToken(node), .claim = t.text(cond), .kind = "assert", .assumed = assumed } });
+        const fails = try t.kPointer(.{ .absurd = .{ .token = t.source.tree.firstToken(node), .claim = t.text(cond), .kind = "assert", .assumed = assumed } });
         return t.branch(.{ .expr = cond }, holds, fails, t.return_motive);
     }
 
@@ -1166,15 +1194,28 @@ const Translation = struct {
         return t.c.ann(try t.c.record(&.{}), try t.c.recordType(&.{}));
     }
 
-    /// Translates the statement `node`, followed by `rest`. Returns the
-    /// rest of the function's term if the statement translates it, as a
+    /// Translates the statement `s`, followed by `rest`. Returns the rest
+    /// of the function's term if the statement translates it, as a
     /// `return` or a branch does, or null to go on with `rest`.
-    fn statement(t: *Translation, node: Node.Index, rest: *const Frame) Error!?Term {
-        const tree = t.file.tree;
-        try t.noBlockAt(tree.firstToken(node));
+    ///
+    /// Ghost code is translated like real code, except that it may not
+    /// change what real code does: it may not assign real variables, write
+    /// memory or return, and it may not call functions yet, since tasks 5.3
+    /// and 5.5 bring the ones it may call. Zig does not check it, so a
+    /// `switch` in it needs a prong for each value, and a `comptime` is
+    /// unsupported.
+    fn statement(t: *Translation, s: Statement, rest: *const Frame) Error!?Term {
+        const source = t.source;
+        defer t.source = source;
+        t.source = s.source;
+        const node = s.node;
+        const ghost = s.source.ghost;
+        const tree = t.source.tree;
+        if (!ghost) try t.noBlockAt(tree.firstToken(node));
         switch (tree.nodeTag(node)) {
             .@"return" => {
                 const token = tree.nodeMainToken(node);
+                if (ghost) return t.failAt(token, "ghost code cannot return", .{});
                 const operand = tree.nodeData(node).opt_node.unwrap() orelse {
                     if (t.return_type != .void) return t.unsupported(node);
                     try t.postconditions(token, null);
@@ -1187,6 +1228,7 @@ const Translation = struct {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const decl = tree.fullVarDecl(node).?;
                 if (decl.comptime_token) |token| return t.unsupportedAt(token, "'comptime' declaration", .{});
+                if (ghost and tree.tokenTag(decl.ast.mut_token) == .keyword_var) return t.unsupportedAt(decl.ast.mut_token, "'var' in ghost code", .{});
                 if (decl.ast.align_node != .none or decl.ast.addrspace_node != .none or decl.ast.section_node != .none) return t.unsupported(node);
                 const init = decl.ast.init_node.unwrap() orelse return t.unsupported(node);
                 if (tree.nodeTag(init) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "undefined"))
@@ -1197,7 +1239,7 @@ const Translation = struct {
                     break :value try t.expressionAs(init, ty, .plain);
                 } else try t.expression(init);
                 if (mutable and value.ty == .comptime_int) return t.unsupportedAt(decl.ast.mut_token, "'var' of type 'comptime_int'", .{});
-                try t.locals.append(t.c.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .value = value, .mutable = mutable });
+                try t.locals.append(t.c.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .value = value, .mutable = mutable, .ghost = ghost });
                 return null;
             },
             .assign => {
@@ -1207,6 +1249,7 @@ const Translation = struct {
                     return null;
                 }
                 if (tree.nodeTag(lhs) == .array_access) {
+                    if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
                     try t.store(lhs, rhs);
                     return null;
                 }
@@ -1237,13 +1280,14 @@ const Translation = struct {
             .@"switch", .switch_comma => return try t.switchNode(node, .{ .statement = rest }),
             .call_one, .call_one_comma, .call, .call_comma => {
                 if (t.file.assertCondition(tree, node)) |cond| {
-                    const pre = std.mem.indexOfScalar(Node.Index, t.contract.asserts, node) != null;
+                    const pre = !ghost and std.mem.indexOfScalar(Node.Index, t.contract.asserts, node) != null;
                     return try t.assertion(node, cond, rest, pre);
                 }
                 _ = try t.callExpression(node);
                 return null;
             },
             .@"comptime" => {
+                if (ghost) return t.unsupportedAt(tree.nodeMainToken(node), "'comptime' in ghost code", .{});
                 const cond = t.file.assertCondition(tree, tree.nodeData(node).node) orelse return t.unsupported(node);
                 return try t.assertion(node, cond, rest, true);
             },
@@ -1251,6 +1295,7 @@ const Translation = struct {
                 var buffer: [2]Node.Index = undefined;
                 const params = tree.builtinCallParams(&buffer, node).?;
                 if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@memcpy") or params.len != 2) return t.unsupported(node);
+                if (ghost) return t.failAt(tree.nodeMainToken(node), "ghost code cannot write to '{s}'", .{t.text(params[0])});
                 try t.memcpy(node, params[0], params[1]);
                 return null;
             },
@@ -1258,7 +1303,6 @@ const Translation = struct {
             .block_two, .block_two_semicolon, .block, .block_semicolon => {
                 const lbrace = tree.nodeMainToken(node);
                 if (tree.tokenTag(lbrace - 1) == .colon) return t.unsupportedAt(lbrace - 2, "labeled block", .{});
-                try t.noBlockAt(tree.lastToken(node));
                 return try t.sequence(.{ .statements = try t.statements(node), .next = rest });
             },
             else => return t.unsupported(node),
@@ -1267,21 +1311,41 @@ const Translation = struct {
 
     /// The index of the local that `node` assigns to.
     fn assignee(t: *Translation, node: Node.Index) Error!usize {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         if (tree.nodeTag(node) != .identifier) return t.unsupported(node);
-        const name = tree.tokenSlice(tree.nodeMainToken(node));
-        const index = t.localIndex(name) orelse return t.unsupported(node);
-        if (!t.locals.items[index].mutable) return t.unsupportedAt(tree.nodeMainToken(node), "assignment to '{s}'", .{name});
+        const token = tree.nodeMainToken(node);
+        const name = tree.tokenSlice(token);
+        const index = t.localIndex(name) orelse return t.undeclared(node);
+        const local = t.locals.items[index];
+        if (t.source.ghost and !local.ghost) return t.failAt(token, "ghost code cannot assign the real variable '{s}'", .{name});
+        if (!local.mutable) return t.unsupportedAt(token, "assignment to '{s}'", .{name});
         return index;
     }
 
+    /// The latest local called `name` that the code being translated sees:
+    /// real code does not see ghost ones.
     fn localIndex(t: *Translation, name: []const u8) ?usize {
         var i = t.locals.items.len;
         while (i > 0) {
             i -= 1;
-            if (std.mem.eql(u8, t.locals.items[i].name, name)) return i;
+            const local = t.locals.items[i];
+            if (local.ghost and !t.source.ghost) continue;
+            if (std.mem.eql(u8, local.name, name)) return i;
         }
         return null;
+    }
+
+    /// The identifier `node`, which names no local that the code sees: an
+    /// error as Zig's if only ghost code declares it, since the Zig
+    /// compiler never sees that declaration, or else unsupported.
+    fn undeclared(t: *Translation, node: Node.Index) Error {
+        const tree = t.source.tree;
+        const token = tree.nodeMainToken(node);
+        const name = tree.tokenSlice(token);
+        for (t.locals.items) |local| {
+            if (local.ghost and std.mem.eql(u8, local.name, name)) return t.failAt(token, "use of undeclared identifier '{s}'", .{name});
+        }
+        return t.unsupported(node);
     }
 
     /// Decides `cond`, then goes on with `yes` or `no`, each in a prong
@@ -1306,7 +1370,7 @@ const Translation = struct {
     }
 
     fn branchExpr(t: *Translation, node: Node.Index, yes: *const K, no: *const K, motive: Term) Error!Term {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.branchExpr(tree.nodeData(node).node_and_token[0], yes, no, motive),
             .bool_not => return t.branchExpr(tree.nodeData(node).node, no, yes, motive),
@@ -1339,7 +1403,7 @@ const Translation = struct {
 
     /// Translates the operands of the comparison `node`.
     fn comparison(t: *Translation, node: Node.Index) Error!Comparison {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const tag = tree.nodeTag(node);
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const lhs_literal = tree.nodeTag(lhs) == .enum_literal;
@@ -1452,7 +1516,7 @@ const Translation = struct {
     /// The `if` or `switch` `node`, or a prong of one, as a value of type
     /// `refined(ty)`.
     fn joinArm(t: *Translation, node: Node.Index, ty: Type, mode: Mode) Error!Term {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.joinArm(tree.nodeData(node).node_and_token[0], ty, mode),
             .@"if" => {
@@ -1477,7 +1541,7 @@ const Translation = struct {
     /// `refined(ty)`, with a hole that claims its predicate.
     fn refineValue(t: *Translation, node: Node.Index, value: Value, ty: Type) Allocator.Error!Term {
         const p = try t.predicate(ty) orelse return t.ref(value.operand);
-        const token = t.file.tree.firstToken(node);
+        const token = t.source.tree.firstToken(node);
         const kind = try std.fmt.allocPrint(t.file.arena, "{s} range", .{ty.name()});
         const proof = switch (ty) {
             .int => |int| try t.holeAt(token, "{d} <= {s} <= {d}", .{ int.min, t.text(node), int.max }, kind),
@@ -1489,7 +1553,7 @@ const Translation = struct {
 
     /// `node` as a value of type `ty`, which Zig must coerce it to.
     fn expressionAs(t: *Translation, node: Node.Index, ty: Type, mode: Mode) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.expressionAs(tree.nodeData(node).node_and_token[0], ty, mode),
             .@"if", .if_simple, .@"switch", .switch_comma => return t.unpack(try t.joinArm(node, ty, mode), ty),
@@ -1519,7 +1583,7 @@ const Translation = struct {
     }
 
     fn expression(t: *Translation, node: Node.Index) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .number_literal, .char_literal => return t.literal(node),
             .negation => switch (tree.nodeTag(tree.nodeData(node).node)) {
@@ -1538,7 +1602,7 @@ const Translation = struct {
                 if (t.findConstant(name)) |value| return value;
                 if (std.mem.eql(u8, name, "true")) return .{ .operand = .{ .boolean = true }, .ty = .bool };
                 if (std.mem.eql(u8, name, "false")) return .{ .operand = .{ .boolean = false }, .ty = .bool };
-                return t.unsupported(node);
+                return t.undeclared(node);
             },
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
@@ -1579,7 +1643,7 @@ const Translation = struct {
 
     /// The integer literal `node`: a number, a char, or a negated one.
     fn literalInt(t: *Translation, node: Node.Index) Error!i128 {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const slice = tree.tokenSlice(tree.nodeMainToken(node));
         switch (tree.nodeTag(node)) {
             .number_literal => switch (std.zig.parseNumberLiteral(slice)) {
@@ -1611,14 +1675,14 @@ const Translation = struct {
     fn joinTypeOf(t: *Translation, node: Node.Index) Error!Type {
         const ty = try t.joinOf(node) orelse return t.unsupported(node);
         if (ty == .comptime_int) {
-            const main = t.file.tree.nodeMainToken(node);
-            return t.unsupportedAt(main, "'{s}' of type 'comptime_int'", .{t.file.tree.tokenSlice(main)});
+            const main = t.source.tree.nodeMainToken(node);
+            return t.unsupportedAt(main, "'{s}' of type 'comptime_int'", .{t.source.tree.tokenSlice(main)});
         }
         return ty;
     }
 
     fn joinOf(t: *Translation, node: Node.Index) Error!?Type {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         var prongs: std.ArrayList(Node.Index) = .empty;
         switch (tree.nodeTag(node)) {
             .@"if" => {
@@ -1646,7 +1710,7 @@ const Translation = struct {
     /// type of the others, as an enum literal does. Translates it and then
     /// drops what that bound.
     fn prongType(t: *Translation, node: Node.Index) Error!?Type {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.prongType(tree.nodeData(node).node_and_token[0]),
             .enum_literal, .unreachable_literal => return null,
@@ -1666,7 +1730,7 @@ const Translation = struct {
     /// The `switch` `node`, whose prongs are statements or values as
     /// `arm_mode` says.
     fn switchNode(t: *Translation, node: Node.Index, arm_mode: ArmMode) Error!Term {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const full = tree.fullSwitch(node).?;
         if (full.label_token) |token| return t.unsupportedAt(token, "labeled switch", .{});
         const cases = try t.c.arena.alloc(Ast.full.SwitchCase, full.ast.cases.len);
@@ -1705,14 +1769,21 @@ const Translation = struct {
     }
 
     /// Tests the prongs of a `switch` on an integer in order. Without an
-    /// `else` prong, the last prong is what is left.
+    /// `else` prong, the last prong is what is left, as Zig checks that the
+    /// prongs cover every value. Zig does not check ghost code, so there
+    /// the last prong is tested too, and what is left must be impossible.
     fn switchInt(t: *Translation, node: Node.Index, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Node.Index, arm_mode: ArmMode, motive: Term) Error!Term {
         var tested: std.ArrayList(Ast.full.SwitchCase) = .empty;
         for (cases) |case| {
             if (case.ast.values.len > 0) try tested.append(t.c.arena, case);
         }
-        const last = if (default) |target| target else (tested.pop() orelse return t.unsupported(node)).ast.target_expr;
-        var k = try t.prongK(last, arm_mode);
+        const tree = t.source.tree;
+        var k = if (default) |target| try t.prongK(target, arm_mode) else if (t.source.ghost) try t.kPointer(.{ .absurd = .{
+            .token = tree.nodeMainToken(node),
+            .claim = try std.fmt.allocPrint(t.file.arena, "a prong matches {s}", .{t.text(tree.fullSwitch(node).?.ast.condition)}),
+            .kind = "switch",
+            .assumed = false,
+        } }) else try t.prongK((tested.pop() orelse return t.unsupported(node)).ast.target_expr, arm_mode);
         var i = tested.items.len;
         while (i > 0) {
             i -= 1;
@@ -1726,7 +1797,7 @@ const Translation = struct {
 
     /// Whether `scrutinee` matches the item `item` of a prong.
     fn itemCond(t: *Translation, scrutinee: Value, item: Node.Index) Error!Cond {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         if (tree.nodeTag(item) == .switch_range) {
             const low, const high = tree.nodeData(item).node_and_node;
             return .{ .all = try t.c.arena.dupe(Cond, &.{
@@ -1743,7 +1814,7 @@ const Translation = struct {
 
     /// The target of the prong that names `variant` of the enum `e`.
     fn enumProng(t: *Translation, cases: []const Ast.full.SwitchCase, e: Type.Enum, variant: []const u8) Error!?Node.Index {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         for (cases) |case| {
             for (case.ast.values) |item| {
                 const name = switch (tree.nodeTag(item)) {
@@ -1763,7 +1834,7 @@ const Translation = struct {
 
     /// The target of the prong for `value` of a `switch` on a bool.
     fn boolProng(t: *Translation, cases: []const Ast.full.SwitchCase, value: bool) Error!?Node.Index {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         for (cases) |case| {
             for (case.ast.values) |item| {
                 if (tree.nodeTag(item) != .identifier) return t.unsupported(item);
@@ -1787,7 +1858,8 @@ const Translation = struct {
     /// the parameters' names, and a new value of its return type that meets
     /// its postcondition (contracts spec).
     fn callExpression(t: *Translation, node: Node.Index) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
+        if (t.source.ghost) return t.unsupportedAt(tree.firstToken(node), "call in ghost code", .{});
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, node).?;
         if (tree.nodeTag(full.ast.fn_expr) != .identifier) return t.unsupported(node);
@@ -1833,8 +1905,8 @@ const Translation = struct {
         const ty = try t.peer(node, a, b);
         const wrapping = op == .add_wrap or op == .sub_wrap or op == .mul_wrap;
         if (wrapping and ty != .int) {
-            const main = t.file.tree.nodeMainToken(node);
-            return t.unsupportedAt(main, "'{s}' on '{s}'", .{ t.file.tree.tokenSlice(main), ty.name() });
+            const main = t.source.tree.nodeMainToken(node);
+            return t.unsupportedAt(main, "'{s}' on '{s}'", .{ t.source.tree.tokenSlice(main), ty.name() });
         }
         if (ty == .float) return t.floatOp(switch (op) {
             .add => .fadd,
@@ -1874,9 +1946,9 @@ const Translation = struct {
     /// `-x` on a value that is not a literal: only a signed integer's
     /// minimum has no negation.
     fn negate(t: *Translation, node: Node.Index) Error!Value {
-        const x = try t.expression(t.file.tree.nodeData(node).node);
+        const x = try t.expression(t.source.tree.nodeData(node).node);
         const signed = x.ty == .comptime_int or (x.ty == .int and x.ty.int.min < 0);
-        if (!signed) return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'-' on '{s}'", .{x.ty.name()});
+        if (!signed) return t.unsupportedAt(t.source.tree.nodeMainToken(node), "'-' on '{s}'", .{x.ty.name()});
         const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(.sub, &.{ try t.c.int(0), try t.ref(x.operand) })) };
         if (x.ty == .int) try t.fits(node, r, x.ty.int, t.text(node), true, false);
         return .{ .operand = r, .ty = x.ty };
@@ -1948,7 +2020,7 @@ const Translation = struct {
     /// `lhs / rhs` or `lhs % rhs`, whose operands are `x` and `d`: on
     /// unsigned integers, or a float's opaque `/`.
     fn division(t: *Translation, node: Node.Index, op: Op, lhs: Node.Index, rhs: Node.Index, x: Value, d: Value) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const ty = try t.peer(node, x, d);
         const main = tree.nodeMainToken(node);
         const operator = tree.tokenSlice(main);
@@ -1985,7 +2057,7 @@ const Translation = struct {
         const ty = try t.peer(node, x, d);
         const remainder = std.mem.eql(u8, name, "@rem") or std.mem.eql(u8, name, "@mod");
         const int = switch (ty) {
-            .float => return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'{s}' on '{s}'", .{ name, ty.name() }),
+            .float => return t.unsupportedAt(t.source.tree.nodeMainToken(node), "'{s}' on '{s}'", .{ name, ty.name() }),
             .int => |int| int,
             else => return t.unsignedDivision(node, remainder, lhs, rhs, x, d, ty),
         };
@@ -2016,7 +2088,7 @@ const Translation = struct {
     /// the floor of `a / 2^n`; by any other, the result is only known to fit
     /// its type.
     fn shift(t: *Translation, node: Node.Index, op: Op, a: Value, rhs: Node.Index) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const main = tree.nodeMainToken(node);
         const b = try t.expression(rhs);
         if ((a.ty != .int and a.ty != .comptime_int) or (b.ty != .int and b.ty != .comptime_int)) return t.mismatch(node, a.ty, b.ty);
@@ -2051,7 +2123,7 @@ const Translation = struct {
     /// `@intCast(x)` or `@truncate(x)`, as `truncate` says, to `ty`: a cast
     /// must fit, and a truncation wraps.
     fn cast(t: *Translation, node: Node.Index, truncate: bool, operand: Node.Index, ty: Type) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const main = tree.nodeMainToken(node);
         const target = switch (ty) {
             .int => |int| int,
@@ -2088,7 +2160,7 @@ const Translation = struct {
     /// The read of the element that the `array_access` `node` names, given
     /// the proofs that its index is in bounds.
     fn read(t: *Translation, node: Node.Index) Error!struct { term: Term, elem: Type } {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const base = try t.expression(lhs);
         switch (base.ty) {
@@ -2123,7 +2195,7 @@ const Translation = struct {
     /// contents of slices are not modeled, which is sound because no two
     /// reads are known to be equal.
     fn store(t: *Translation, target: Node.Index, rhs: Node.Index) Error!void {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const lhs = tree.nodeData(target).node_and_node[0];
         const base = try t.expression(lhs);
         if (base.ty != .slice or !base.ty.slice.mutable) return t.unsupportedAt(tree.nodeMainToken(target), "assignment to an element of '{s}'", .{base.ty.name()});
@@ -2135,7 +2207,7 @@ const Translation = struct {
     /// The slice `xs[a..b]` or `xs[a..]` of a slice: `a <= b <= xs.len`.
     /// Its length is `b - a`.
     fn sliceOf(t: *Translation, node: Node.Index) Error!Value {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const full = tree.fullSlice(node).?;
         if (full.ast.sentinel != .none) return t.unsupported(node);
         const base = try t.expression(full.ast.sliced);
@@ -2181,7 +2253,7 @@ const Translation = struct {
         const dst = try t.expression(dst_node);
         const src = try t.expression(src_node);
         const ok = dst.ty == .slice and dst.ty.slice.mutable and src.ty == .slice and src.ty.slice.elem.coerces(dst.ty.slice.elem.*);
-        if (!ok) return t.unsupportedAt(t.file.tree.nodeMainToken(node), "'@memcpy' of '{s}' to '{s}'", .{ src.ty.name(), dst.ty.name() });
+        if (!ok) return t.unsupportedAt(t.source.tree.nodeMainToken(node), "'@memcpy' of '{s}' to '{s}'", .{ src.ty.name(), dst.ty.name() });
         const dst_len = (try t.length(dst)).?;
         const src_len = (try t.length(src)).?;
         const goal = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(dst_len.operand), try t.ref(src_len.operand) });
@@ -2221,8 +2293,8 @@ const Translation = struct {
     }
 
     fn mismatch(t: *Translation, node: Node.Index, a: Type, b: Type) Error {
-        const main = t.file.tree.nodeMainToken(node);
-        return t.unsupportedAt(main, "'{s}' on '{s}' and '{s}'", .{ t.file.tree.tokenSlice(main), a.name(), b.name() });
+        const main = t.source.tree.nodeMainToken(node);
+        return t.unsupportedAt(main, "'{s}' on '{s}' and '{s}'", .{ t.source.tree.tokenSlice(main), a.name(), b.name() });
     }
 
     /// The float operation `op` on `a` and `b` of type `ty`: opaque, with no
@@ -2240,14 +2312,14 @@ const Translation = struct {
 
     /// A hole for an obligation of the operation `node`.
     fn hole(t: *Translation, node: Node.Index, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
-        return t.holeAt(t.file.tree.nodeMainToken(node), claim, args, kind);
+        return t.holeAt(t.source.tree.nodeMainToken(node), claim, args, kind);
     }
 
     /// A hole for an obligation reported at `token`.
     fn holeAt(t: *Translation, token: Ast.TokenIndex, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
         std.debug.assert(t.obligations.items.len == t.c.holes);
         try t.obligations.append(t.c.arena, .{
-            .offset = t.file.tree.tokenStart(token),
+            .offset = t.offset(token),
             .claim = try std.fmt.allocPrint(t.file.arena, claim, args),
             .kind = kind,
         });
@@ -2287,21 +2359,20 @@ const Translation = struct {
         }
     }
 
-    /// Fails if a block other than the precondition's ghost asserts
-    /// annotates `token`: other ghost code and words on statements come in
-    /// later tasks.
+    /// Fails if a word annotates the statement at `token`: words on
+    /// statements come in later tasks. Ghost code is translated with the
+    /// statements, by `statements`.
     fn noBlockAt(t: *Translation, token: Ast.TokenIndex) Error!void {
-        for (t.file.blocks, 0..) |block, i| {
+        for (t.file.blocks) |block| {
             if (block.token != token or block.start < t.start or block.start >= t.end) continue;
-            if (std.mem.indexOfScalar(usize, t.contract.ghost, i) != null) continue;
-            const offset = wordOffset(t.file.tree.source, block.start);
-            if (block.word) |word| try t.file.fail(offset, "unsupported construct: '{t}'", .{word}) else try t.file.fail(offset, "unsupported construct: ghost code", .{});
+            const word = block.word orelse continue;
+            try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: '{t}'", .{word});
             return error.Unsupported;
         }
     }
 
     fn unsupported(t: *Translation, node: Node.Index) Error {
-        const tree = t.file.tree;
+        const tree = t.source.tree;
         const main = tree.nodeMainToken(node);
         const tag = tree.nodeTag(node);
         switch (tag) {
@@ -2324,12 +2395,22 @@ const Translation = struct {
     }
 
     fn unsupportedType(t: *Translation, node: Node.Index) Error {
-        return t.unsupportedAt(t.file.tree.firstToken(node), "type '{s}'", .{t.text(node)});
+        return t.unsupportedAt(t.source.tree.firstToken(node), "type '{s}'", .{t.text(node)});
     }
 
     fn unsupportedAt(t: *Translation, token: Ast.TokenIndex, comptime format: []const u8, args: anytype) Error {
-        if (!t.quiet) try t.file.fail(t.file.tree.tokenStart(token), "unsupported construct: " ++ format, args);
+        return t.failAt(token, "unsupported construct: " ++ format, args);
+    }
+
+    /// Reports an error at `token` and ends the translation.
+    fn failAt(t: *Translation, token: Ast.TokenIndex, comptime format: []const u8, args: anytype) Error {
+        if (!t.quiet) try t.file.fail(t.offset(token), format, args);
         return error.Unsupported;
+    }
+
+    /// The offset in the file of `token` of the source being translated.
+    fn offset(t: *Translation, token: Ast.TokenIndex) usize {
+        return t.source.base + t.source.tree.tokenStart(token);
     }
 
     /// Like `unsupportedAt`, at `token` of the contract expression `e`.
@@ -2340,7 +2421,7 @@ const Translation = struct {
 
     /// The source of `node`.
     fn text(t: *Translation, node: Node.Index) []const u8 {
-        return nodeText(t.file.tree, node);
+        return nodeText(t.source.tree, node);
     }
 
     fn depth(t: *Translation) u32 {
@@ -2395,15 +2476,41 @@ const Translation = struct {
         return term;
     }
 
-    /// The statements of the block `node`.
-    fn statements(t: *Translation, node: Node.Index) Allocator.Error![]const Node.Index {
+    /// The statements of the block `node`. In real code, the statements
+    /// of each ghost block come before the statement it annotates, and
+    /// those of a ghost block before the closing brace come last.
+    fn statements(t: *Translation, node: Node.Index) Allocator.Error![]const Statement {
+        const tree = t.source.tree;
+        var list: std.ArrayList(Statement) = .empty;
         var buffer: [2]Node.Index = undefined;
-        return t.c.arena.dupe(Node.Index, t.file.tree.blockStatements(&buffer, node).?);
+        for (tree.blockStatements(&buffer, node).?) |statement_node| {
+            try t.ghostAt(&list, tree.firstToken(statement_node));
+            try list.append(t.c.arena, .{ .node = statement_node, .source = t.source });
+        }
+        try t.ghostAt(&list, tree.lastToken(node));
+        return list.items;
     }
 
-    /// `node` as a list of one statement.
-    fn one(t: *Translation, node: Node.Index) Allocator.Error![]const Node.Index {
-        return t.c.arena.dupe(Node.Index, &.{node});
+    /// Appends the statements of the ghost blocks that annotate `token` of
+    /// real code, except those of the precondition, which the body assumes.
+    fn ghostAt(t: *Translation, list: *std.ArrayList(Statement), token: Ast.TokenIndex) Allocator.Error!void {
+        if (t.source.ghost) return;
+        for (t.file.blocks, 0..) |block, i| {
+            if (block.token != token or block.word != null) continue;
+            if (std.mem.indexOfScalar(usize, t.contract.ghost, i) != null) continue;
+            const ghost = block.text orelse continue;
+            const source = try t.c.arena.create(Source);
+            source.* = .{ .tree = ghost.tree, .base = ghost.base, .ghost = true };
+            var buffer: [2]Node.Index = undefined;
+            for (ghost.tree.blockStatements(&buffer, ghost.node).?) |statement_node| {
+                try list.append(t.c.arena, .{ .node = statement_node, .source = source });
+            }
+        }
+    }
+
+    /// `node` of the source being translated, as a list of one statement.
+    fn one(t: *Translation, node: Node.Index) Allocator.Error![]const Statement {
+        return t.c.arena.dupe(Statement, &.{.{ .node = node, .source = t.source }});
     }
 
     fn framePointer(t: *Translation, frame: Frame) Allocator.Error!*const Frame {

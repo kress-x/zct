@@ -47,7 +47,7 @@ fn check(x: u8) bool {
     return x < 10;
 }
 
-// expect: 53:9: error: unsupported construct: ghost code
+// expect: 54:20: error: unsupported construct: call in ghost code
 fn digit(x: u8) u8 {
     assert(x < 10);
     //@ if (x < 10) {

@@ -1,0 +1,10 @@
+// Real code cannot use a name that only ghost code declares: the Zig
+// compiler does not see ghost code, so it would not find the name either.
+// Provisional name.
+//@ check
+
+fn length(xs: []const u8) usize {
+    //@ const n = xs.len;
+    // expect: 9:12: error: use of undeclared identifier 'n'
+    return n;
+}

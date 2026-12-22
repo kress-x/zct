@@ -44,7 +44,7 @@ A block of consecutive `//@` lines SHALL apply to the first Zig token after it. 
 - **THEN** zct reports an error at that line
 
 ### Requirement: Ghost code
-`//@` text that does not start with one of the eight words SHALL be ghost code: Zig statements that zct checks and the Zig compiler never sees. Ghost code MAY read real variables, MUST NOT assign them, and real code SHALL NOT see ghost names. Consecutive ghost lines SHALL form one block, so a ghost `if` may span several lines.
+`//@` text that does not start with one of the eight words SHALL be ghost code: Zig statements that zct checks and the Zig compiler never sees. Ghost code MAY read real variables, MUST NOT assign them, write to memory or return, and real code SHALL NOT see ghost names. Consecutive ghost lines SHALL form one block, so a ghost `if` may span several lines.
 
 #### Scenario: Ghost assert
 - **WHEN** a function body holds `//@ assert(i < xs.len);`
