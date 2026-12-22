@@ -88,3 +88,22 @@ test "noreturn" {
     try std.testing.expectEqual(4, neverPanics(4, 1));
     neverDebugPanics(3);
 }
+
+/// zct cannot tell that the call never returns, but Zig has checked that no
+/// path reaches the end.
+fn held(f: *const fn () noreturn) noreturn {
+    f();
+}
+
+/// What `@panic` is given runs before it, and has its own claims.
+fn explained(messages: []const []const u8, n: u8) void {
+    // expect: 103:20: error: cannot prove this path is impossible (unreachable)
+    // expect: 103:35: error: cannot prove n < messages.len (index out of bounds)
+    if (n % 2 > 1) @panic(messages[n]);
+    if (n % 2 > 0) @panic(messages[n]);
+}
+
+test held {
+    _ = &held;
+    explained(&.{}, 2);
+}

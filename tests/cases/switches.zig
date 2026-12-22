@@ -121,3 +121,32 @@ test {
     try std.testing.expectEqual(2, inlined(.red, 4));
     try std.testing.expectEqual(0, whichError(1));
 }
+
+/// From four ranges up, each is one test, whose failure says that the
+/// number is below or above it.
+fn grade(n: u8, digits: *const [10]u8) u8 {
+    return switch (n) {
+        0...9 => digits[n],
+        10...19 => digits[n - 10],
+        20...29 => digits[n - 20],
+        30...39 => digits[n - 30],
+        else => n - 40,
+    };
+}
+
+fn gradeWrong(n: u8, digits: *const [10]u8) u8 {
+    // expect: 142:26: error: cannot prove n - 10 < 10 (index out of bounds)
+    // expect: 145:19: error: cannot prove n - 40 >= 0 (u8 overflow)
+    return switch (n) {
+        0...9 => digits[n],
+        10...20 => digits[n - 10],
+        22...29 => digits[n - 20],
+        30...39 => digits[n - 30],
+        else => n - 40,
+    };
+}
+
+test grade {
+    try std.testing.expectEqual('3', grade(13, "0123456789"));
+    try std.testing.expectEqual('3', gradeWrong(33, "0123456789"));
+}

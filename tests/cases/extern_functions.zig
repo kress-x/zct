@@ -43,3 +43,30 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqual('A', upper('a'));
     try std.testing.expectEqual('A', upperWrong('a'));
 }
+
+/// The ranges of C's integer types, which are Zig's own.
+fn ranges(a: c_int, b: c_short, c: c_uint, d: c_ushort) i64 {
+    const w: i32 = @intCast(a);
+    const x: i16 = @intCast(b);
+    const y: u32 = @intCast(c);
+    const z: u16 = @intCast(d);
+    return @as(i64, w) + x + y + z;
+}
+
+fn rangesWrong(a: c_int, b: c_short, c: c_uint) i64 {
+    // expect: 62:20: error: cannot prove a <= 1073741823 (i31 cast)
+    // expect: 62:20: error: cannot prove a >= -1073741824 (i31 cast)
+    // expect: 63:20: error: cannot prove b <= 16383 (i15 cast)
+    // expect: 63:20: error: cannot prove b >= -16384 (i15 cast)
+    // expect: 64:20: error: cannot prove c <= 2147483647 (u31 cast)
+    const w: i31 = @intCast(a);
+    const x: i15 = @intCast(b);
+    const y: u31 = @intCast(c);
+    return @as(i64, w) + x + y;
+}
+
+test ranges {
+    try std.testing.expectEqual(10, ranges(1, 2, 3, 4));
+    try std.testing.expectEqual(6, rangesWrong(1, 2, 3));
+}
+// expect: zct: 6 functions checked, 1 trusted, 3 unchecked calls, 0 calls from unchecked code

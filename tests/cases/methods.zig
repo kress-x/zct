@@ -373,11 +373,40 @@ test "each function runs on values that do not trap" {
     try expectEqual(2, w.stuck(0));
     try expectEqual(2, w.unmeasured(3));
 }
+
+const Register = struct {
+    n: u8,
+
+    fn clear(r: *volatile Register) void {
+        r.n = 0;
+    }
+};
+
+/// zct cannot read the parameter's type, which may be a pointer, so the call
+/// may write the local.
+fn cleared() void {
+    // expect: 393:5: error: cannot prove r.n == 3 (assert)
+    // expect: 393:5: note: no known facts share a variable with the claim
+    // expect: 393:5: note: the facts allow r.n = 0
+    var r: Register = .{ .n = 3 };
+    r.clear();
+    assert(r.n == 3);
+}
+
+fn clearedThrough(r: *Register) void {
+    // expect: 402:5: error: cannot prove r.n == 3 (assert)
+    // expect: 402:5: note: no known facts share a variable with the claim
+    // expect: 402:5: note: the facts allow r.*.n = 0
+    r.n = 3;
+    r.clear();
+    assert(r.n == 3);
+}
 // expect: 274:9: note: 'idle' is unchecked: no checked code calls this generic function
 // expect: 298:9: note: 'wild' is unchecked: zct does not check a function declared in the body of another
 // expect: 298:9: note: 'wild' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 343:19: note: 'f' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
+// expect: 381:9: note: '*volatile Register' is a type zct cannot read, so it assumes that operations on its values do not trap
 // expect: lib/geometry.zig:16:9: note: 'origin' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:34:9: note: 'reset' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:45:13: note: 'at' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 38 functions checked, 0 trusted, 6 unchecked calls, 0 calls from unchecked code
+// expect: zct: 42 functions checked, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation

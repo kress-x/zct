@@ -52,3 +52,13 @@ pub fn List(comptime T: type) type {
 /// The file itself is a struct too.
 width: u8,
 height: u8,
+
+const steps = 4;
+pub const most_turns = steps * 2;
+
+/// A promise may name a constant that only this file can work out.
+//@ check
+//@ ensures |r| r <= most_turns
+pub fn turns(n: u8) u8 {
+    return @min(n, most_turns);
+}

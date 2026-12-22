@@ -1812,6 +1812,15 @@ fn hasUnknown(ty: Type) bool {
     };
 }
 
+/// Whether `node` is a comparison, or tests joined by `and`, `or` and `!`.
+fn isTest(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => true,
+        .grouped_expression => isTest(tree, tree.nodeData(node).node_and_token[0]),
+        else => false,
+    };
+}
+
 /// Whether `node`, the default of a field, is a literal that names nothing
 /// of its file.
 fn simpleDefault(tree: Ast, node: Node.Index) bool {
@@ -3305,7 +3314,6 @@ const Translation = struct {
                 const b = try t.constant(data.node_and_node[1]) orelse return null;
                 const x = a.value;
                 const y = b.value;
-                if (tag != .add and tag != .sub and tag != .mul and (x < 0 or y < 0)) return null;
                 switch (tag) {
                     .add => return a.with(std.math.add(Number, x, y) catch return null, b),
                     .sub => return a.with(std.math.sub(Number, x, y) catch return null, b),
@@ -4142,6 +4150,10 @@ const Translation = struct {
                     return null;
                 }
                 const mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var;
+                // A test that a `const` names is one that the code after it
+                // may branch on.
+                const typed = decl.ast.type_node != .none;
+                if (!mutable and isTest(tree, init) and t.sparse() and t.remembered(init, typed) == null) return t.splitAt(init, .bool, typed, .plain);
                 const before = t.calls;
                 const value = if (decl.ast.type_node.unwrap()) |type_node| value: {
                     const ty = try t.typeOf(type_node);
@@ -5020,12 +5032,6 @@ const Translation = struct {
     /// whose type zct cannot tell, `anytype` included. A method whose
     /// receiver's type is not yet known may write.
     fn siteMayWrite(t: *Translation, site: *const Site) Allocator.Error!bool {
-        for (t.sites.items) |other| if (other.token == site.token) if (other.callee) |f| {
-            for (f.params) |ty| {
-                if (try t.mayWrite(ty)) return true;
-            }
-            if (!site.inlined) return false;
-        };
         const tree = t.file.tree;
         const node = t.file.operators[site.token + 1].unwrap() orelse return true;
         var call_buffer: [1]Node.Index = undefined;
@@ -5955,7 +5961,7 @@ const Translation = struct {
         seen.* = null;
         y.* = .{ .step = t.step, .of = t.split, .k = k, .seen = seen };
         const tree = t.source.tree;
-        if (y.of.ty != null and !t.source.ghost and t.crowded() and pathsThrough(tree, y.of.node) > 1) {
+        if (y.of.ty != null and !y.of.apart and !t.source.ghost and t.crowded() and pathsThrough(tree, y.of.node) > 1) {
             y.jump = try t.jumpTo(.{ .yield = y }, tree.firstToken(y.of.node), tree.lastToken(y.of.node));
         }
         return t.guard(try t.kPointer(.{ .split = y }));
@@ -8173,7 +8179,7 @@ const Translation = struct {
             return t.anyValue(ty, try std.fmt.allocPrint(t.file.arena, "&{s}", .{try operandText(t.file.arena, t.source.tree, node)}));
         }
         const value = receiver.value orelse try t.expression(node);
-        return t.coerced(node, if (pointer and ty != .pointer and ty != .unknown) try t.pointee(value) else value, ty, .plain);
+        return t.coerced(node, if (pointer and ty != .pointer) try t.pointee(value) else value, ty, .plain);
     }
 
     /// The address of what `operand` names, for the expression `node`: a

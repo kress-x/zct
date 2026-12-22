@@ -80,3 +80,40 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqual('4', tenth(large, "0123456789"));
     try std.testing.expectEqual('4', tenthWrong(large, "0123456789"));
 }
+
+fn Box(comptime T: type) type {
+    return struct {
+        item: T,
+
+        fn get(b: @This()) T {
+            return b.item;
+        }
+    };
+}
+
+const Boxes = union(enum) { byte: Box(u8), word: Box(u16) };
+
+/// The two calls are of one method, each of its own type.
+fn boxed(b: Boxes, table: *const [256]u8) u8 {
+    // expect: 100:33: error: cannot prove x.get() < 256 (index out of bounds)
+    return switch (b) {
+        inline else => |x| table[x.get()],
+    };
+}
+
+const Fields = union(enum) { a: struct { n: u8 }, b: struct { m: u16 } };
+
+/// An `inline` prong is only for the variants it names, whose payloads
+/// have the field.
+fn named(f: Fields) u16 {
+    const n = switch (f) {
+        inline .a => |x| x.n,
+        inline .b => |x| x.m,
+    };
+    return n;
+}
+
+test boxed {
+    try std.testing.expectEqual(7, boxed(.{ .byte = .{ .item = 3 } }, &@splat(7)));
+    try std.testing.expectEqual(5, named(.{ .b = .{ .m = 5 } }));
+}

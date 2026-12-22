@@ -58,24 +58,24 @@ fn scaled(comptime wide: bool, x: u8) if (wide) u16 else u8 {
 
 /// A call bound to a `const` goes by that name in the facts.
 fn sumTwo(xs: []const u8) u8 {
-    assert(xs.len > 1);
-    const a = get(xs, 0);
-    const b = get(xs, 1);
     // expect: 68:14: error: cannot prove a + b <= 255 (u8 overflow)
     // expect: 68:14: note: known facts: a >= 0, a <= 255, b >= 0, b <= 255
     // expect: 68:14: note: the facts allow a = 255, b = 1
     // expect: 68:14: note: to fix: assert a bound at the start of the function, or use '+%'
+    assert(xs.len > 1);
+    const a = get(xs, 0);
+    const b = get(xs, 1);
     return a + b;
 }
 
 /// A later assert is a claim: its notes give the facts known before it and
 /// values that break it.
 fn ordered(x: u8, y: u8) void {
-    assert(x > 0);
-    if (y == 0) return;
     // expect: 79:5: error: cannot prove x < y (assert)
     // expect: 79:5: note: known facts: x >= 0, x <= 255, y >= 0, y <= 255, x > 0, y != 0
     // expect: 79:5: note: the facts allow y = 1, x = 1
+    assert(x > 0);
+    if (y == 0) return;
     assert(x < y);
 }
 
@@ -88,6 +88,45 @@ test "each function runs on values that do not trap" {
     _ = doubled(2);
     _ = sumTwo(&xs);
     ordered(1, 2);
+}
+
+//@ ensures |r| x <= 5 and r <= x
+fn upToFive(x: u8) u8 {
+    assert(x <= 5);
+    return x / 2;
+}
+
+/// A fact about literals alone says nothing.
+fn literalFact() u8 {
+    // expect: 106:14: error: cannot prove y - 1 >= 0 (u8 overflow)
+    // expect: 106:14: note: known facts: y >= 0, y <= 255, y <= 5
+    // expect: 106:14: note: the facts allow y = 0
+    // expect: 106:14: note: to fix: assert a bound at the start of the function, or use '-%'
+    const y = upToFive(5);
+    return y - 1;
+}
+
+fn change(p: *u8) void {
+    p.* = 2;
+}
+
+/// Nor does one that two older reads of a place are equal.
+fn olderReads(p: *u8) void {
+    // expect: 123:5: error: cannot prove p.* == b (assert)
+    // expect: 123:5: note: known facts: p.* (earlier) >= 0, p.* (earlier) <= 255
+    // expect: 123:5: note: the facts allow p.* = 1, p.* (earlier) = 0
+    const a = p.*;
+    change(p);
+    const b = p.*;
+    if (a != b) return;
+    change(p);
+    assert(p.* == b);
+}
+
+test literalFact {
+    var x: u8 = 2;
+    olderReads(&x);
+    try std.testing.expectEqual(1, literalFact());
 }
 
 // expect: 55:1: note: 'scaled' is trusted: zct does not check its body

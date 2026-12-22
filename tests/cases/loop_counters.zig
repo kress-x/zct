@@ -137,3 +137,30 @@ test "loop counters" {
     try std.testing.expectEqual(4, upward(&xs, 0));
     _ = nested(&xs);
 }
+
+/// One that moves up first and down after it has no bound either.
+fn upAndDown(xs: []const u8, up: bool) u8 {
+    // expect: 148:15: error: cannot prove i < xs.len (index out of bounds)
+    var i = xs.len;
+    while (i > 0) {
+        if (up) i +|= 2;
+        i -= 1;
+        if (xs[i] == 0) return 1;
+    }
+    return 0;
+}
+
+/// Adding a signed number may take from the local.
+fn signed(start: i32, d: i32, n: u8) i32 {
+    // expect: 159:5: error: cannot prove x >= start (assert)
+    var x = start;
+    var k = n;
+    while (k > 0) : (k -= 1) x +|= d;
+    assert(x >= start);
+    return x;
+}
+
+test signed {
+    try std.testing.expectEqual(5, signed(1, 2, 2));
+    try std.testing.expectEqual(1, upAndDown(&.{ 1, 0 }, false));
+}

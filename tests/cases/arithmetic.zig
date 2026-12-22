@@ -200,3 +200,15 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqual(2, shiftLeft(1, 1));
     try std.testing.expectEqual(5, half(2));
 }
+
+/// By a negative literal, zct knows only that `@mod` fits its type.
+fn negativeHour(x: i32) i32 {
+    // expect: 208:5: error: cannot prove h <= 0 (assert)
+    const h = @mod(x, -12);
+    std.debug.assert(h <= 0);
+    return h;
+}
+
+test negativeHour {
+    try std.testing.expectEqual(-11, negativeHour(1));
+}

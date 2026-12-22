@@ -133,3 +133,17 @@ test "the checked functions run as plain Zig" {
     writesMemory(&xs);
     try std.testing.expectEqual(9, returns(9));
 }
+
+/// An `if` may give a value in ghost code too.
+fn chosen(x: u8) u8 {
+    // expect: 142:9: error: cannot prove (if (y > 3) @as(u8, 1) else 2) <= 2 (assert)
+    // expect: 143:9: error: cannot prove (if (y > 3) @as(u8, 1) else 2) < 2 (assert)
+    const y = x;
+    //@ assert((if (y > 3) @as(u8, 1) else 2) <= 2);
+    //@ assert((if (y > 3) @as(u8, 1) else 2) < 2);
+    return y;
+}
+
+test chosen {
+    try std.testing.expectEqual(4, chosen(4));
+}

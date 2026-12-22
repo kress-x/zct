@@ -46,3 +46,14 @@ test "the checked functions run as plain Zig" {
     try lib.testing.expectEqual(2, nextWrong(1));
     _ = &caller;
 }
+
+/// Other functions of `std.debug` promise nothing.
+fn readable(xs: []const u8) u8 {
+    // expect: 54:14: error: cannot prove 0 < xs.len (index out of bounds)
+    lib.debug.assertReadable(xs);
+    return xs[0];
+}
+
+test readable {
+    try lib.testing.expectEqual(3, readable(&.{3}));
+}

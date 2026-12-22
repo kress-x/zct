@@ -187,3 +187,18 @@ test "each function runs on values that do not trap" {
     var other: u8 = 0;
     forgets(&bytes, buffer, &other, &other);
 }
+
+/// The promise names a constant of the other file.
+fn turned(n: u8, xs: *const [9]u8) u8 {
+    return xs[geometry.turns(n)];
+}
+
+fn turnedWrong(n: u8, xs: *const [8]u8) u8 {
+    // expect: 198:14: error: cannot prove geometry.turns(n) < 8 (index out of bounds)
+    return xs[geometry.turns(n)];
+}
+
+test turned {
+    try std.testing.expectEqual(2, turned(9, &@splat(2)));
+    try std.testing.expectEqual(2, turnedWrong(1, &@splat(2)));
+}

@@ -276,3 +276,27 @@ test {
 comptime {
     _ = &pastEnd;
 }
+
+const bits = struct {
+    const both = 0b101 | 0b110;
+    const either = 0b101 ^ 0b110;
+    const halved = 41 >> 2;
+    const left_over = 17 % 5;
+    const below_zero = -6 / 2;
+    const rounded = -5 >> 1;
+    const low = -1 & 15;
+};
+
+/// Each operator has its own value.
+fn operators(x: u8) u8 {
+    if (x > 200) return 0;
+    touch();
+    assert(bits.both == 7 and bits.either == 3 and bits.halved == 10);
+    assert(bits.left_over == 2 and bits.below_zero == -3);
+    assert(bits.rounded == -3 and bits.low == 15);
+    return x + bits.both;
+}
+
+test operators {
+    try std.testing.expectEqual(8, operators(1));
+}

@@ -185,3 +185,22 @@ test "each function runs on values that do not trap" {
     _ = &cleared;
     try std.testing.expectEqualStrings("red", name(.red));
 }
+
+/// An `if` in an operand of `and` is a value.
+fn within(a: u8, b: bool) u8 {
+    const ok = a < 100 and (if (b) a > 3 else a > 5);
+    if (ok) return a + 100;
+    return 0;
+}
+
+fn withinWrong(a: u8, b: bool) u8 {
+    // expect: 199:22: error: cannot prove a + 100 <= 255 (u8 overflow)
+    const ok = a < 200 and (if (b) a > 3 else a > 5);
+    if (ok) return a + 100;
+    return 0;
+}
+
+test within {
+    try std.testing.expectEqual(104, within(4, true));
+    try std.testing.expectEqual(0, withinWrong(4, false));
+}
