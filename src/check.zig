@@ -13,6 +13,10 @@
 //! `syntax.parse` reads. Borrow tags make no difference here: `Ptr(T)` and
 //! `PtrConst(T)` are the same type to the checker.
 //!
+//! Proofs are irrelevant when two element reads are compared: `at` and
+//! `atArray` with the same slice or array, memory version and index are the
+//! same value whatever proofs of the bounds they carry.
+//!
 //! Record literals and injections are checked against a record or sum type,
 //! as Zig's `.{}` and `.a` need a result type. Record and sum types are equal
 //! when their fields have the same names and types in the same order; Zig's
@@ -294,7 +298,9 @@ fn typeSource(b: core.Builtin) []const u8 {
         .proof => "(0 A: Type) -> (0 P: A -> Type) -> (0 s: Subset(A, P)) -> P(value(A, P, s))",
         .Slice, .SliceConst, .Ptr, .PtrConst => "(0 T: Type) -> Type",
         .len => "(0 T: Type) -> Slice(T) -> Int",
-        .at => "(0 T: Type) -> (s: Slice(T)) -> (1 i: Int) -> (0 l: le(0, i)) -> (0 u: lt(i, len(T, s))) -> T",
+        .at => "(0 T: Type) -> (s: Slice(T)) -> (0 m: Int) -> (1 i: Int) -> (0 l: le(0, i)) -> (0 u: lt(i, len(T, s))) -> T",
+        .load => "(0 T: Type) -> (p: Ptr(T)) -> (0 m: Int) -> T",
+        .addr => "(0 T: Type) -> (0 k: Int) -> Ptr(T)",
         .slice => "(0 T: Type) -> (s: Slice(T)) -> (1 a: Int) -> (1 b: Int) -> (0 p: le(0, a)) -> (0 q: le(a, b)) -> (0 r: le(b, len(T, s))) -> {t: Slice(T) | Eq(Int, len(T, t), sub(b, a))}",
         .Array => "(0 n: Int) -> (0 T: Type) -> Type",
         .atArray => "(0 n: Int) -> (0 T: Type) -> (a: Array(n, T)) -> (1 i: Int) -> (0 l: le(0, i)) -> (0 u: lt(i, n)) -> T",
@@ -424,6 +430,15 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             if (!same_head) return false;
             var x = n.spine;
             var y = b.neutral.spine;
+            // Two reads of the same element are the same value whatever
+            // proofs of their bounds they were given: proofs are erased. The
+            // spine lists the last argument first.
+            if (n.head == .builtin and (n.head.builtin == .at or n.head.builtin == .atArray) and
+                spineLength(x) == 6 and spineLength(y) == 6)
+            {
+                x = x.?.next.?.next;
+                y = y.?.next.?.next;
+            }
             while (x != null and y != null) : ({
                 x = x.?.next;
                 y = y.?.next;
@@ -433,6 +448,13 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return x == null and y == null;
         },
     }
+}
+
+fn spineLength(spine: normalize.Spine) usize {
+    var n: usize = 0;
+    var s = spine;
+    while (s) |cell| : (s = cell.next) n += 1;
+    return n;
 }
 
 /// Whether two lists of entries have the same names, in order, with

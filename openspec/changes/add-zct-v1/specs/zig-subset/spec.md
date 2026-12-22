@@ -76,7 +76,7 @@ zct SHALL scan every function in the files it is given for calls it can resolve 
 - **THEN** zct prints no warning for it
 
 ### Requirement: Slice writes keep lengths
-After `xs[i] = v` through a slice that is not unique, zct SHALL forget the contents of every slice with that element type and keep every slice's length.
+After a write through a slice or pointer that is not unique, such as `xs[i] = v` or `p.* = v`, zct SHALL forget what it knew about every value of a type the write may reach, the contents of every slice with the written element type included, and keep every slice's length.
 
 #### Scenario: Claim about contents after an aliased write
 - **WHEN** a checked function writes `ys[0] = 1` and then asserts `xs[0] == 7`, which held before the write, and `ys` is a parameter that may alias `xs`
@@ -87,7 +87,7 @@ After `xs[i] = v` through a slice that is not unique, zct SHALL forget the conte
 - **THEN** zct proves the index still in bounds
 
 ### Requirement: Soundness gaps are documented
-The README SHALL list every known soundness gap: trusted functions, unchecked calls and the standard library table are assumed correct; calls from unchecked code are warnings, and calls zct cannot see are not checked; `usize` and `isize` are 64-bit; aliased slice writes forget contents; semantics are single-threaded; floats are opaque; and the translation and checker are not verified.
+The README SHALL list every known soundness gap: trusted functions, unchecked calls and the standard library table are assumed correct; calls from unchecked code are warnings, and calls zct cannot see are not checked; a call writes only what its arguments reach; `usize` and `isize` are 64-bit; aliased slice writes forget contents; semantics are single-threaded; floats are opaque; and the translation and checker are not verified.
 
 #### Scenario: README review
 - **WHEN** v1 is reviewed for completion

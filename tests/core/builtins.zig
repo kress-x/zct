@@ -120,15 +120,31 @@ test "value and proof take a subset value apart" {
     try expectNormal("proof(Int, |x| Int, refine(Int, |x| Int, 1, 2))", "2");
 }
 
-test "slice access needs both bounds, in order" {
+test "slice access reads a version of memory and needs both bounds, in order" {
     try expectAccepted(
-        "@as((s: Slice(Int)) -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int, |s| |i| |lo| |hi| at(Int, s, i, lo, hi))",
-        "(s: Slice(Int)) -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int",
+        "@as((s: Slice(Int)) -> (m: Int) -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int, |s| |m| |i| |lo| |hi| at(Int, s, m, i, lo, hi))",
+        "(s: Slice(Int)) -> Int -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int",
     );
     try expectRejected(
-        "@as((s: Slice(Int)) -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int, |s| |i| |lo| |hi| at(Int, s, i, hi, lo))",
+        "@as((s: Slice(Int)) -> (m: Int) -> (i: Int) -> le(0, i) -> lt(i, len(Int, s)) -> Int, |s| |m| |i| |lo| |hi| at(Int, s, m, i, hi, lo))",
         error.TypeMismatch,
     );
+}
+
+test "two reads of an element in one version are equal, whatever proves their bounds" {
+    const ty = "(s: Slice(Int)) -> (m: Int) -> (i: Int) -> (a: le(0, i)) -> (b: le(0, i)) -> (u: lt(i, len(Int, s))) -> Eq(Int, at(Int, s, m, i, a, u), at(Int, s, m, i, b, u))";
+    try expectAccepted("@as(" ++ ty ++ ", |s| |m| |i| |a| |b| |u| refl(Int, at(Int, s, m, i, a, u)))", ty);
+    // Reads of two versions are not.
+    try expectRejected(
+        "@as((s: Slice(Int)) -> (i: Int) -> (l: le(0, i)) -> (u: lt(i, len(Int, s))) -> Eq(Int, at(Int, s, 0, i, l, u), at(Int, s, 1, i, l, u)), |s| |i| |l| |u| refl(Int, at(Int, s, 0, i, l, u)))",
+        error.TypeMismatch,
+    );
+}
+
+test "load reads what a pointer points at, in a version of memory" {
+    try expectAccepted("@as((p: Ptr(Int)) -> (m: Int) -> Int, |p| |m| load(Int, p, m))", "Ptr(Int) -> Int -> Int");
+    try expectAccepted("@as(Ptr(Int), addr(Int, 3))", "Ptr(Int)");
+    try expectRejected("@as((p: Ptr(Int)) -> Int, |p| load(Int, p, p))", error.TypeMismatch);
 }
 
 test "a slice of a slice needs its bounds in order, and has their difference as length" {

@@ -577,6 +577,8 @@ const Type = union(enum) {
     structure: Struct,
     /// A `union(enum)` the file declares, as a sum of its fields.
     tagged_union: Union,
+    /// `*T` or `*const T`.
+    pointer: Pointer,
 
     const Float = struct { name: []const u8, bits: u8 };
     const Slice = struct { name: []const u8, elem: *const Type, mutable: bool };
@@ -589,6 +591,7 @@ const Type = union(enum) {
     /// `node` is the container, which tells structs apart.
     const Struct = struct { name: []const u8, node: Node.Index, fields: []const Member };
     const Union = struct { name: []const u8, node: Node.Index, variants: []const Member };
+    const Pointer = struct { name: []const u8, child: *const Type, mutable: bool };
     /// A field of a struct, with its default value, or a variant of a
     /// union, with its payload type.
     const Member = struct { name: []const u8, ty: *const Type, default: ?Node.Index = null };
@@ -611,6 +614,7 @@ const Type = union(enum) {
             .error_set => to == .error_set,
             .structure => |a| to == .structure and a.node == to.structure.node,
             .tagged_union => |a| to == .tagged_union and a.node == to.tagged_union.node,
+            .pointer => |a| to == .pointer and (a.mutable or !to.pointer.mutable) and a.child.same(to.pointer.child.*),
         };
     }
 
@@ -626,7 +630,7 @@ const Type = union(enum) {
             .comptime_int => "comptime_int",
             .bool => "bool",
             .void => "void",
-            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => |x| x.name,
+            inline .float, .slice, .array, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => |x| x.name,
         };
     }
 };
@@ -635,6 +639,101 @@ const Type = union(enum) {
 fn memberNamed(members: []const Type.Member, name: []const u8) ?Type.Member {
     for (members) |m| if (std.mem.eql(u8, m.name, name)) return m;
     return null;
+}
+
+/// Whether values of types `a` and `b` share a memory: they are the same
+/// but for `const` in slice and pointer types, which Zig adds when it
+/// coerces one.
+fn alike(a: Type, b: Type) bool {
+    return switch (a) {
+        .slice => |x| b == .slice and alike(x.elem.*, b.slice.elem.*),
+        .pointer => |x| b == .pointer and alike(x.child.*, b.pointer.child.*),
+        else => a.same(b),
+    };
+}
+
+/// Whether a write to a value of type `a` may change a value of type `b`:
+/// they share a memory, or one is part of the other.
+fn overlaps(a: Type, b: Type) bool {
+    return alike(a, b) or contains(a, b) or contains(b, a);
+}
+
+/// Whether a value of type `outer` holds a value of type `inner` as a
+/// part: a field, variant, payload or element, but not behind a slice or
+/// pointer.
+fn contains(outer: Type, inner: Type) bool {
+    const parts: []const Type.Member = switch (outer) {
+        .structure => |st| st.fields,
+        .tagged_union => |u| u.variants,
+        .optional => |o| return alike(o.child.*, inner) or contains(o.child.*, inner),
+        .error_union => |e| return alike(e.payload.*, inner) or contains(e.payload.*, inner),
+        .array => |a| return alike(a.elem.*, inner) or contains(a.elem.*, inner),
+        else => return false,
+    };
+    for (parts) |m| if (alike(m.ty.*, inner) or contains(m.ty.*, inner)) return true;
+    return false;
+}
+
+/// The element that `read` names, with the slice or array and the index.
+const Read = struct { term: Term, elem: Type, base: Value, index: Value };
+
+/// Where an assignment writes to memory: an element of a slice, or what a
+/// pointer points at. Provisional name.
+const MemoryPlace = union(enum) {
+    element: struct { base: Value, index: Value },
+    pointer: Value,
+
+    /// The type of the value there.
+    fn ty(place: MemoryPlace) Type {
+        return switch (place) {
+            .element => |e| e.base.ty.slice.elem.*,
+            .pointer => |p| p.ty.pointer.child.*,
+        };
+    }
+};
+
+/// A local whose address `&x` is an argument of a call, and the number
+/// `k` of `addr(T, k)`, the address.
+const Address = struct { local: usize, k: i128 };
+
+/// Appends to `out` the types of the values that code given a value of
+/// type `ty` may write: what its mutable slices and pointers point at, and
+/// what theirs point at in turn, at any depth. `seen` holds the structs
+/// and unions already walked.
+fn writable(arena: Allocator, ty: Type, seen: *std.ArrayList(Node.Index), out: *std.ArrayList(Type)) Allocator.Error!void {
+    const parts: []const Type.Member = switch (ty) {
+        .slice => |s| {
+            if (s.mutable) try out.append(arena, s.elem.*);
+            return writable(arena, s.elem.*, seen, out);
+        },
+        .pointer => |p| {
+            if (p.mutable) try out.append(arena, p.child.*);
+            return writable(arena, p.child.*, seen, out);
+        },
+        .optional => |o| return writable(arena, o.child.*, seen, out),
+        .error_union => |e| return writable(arena, e.payload.*, seen, out),
+        .array => |a| return writable(arena, a.elem.*, seen, out),
+        .structure => |st| parts: {
+            if (std.mem.indexOfScalar(Node.Index, seen.items, st.node) != null) return;
+            try seen.append(arena, st.node);
+            break :parts st.fields;
+        },
+        .tagged_union => |u| parts: {
+            if (std.mem.indexOfScalar(Node.Index, seen.items, u.node) != null) return;
+            try seen.append(arena, u.node);
+            break :parts u.variants;
+        },
+        else => return,
+    };
+    for (parts) |m| try writable(arena, m.ty.*, seen, out);
+}
+
+/// Whether code given a value of type `ty` may write to memory through it.
+fn mayWrite(arena: Allocator, ty: Type) Allocator.Error!bool {
+    var seen: std.ArrayList(Node.Index) = .empty;
+    var out: std.ArrayList(Type) = .empty;
+    try writable(arena, ty, &seen, &out);
+    return out.items.len > 0;
 }
 
 /// A value the body computes: a literal, or the binder that holds it, by
@@ -670,6 +769,9 @@ const Binder = struct {
     /// A lambda's parameter type, or a `let`'s value, at the binder's depth.
     /// Undefined for a `branch`, which the `switch` binds itself.
     term: Term,
+    /// For a parameter that stands for memory at a loop's head, the version
+    /// of memory it comes after, which orders reads in the notes.
+    stamp: ?i128 = null,
 };
 
 /// What a hole claims and where, for its error.
@@ -701,6 +803,8 @@ const Obligation = struct {
     /// variables by: a loop's parameters and a prong's payload are gone by
     /// the time `finish` reports.
     names: ?[]const []const u8 = null,
+    /// The stamps of the same binders.
+    stamps: ?[]const ?i128 = null,
     /// Whether the obligation is inside a loop.
     in_loop: bool = false,
 };
@@ -715,6 +819,15 @@ const Local = struct {
     /// The values that tests showed some of its fields hold, until the
     /// local is assigned.
     narrowed: []const Narrowed = &.{},
+    /// For the memory of a type rather than a variable, that type: the
+    /// value is the memory's version, a number that changes at each write
+    /// that may reach it. Its name is no identifier, so no code names it.
+    memory: ?Type = null,
+    /// For a mutable local whose address `&x` a call took, the number `k`
+    /// of `addr(T, k)`: the callee may have kept the pointer, so a write to
+    /// memory may change the local, and a write to the local may change
+    /// what memory holds. Provisional name.
+    address: ?i128 = null,
 };
 
 /// The value at `path` in a local, such as `.opt` or `.u.a`: an optional
@@ -926,6 +1039,19 @@ const Translation = struct {
     /// The name of the `const` each call is bound to, by the call's number,
     /// for a `const` whose value is that call.
     call_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// The name of the local whose address `addr(T, k)` is, by `k`, for
+    /// the notes.
+    addresses: std.AutoHashMapUnmanaged(i128, []const u8) = .empty,
+    /// The next number for a memory version or an address: each is used
+    /// once. Provisional name.
+    fresh: i128 = 0,
+    /// How many arms of an `if` or `switch` that yields a value, or of an
+    /// `orelse`, `catch`, `and` or `or`, the code being translated is in:
+    /// what an arm changes in its locals is lost at the join.
+    joining: u32 = 0,
+    /// How many writes to memory the translation has seen: an arm that
+    /// writes changes it. Provisional name.
+    writes: u32 = 0,
     contract: Contract = .{},
     params: []const Local = &.{},
     /// The function's `decreases`, if it has one.
@@ -1324,10 +1450,15 @@ const Translation = struct {
             },
             .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
                 const ptr = tree.fullPtrType(node).?;
-                if (ptr.size != .slice or ptr.ast.sentinel != .none or ptr.ast.align_node != .none or
+                if (ptr.ast.sentinel != .none or ptr.ast.align_node != .none or
                     ptr.ast.addrspace_node != .none or ptr.allowzero_token != null or ptr.volatile_token != null) return null;
                 const elem = try t.typeOf(ptr.ast.child_type) orelse return null;
-                return .{ .slice = .{ .name = t.text(node), .elem = try t.typePointer(elem), .mutable = ptr.const_token == null } };
+                const mutable = ptr.const_token == null;
+                return switch (ptr.size) {
+                    .slice => .{ .slice = .{ .name = t.text(node), .elem = try t.typePointer(elem), .mutable = mutable } },
+                    .one => .{ .pointer = .{ .name = t.text(node), .child = try t.typePointer(elem), .mutable = mutable } },
+                    .many, .c => null,
+                };
             },
             .array_type, .array_type_sentinel => {
                 const array = tree.fullArrayType(node).?;
@@ -1376,6 +1507,7 @@ const Translation = struct {
             .error_set => t.c.recordType(&.{}),
             .structure => |st| t.c.recordType(try t.memberTypes(st.fields)),
             .tagged_union => |u| t.c.sumType(try t.memberTypes(u.variants)),
+            .pointer => |ptr| t.call(if (ptr.mutable) .Ptr else .PtrConst, &.{try t.refined(ptr.child.*)}),
         };
     }
 
@@ -1693,9 +1825,9 @@ const Translation = struct {
                     _ = try t.expression(rhs);
                     return null;
                 }
-                if (tree.nodeTag(lhs) == .array_access) {
+                if (t.writesMemory(lhs)) {
                     if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
-                    try t.store(lhs, rhs);
+                    try t.memoryWrite(node, lhs, rhs, null);
                     return null;
                 }
                 if (tree.nodeTag(lhs) == .field_access) {
@@ -1706,10 +1838,16 @@ const Translation = struct {
                 const value = try t.expressionAs(rhs, t.locals.items[index].value.ty, .plain);
                 t.locals.items[index].value = value;
                 t.locals.items[index].narrowed = &.{};
+                t.localWritten(index);
                 return null;
             },
             .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_div, .assign_mod, .assign_shl, .assign_shr => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
+                if (t.writesMemory(lhs)) {
+                    if (ghost) return t.failAt(tree.firstToken(lhs), "ghost code cannot assign '{s}'", .{t.text(lhs)});
+                    try t.memoryWrite(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
+                    return null;
+                }
                 if (tree.nodeTag(lhs) == .field_access) {
                     try t.fieldAssign(node, lhs, rhs, opOf(tree.nodeTag(node)).?);
                     return null;
@@ -1721,6 +1859,7 @@ const Translation = struct {
                 const result = try t.operation(node, opOf(tree.nodeTag(node)).?, lhs, rhs, claim);
                 if (!result.coerces(old.ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), old.ty.name() });
                 t.locals.items[index].value = .{ .operand = result.operand, .ty = old.ty };
+                t.localWritten(index);
                 return null;
             },
             .if_simple, .@"if" => {
@@ -1832,6 +1971,7 @@ const Translation = struct {
         }
         if (value.payload != null or value.variant != null) try kept.append(t.c.arena, .{ .path = path, .value = value });
         local.narrowed = kept.items;
+        t.localWritten(index);
     }
 
     /// The record `old`, a value of `structs[0]`, with the field at the
@@ -2045,6 +2185,8 @@ const Translation = struct {
             break;
         };
 
+        try t.memoryIn(&vars, tree, first, last);
+
         // The function's type, from its parameters, and its measure.
         const d = t.depth();
         const entry = try t.c.arena.dupe(Local, t.locals.items);
@@ -2150,6 +2292,77 @@ const Translation = struct {
         }
     }
 
+    /// Appends to `vars`, once each, what the loop whose tokens are `first`
+    /// to `last` of `tree` may change besides the locals it assigns: if it
+    /// may write to memory, every memory and every escaped local. Each
+    /// mutable local `x` whose address `&x` it takes escapes from the
+    /// loop's start, since a later pass may write through the pointer an
+    /// earlier one kept. Whether it writes is judged
+    /// from its tokens alone, erring towards yes: an assignment to an
+    /// element, to `p.*`, to a field of either or of what a pointer points
+    /// at, or to an escaped local, `@memcpy`, or a call of a function that
+    /// may write through its arguments. Invariants never read memory, so
+    /// memory first read in the loop needs no parameter.
+    fn memoryIn(t: *Translation, vars: *std.ArrayList(usize), tree: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+        var token = first;
+        while (token < last) : (token += 1) {
+            // `&x` is an argument of a call; if the call may change `x`,
+            // its callee may write through a parameter, so the loop
+            // writes and `x` joins the loop's variables below.
+            if (tree.tokenTag(token) != .ampersand or tree.tokenTag(token + 1) != .identifier) continue;
+            const index = t.localSeen(tree.tokenSlice(token + 1), false) orelse continue;
+            const local = &t.locals.items[index];
+            if (!local.mutable or local.address != null) continue;
+            const k = t.newVersion();
+            try t.addresses.put(t.c.arena, k, local.name);
+            local.address = k;
+        }
+        var writes = false;
+        token = first;
+        while (token < last) : (token += 1) {
+            switch (tree.tokenTag(token)) {
+                .builtin => if (std.mem.eql(u8, tree.tokenSlice(token), "@memcpy")) {
+                    writes = true;
+                },
+                .identifier => if (tree.tokenTag(token + 1) == .l_paren) if (t.findCallee(tree.tokenSlice(token))) |f| for (f.params) |ty| {
+                    if (try mayWrite(t.c.arena, ty)) writes = true;
+                },
+                else => if (token > first and isAssignment(tree.tokenTag(token)) and t.assignsMemory(tree, token - 1)) {
+                    writes = true;
+                },
+            }
+        }
+        if (!writes) return;
+        for (t.locals.items, 0..) |local, index| {
+            if (local.memory == null and local.address == null) continue;
+            if (std.mem.indexOfScalar(usize, vars.items, index) == null) try vars.append(t.c.arena, index);
+        }
+    }
+
+    /// Whether the assignment whose target ends with the token `end` of
+    /// `tree` may write to memory: `xs[i] = v`, `p.* = v`, a field of
+    /// either, `s.a = v` where `s` is a pointer or names no local, or an
+    /// assignment to an escaped local or a field of one; not `.{ .a = v }`.
+    fn assignsMemory(t: *Translation, tree: Ast, end: Ast.TokenIndex) bool {
+        switch (tree.tokenTag(end)) {
+            .r_bracket, .period_asterisk => return true,
+            .identifier => {},
+            else => return false,
+        }
+        var root = end;
+        while (root >= 2 and tree.tokenTag(root - 1) == .period and tree.tokenTag(root - 2) == .identifier) root -= 2;
+        if (root >= 1 and tree.tokenTag(root - 1) == .period) {
+            if (root < 2) return false;
+            return switch (tree.tokenTag(root - 2)) {
+                .r_bracket, .period_asterisk, .r_paren => true,
+                else => false,
+            };
+        }
+        const index = t.localSeen(tree.tokenSlice(root), false) orelse return root != end;
+        const local = t.locals.items[index];
+        return local.address != null or (root != end and local.value.ty == .pointer);
+    }
+
     /// The name of a loop's counter when no capture or invariant names it:
     /// `n`, or else `n2`, `n3` and so on, the first that no binder in scope,
     /// constant, identifier of the function or name in its annotations
@@ -2186,6 +2399,7 @@ const Translation = struct {
         for (vars) |index| {
             const local = &t.locals.items[index];
             const x: Operand = .{ .level = try t.bind(.lambda, .many, local.name, try t.coreType(local.value.ty)) };
+            if (local.memory != null) t.binders.items[x.level].stamp = t.newVersion();
             local.value.operand = x;
             local.value.payload = null;
             local.value.variant = null;
@@ -2239,7 +2453,7 @@ const Translation = struct {
             const at = t.offset(t.source.tree.firstToken(input.node));
             const value: Value = switch (input.source) {
                 .items => |xs| switch (xs.ty) {
-                    .slice => |slice| try t.unpack(try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), slice.elem.*),
+                    .slice => |slice| try t.unpack(try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(xs.operand), try t.memoryOf(slice.elem.*), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), slice.elem.*),
                     .array => |array| try t.unpack(try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), array.elem.*),
                     else => unreachable,
                 },
@@ -2556,9 +2770,14 @@ const Translation = struct {
         switch (tree.nodeTag(node)) {
             .grouped_expression => return t.expressionAs(tree.nodeData(node).node_and_token[0], ty, mode),
             .@"if", .if_simple, .@"switch", .switch_comma => {
+                const w = t.writes;
+                t.joining += 1;
                 const join = try t.joinArm(node, ty, mode);
+                t.leaveJoin(w);
                 try t.nameJoin(join, try collapsed(t.file.arena, t.text(node)));
-                return t.unpack(join, ty);
+                const value = try t.unpack(join, ty);
+                try t.afterJoin(w);
+                return value;
             },
             .unreachable_literal => {
                 const level = try t.bind(.let, .many, "_", try t.impossible(tree.nodeMainToken(node), try t.coreType(ty)));
@@ -2656,13 +2875,19 @@ const Translation = struct {
         const child = opt.ty.optional.child.*;
         if (opt.payload) |p| return .{ .operand = p, .ty = child };
         const motive = try t.refined(child);
+        const w = t.writes;
+        t.joining += 1;
+        const none_body = try t.arm(none, motive);
+        t.leaveJoin(w);
         const branches = try t.c.arena.dupe(core.Branch, &.{
-            .{ .name = "none", .binder = "_", .body = try t.arm(none, motive) },
+            .{ .name = "none", .binder = "_", .body = none_body },
             .{ .name = "some", .binder = "_", .body = try t.c.variable(0) },
         });
         const term = try t.c.match(.many, try t.ref(opt.operand), "_", motive, branches);
         try t.nameJoin(term, try collapsed(t.file.arena, t.text(node)));
-        return t.unpack(term, child);
+        const value = try t.unpack(term, child);
+        try t.afterJoin(w);
+        return value;
     }
 
     /// Tests whether the optional `x` is null, as `x == null` (`node`) or
@@ -2724,13 +2949,19 @@ const Translation = struct {
             break :err try t.kPointer(.{ .absurd = .{ .token = tree.nodeMainToken(rhs), .claim = claim, .kind = "unreachable", .assumed = false } });
         } else try t.kPointer(.{ .value = .{ .node = rhs, .ty = payload, .mode = .plain } });
         const motive = try t.refined(payload);
+        const w = t.writes;
+        t.joining += 1;
+        const err_body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, capture);
+        t.leaveJoin(w);
         const branches = try t.c.arena.dupe(core.Branch, &.{
-            .{ .name = "err", .binder = "_", .body = try t.armWith(err, motive, try t.errorSetOf(eu.ty), "_", null, capture) },
+            .{ .name = "err", .binder = "_", .body = err_body },
             .{ .name = "ok", .binder = "_", .body = try t.c.variable(0) },
         });
         const term = try t.c.match(.many, try t.ref(eu.operand), "_", motive, branches);
         try t.nameJoin(term, try collapsed(t.file.arena, t.text(node)));
-        return t.unpack(term, payload);
+        const value = try t.unpack(term, payload);
+        try t.afterJoin(w);
+        return value;
     }
 
     /// The statement `s`, followed by `rest`, whose `try`, `catch` or
@@ -2956,7 +3187,32 @@ const Translation = struct {
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const inner = try t.placeOf(lhs) orelse return null;
+                // A field through a pointer is memory, which writes change
+                // without naming the local.
+                if (t.placeType(lhs)) |ty| if (ty == .pointer) return null;
                 return .{ .local = inner.local, .path = try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ inner.path, tree.tokenSlice(field) }) };
+            },
+            else => return null,
+        }
+    }
+
+    /// The type of the local, or of the field of a struct or variant of a
+    /// union that is part of one, that `node` names, if it names one.
+    fn placeType(t: *Translation, node: Node.Index) ?Type {
+        const tree = t.source.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const index = t.localIndex(tree.tokenSlice(tree.nodeMainToken(node))) orelse return null;
+                return t.locals.items[index].value.ty;
+            },
+            .field_access => {
+                const lhs, const field = tree.nodeData(node).node_and_token;
+                const members = switch (t.placeType(lhs) orelse return null) {
+                    .structure => |st| st.fields,
+                    .tagged_union => |u| u.variants,
+                    else => return null,
+                };
+                return (memberNamed(members, tree.tokenSlice(field)) orelse return null).ty.*;
             },
             else => return null,
         }
@@ -3013,7 +3269,9 @@ const Translation = struct {
                         return t.enumValue(node, ty.enumeration, name);
                     }
                 }
-                const target = try t.expression(lhs);
+                var target = try t.expression(lhs);
+                // Zig reads a field through a pointer as through `p.*`.
+                if (target.ty == .pointer) target = try t.pointee(target);
                 switch (target.ty) {
                     .structure => |st| {
                         const m = memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
@@ -3031,6 +3289,11 @@ const Translation = struct {
                 return t.operation(node, opOf(tree.nodeTag(node)).?, lhs, rhs, t.text(node));
             },
             .array_access => return t.element(node),
+            .deref => {
+                const p = try t.expression(tree.nodeData(node).node);
+                if (p.ty != .pointer) return t.unsupported(node);
+                return t.pointee(p);
+            },
             .slice_open, .slice, .slice_sentinel => return t.sliceOf(node),
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
@@ -3042,8 +3305,13 @@ const Translation = struct {
                 return t.unsupported(node);
             },
             .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => {
+                const w = t.writes;
+                t.joining += 1;
                 const term = try t.branch(.{ .expr = node }, &k_true, &k_false, try t.c.builtin(.Bool));
-                return .{ .operand = .{ .level = try t.bind(.let, .many, "_", term) }, .ty = .bool };
+                t.leaveJoin(w);
+                const value: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", term) }, .ty = .bool };
+                try t.afterJoin(w);
+                return value;
             },
             .@"if", .if_simple, .@"switch", .switch_comma => return t.expressionAs(node, try t.joinTypeOf(node), .plain),
             .call_one, .call_one_comma, .call, .call_comma => return t.callExpression(node),
@@ -3411,8 +3679,10 @@ const Translation = struct {
         if (full.ast.params.len != f.params.len) return t.unsupported(node);
         const scope = try t.c.arena.alloc(Local, f.params.len);
         const texts = try t.c.arena.alloc([]const u8, f.params.len);
-        for (full.ast.params, f.names, f.params, scope, texts) |arg, param, ty, *local, *source| {
-            const value = try t.expressionAs(arg, ty, .plain);
+        const addressed = try t.c.arena.alloc(?Address, f.params.len);
+        for (full.ast.params, f.names, f.params, scope, texts, addressed) |arg, param, ty, *local, *source, *address| {
+            address.* = null;
+            const value = if (ty == .pointer and tree.nodeTag(arg) == .address_of) try t.addressOf(arg, ty, address) else try t.expressionAs(arg, ty, .plain);
             local.* = .{ .name = param, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false };
             source.* = try operandText(t.file.arena, tree, arg);
         }
@@ -3429,8 +3699,70 @@ const Translation = struct {
             o.origin = e.offset(e.tree.firstToken(e.node) - 2);
             o.callee = f.name;
         }
-        if (f.ret == .error_union) return .{ .value = try t.unpack(term, f.ret), .post = f.contract.post, .scope = scope };
-        return .{ .value = try t.unpackBy(term, f.ret, f.contract.post, scope) };
+        const value = if (f.ret == .error_union) try t.unpack(term, f.ret) else try t.unpackBy(term, f.ret, f.contract.post, scope);
+        try t.called(f.params, addressed);
+        if (f.ret == .error_union) return .{ .value = value, .post = f.contract.post, .scope = scope };
+        return .{ .value = value };
+    }
+
+    /// `&x`, the argument `node` of a call for a parameter of pointer type
+    /// `ty`: the address of the local `x`, `addr(T, k)` with a new number
+    /// `k`, which `address` gets. Only a direct argument of a call may
+    /// take an address, and not in an arm of a join, since the call may
+    /// change `x` and an arm's changes to locals are lost.
+    fn addressOf(t: *Translation, node: Node.Index, ty: Type, address: *?Address) Error!Value {
+        const tree = t.source.tree;
+        const main = tree.nodeMainToken(node);
+        const operand = tree.nodeData(node).node;
+        const index = if (tree.nodeTag(operand) == .identifier) t.localIndex(tree.tokenSlice(tree.nodeMainToken(operand))) else null;
+        if (index == null) return t.unsupportedAt(main, "'&' of '{s}', which is not a local", .{t.text(operand)});
+        if (t.joining > 0) return t.unsupportedAt(main, "'&{s}' inside an expression that branches", .{t.text(operand)});
+        const local = t.locals.items[index.?];
+        const child = try t.c.arena.create(Type);
+        child.* = local.value.ty;
+        const name = try std.fmt.allocPrint(t.file.arena, "*{s}{s}", .{ if (local.mutable) "" else "const ", child.name() });
+        const k = t.newVersion();
+        try t.addresses.put(t.c.arena, k, local.name);
+        address.* = .{ .local = index.?, .k = k };
+        const p = try t.call(.addr, &.{ try t.refined(child.*), try t.c.int(k) });
+        const value: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", p) }, .ty = .{ .pointer = .{ .name = name, .child = child, .mutable = local.mutable } } };
+        return t.coerced(node, value, ty, .plain);
+    }
+
+    /// After a call whose parameters have types `params`, and whose
+    /// arguments are the addresses `addressed` of locals where given: each
+    /// memory that the callee may write through its arguments takes a new
+    /// version, each mutable local whose address is an argument escapes,
+    /// and one whose address is an argument for a mutable pointer holds a
+    /// value that is unknown but for its type.
+    fn called(t: *Translation, params: []const Type, addressed: []const ?Address) Allocator.Error!void {
+        var seen: std.ArrayList(Node.Index) = .empty;
+        var types: std.ArrayList(Type) = .empty;
+        // What a pointer to a local points at is that local, not memory.
+        for (params, addressed) |ty, a| try writable(t.c.arena, if (a != null) ty.pointer.child.* else ty, &seen, &types);
+        for (types.items) |ty| try t.written(ty);
+        for (params, addressed) |ty, a| {
+            const address = a orelse continue;
+            const local = &t.locals.items[address.local];
+            if (!local.mutable) continue;
+            // A pointer that an earlier call kept may read what this one
+            // writes.
+            if (ty.pointer.mutable and local.address != null) t.localWritten(address.local);
+            if (local.address == null) local.address = address.k;
+            if (ty.pointer.mutable) try t.forget(address.local, address.k);
+        }
+    }
+
+    /// Forgets what the local `index` holds but for its type: it is
+    /// `load(T, addr(T, k), v)` with a new version `v`, which no fact
+    /// mentions. Provisional name.
+    fn forget(t: *Translation, index: usize, k: i128) Allocator.Error!void {
+        const child = t.locals.items[index].value.ty;
+        const p = try t.call(.addr, &.{ try t.refined(child), try t.c.int(k) });
+        const v = try t.unpack(try t.call(.load, &.{ try t.refined(child), p, try t.c.int(t.newVersion()) }), child);
+        const local = &t.locals.items[index];
+        local.value = .{ .operand = v.operand, .ty = child };
+        local.narrowed = &.{};
     }
 
     /// At the call `node` of `f`, a function of this one's group, on the
@@ -3483,7 +3815,11 @@ const Translation = struct {
     /// The binary operation `node`, `lhs op rhs`, or the compound
     /// assignment `lhs op= rhs`, which the claim `claim` spells.
     fn operation(t: *Translation, node: Node.Index, op: Op, lhs: Node.Index, rhs: Node.Index, claim: []const u8) Error!Value {
-        const a = try t.expression(lhs);
+        return t.operationOn(node, op, try t.expression(lhs), lhs, rhs, claim);
+    }
+
+    /// `operation`, given the value of `lhs`, `a`.
+    fn operationOn(t: *Translation, node: Node.Index, op: Op, a: Value, lhs: Node.Index, rhs: Node.Index, claim: []const u8) Error!Value {
         if (op == .shl or op == .shr) return t.shift(node, op, a, rhs);
         const b = try t.expression(rhs);
         return switch (op) {
@@ -3517,7 +3853,7 @@ const Translation = struct {
         const r: Operand = .{ .level = try t.bind(.let, .many, "_", try t.call(builtin, &.{ try t.ref(a.operand), try t.ref(b.operand) })) };
         switch (ty) {
             .comptime_int => {},
-            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => unreachable,
+            .bool, .float, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => unreachable,
             .int => |int| {
                 if (wrapping) return t.wrap(node, r, int);
                 // An unsigned sum or product cannot go below 0, nor an
@@ -3752,11 +4088,16 @@ const Translation = struct {
     }
 
     /// The read of the element that the `array_access` `node` names, given
-    /// the proofs that its index is in bounds.
-    fn read(t: *Translation, node: Node.Index) Error!struct { term: Term, elem: Type } {
+    /// the proofs that its index is in bounds, with the slice or array and
+    /// the index.
+    fn read(t: *Translation, node: Node.Index) Error!Read {
+        return t.readFrom(node, try t.expression(t.source.tree.nodeData(node).node_and_node[0]));
+    }
+
+    /// `read`, given the value of the slice or array, `base`.
+    fn readFrom(t: *Translation, node: Node.Index, base: Value) Error!Read {
         const tree = t.source.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const base = try t.expression(lhs);
         switch (base.ty) {
             .slice, .array => {},
             else => return t.unsupported(node),
@@ -3768,35 +4109,211 @@ const Translation = struct {
         switch (base.ty) {
             .slice => |slice| {
                 const u = try t.hole(node, "{s} < {s}.len", .{ index, t.text(lhs) }, kind);
-                return .{ .term = try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, u }), .elem = slice.elem.* };
+                const term = try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(base.operand), try t.memoryOf(slice.elem.*), try t.ref(i.operand), l, u });
+                return .{ .term = term, .elem = slice.elem.*, .base = base, .index = i };
             },
             .array => |array| {
                 const u = try t.hole(node, "{s} < {d}", .{ index, array.len }, kind);
-                return .{ .term = try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, u }), .elem = array.elem.* };
+                const term = try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, u });
+                return .{ .term = term, .elem = array.elem.*, .base = base, .index = i };
             },
             else => unreachable,
         }
     }
 
     /// The element that the `array_access` `node` names: its index must be
-    /// in bounds. Two reads are not known to be equal.
+    /// in bounds. Two reads of the same element in the same version of
+    /// memory are equal.
     fn element(t: *Translation, node: Node.Index) Error!Value {
         const r = try t.read(node);
         return t.unpack(r.term, r.elem);
     }
 
-    /// `target = rhs`, where the `array_access` `target` names an element
-    /// of a mutable slice: the index must be in bounds, as for a read. The
-    /// contents of slices are not modeled, which is sound because no two
-    /// reads are known to be equal.
-    fn store(t: *Translation, target: Node.Index, rhs: Node.Index) Error!void {
+    /// The version of the memory of the values of type `ty`, which holds
+    /// what slices and pointers to them point at, as a term. The memory's
+    /// local is made on first use, with a version that no fact mentions.
+    fn memoryOf(t: *Translation, ty: Type) Allocator.Error!Term {
+        var i = t.locals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = t.locals.items[i].memory orelse continue;
+            if (alike(m, ty)) return t.ref(t.locals.items[i].value.operand);
+        }
+        const version = t.newVersion();
+        try t.locals.append(t.c.arena, .{ .name = "(memory)", .value = .{ .operand = .{ .int = version }, .ty = .comptime_int }, .mutable = true, .memory = ty });
+        return t.c.int(version);
+    }
+
+    /// A number that is used once, as a memory version or an address.
+    fn newVersion(t: *Translation) i128 {
+        defer t.fresh += 1;
+        return t.fresh;
+    }
+
+    /// Notes a write that may reach values of type `ty`: each memory that
+    /// may hold one, as itself or as part of a bigger value, takes a new
+    /// version, so that no fact about what it held before applies, and each
+    /// escaped local that may hold one is forgotten.
+    fn written(t: *Translation, ty: Type) Allocator.Error!void {
+        t.writes += 1;
+        for (t.locals.items, 0..) |*local, index| {
+            if (local.memory) |m| {
+                if (overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
+            } else if (local.address) |k| {
+                if (overlaps(local.value.ty, ty)) try t.forget(index, k);
+            }
+        }
+    }
+
+    /// Notes an assignment to the local `index`: if it escaped, each memory
+    /// that may hold it, or a part of it, takes a new version, since a
+    /// pointer that a callee kept may read it. Other locals never alias it.
+    /// No arm of a join assigns a local, so `writes` stays. Provisional
+    /// name.
+    fn localWritten(t: *Translation, index: usize) void {
+        if (t.locals.items[index].address == null) return;
+        const ty = t.locals.items[index].value.ty;
+        for (t.locals.items) |*local| {
+            const m = local.memory orelse continue;
+            if (overlaps(m, ty)) local.value.operand = .{ .int = t.newVersion() };
+        }
+    }
+
+    /// After the value of a join that began when `writes` was `before` is
+    /// bound: if an arm wrote, each escaped local is forgotten, since the
+    /// arm's changes to locals are lost. Provisional name.
+    fn afterJoin(t: *Translation, before: u32) Allocator.Error!void {
+        if (t.writes == before) return;
+        for (t.locals.items, 0..) |local, index| {
+            const k = local.address orelse continue;
+            try t.forget(index, k);
+        }
+    }
+
+    /// Leaves the arms of a join, which began when `writes` was `before`:
+    /// if an arm wrote to memory, each memory takes a new version, since
+    /// the arm's changes to locals are lost.
+    fn leaveJoin(t: *Translation, before: u32) void {
+        t.joining -= 1;
+        if (t.writes == before) return;
+        for (t.locals.items) |*local| {
+            if (local.memory != null) local.value.operand = .{ .int = t.newVersion() };
+        }
+    }
+
+    /// The value that the pointer `p` points at, in memory now.
+    fn pointee(t: *Translation, p: Value) Allocator.Error!Value {
+        const child = p.ty.pointer.child.*;
+        return t.unpack(try t.call(.load, &.{ try t.refined(child), try t.ref(p.operand), try t.memoryOf(child) }), child);
+    }
+
+    /// Whether the assignment to `lhs` writes to memory rather than to a
+    /// local: `lhs` is an element of a slice, `p.*`, or a field of one of
+    /// them or of what the pointer `p` points at, as `p.a` is.
+    fn writesMemory(t: *Translation, lhs: Node.Index) bool {
         const tree = t.source.tree;
-        const lhs = tree.nodeData(target).node_and_node[0];
-        const base = try t.expression(lhs);
-        if (base.ty != .slice or !base.ty.slice.mutable) return t.unsupportedAt(tree.nodeMainToken(target), "assignment to an element of '{s}'", .{base.ty.name()});
-        const r = try t.read(target);
-        _ = try t.bind(.let, .zero, "_", r.term);
-        _ = try t.expressionAs(rhs, r.elem, .plain);
+        var root = lhs;
+        while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+        return switch (tree.nodeTag(root)) {
+            .array_access, .deref => true,
+            .identifier => root != lhs and if (t.placeType(root)) |ty| ty == .pointer else false,
+            else => false,
+        };
+    }
+
+    /// `lhs = rhs`, or `lhs op= rhs` if `op` is given, where `lhs` is in
+    /// memory (`writesMemory`): an element of a mutable slice, whose index
+    /// must be in bounds as for a read, or what a mutable pointer points
+    /// at, or a field of a struct in one of them. The memory of the value
+    /// written takes a new version. The integer fields beside the path keep
+    /// their values, and an integer written is known: other facts about
+    /// memory of that type are lost.
+    fn memoryWrite(t: *Translation, node: Node.Index, lhs: Node.Index, rhs: Node.Index, op: ?Op) Error!void {
+        const tree = t.source.tree;
+        var names: std.ArrayList([]const u8) = .empty;
+        var fields: std.ArrayList(Ast.TokenIndex) = .empty;
+        var root = lhs;
+        while (tree.nodeTag(root) == .field_access) {
+            const inner, const field = tree.nodeData(root).node_and_token;
+            try names.append(t.c.arena, tree.tokenSlice(field));
+            try fields.append(t.c.arena, field);
+            root = inner;
+        }
+        std.mem.reverse([]const u8, names.items);
+        std.mem.reverse(Ast.TokenIndex, fields.items);
+        // Where the root is: an element of a slice, or what a pointer
+        // points at; and its read now, with its obligations.
+        var place: MemoryPlace = undefined;
+        var old: Term = undefined;
+        switch (tree.nodeTag(root)) {
+            .array_access => {
+                const base = try t.expression(tree.nodeData(root).node_and_node[0]);
+                if (base.ty != .slice or !base.ty.slice.mutable) return t.unsupportedAt(tree.nodeMainToken(root), "assignment to an element of '{s}'", .{base.ty.name()});
+                const r = try t.readFrom(root, base);
+                place = .{ .element = .{ .base = r.base, .index = r.index } };
+                old = r.term;
+            },
+            else => {
+                const p = try t.expression(if (tree.nodeTag(root) == .deref) tree.nodeData(root).node else root);
+                if (p.ty != .pointer) return t.unsupported(root);
+                if (!p.ty.pointer.mutable) return t.unsupportedAt(tree.firstToken(lhs), "assignment through '{s}'", .{p.ty.name()});
+                place = .{ .pointer = p };
+                old = try t.call(.load, &.{ try t.refined(p.ty.pointer.child.*), try t.ref(p.operand), try t.memoryOf(p.ty.pointer.child.*) });
+            },
+        }
+        const root_ty = place.ty();
+        const structs = try t.c.arena.alloc(Type.Struct, names.items.len);
+        var ty = root_ty;
+        for (names.items, fields.items, structs) |name, field, *st| {
+            if (ty != .structure) return t.unsupportedAt(field, "assignment to a field of '{s}'", .{ty.name()});
+            st.* = ty.structure;
+            ty = (memberNamed(st.fields, name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name })).ty.*;
+        }
+        const value = if (op) |o| value: {
+            var leaf = try t.unpack(old, root_ty);
+            for (names.items, structs) |name, st| leaf = try t.unpack(try t.c.field(try t.ref(leaf.operand), name), memberNamed(st.fields, name).?.ty.*);
+            const operator = tree.tokenSlice(tree.nodeMainToken(node));
+            const claim = try std.fmt.allocPrint(t.file.arena, "{s} {s} {s}", .{ t.text(lhs), operator[0 .. operator.len - 1], t.text(rhs) });
+            const result = try t.operationOn(node, o, leaf, lhs, rhs, claim);
+            if (!result.coerces(ty)) return t.unsupportedAt(tree.nodeMainToken(node), "'{s}' where '{s}' is expected", .{ result.ty.name(), ty.name() });
+            break :value Value{ .operand = result.operand, .ty = ty };
+        } else value: {
+            _ = try t.bind(.let, .zero, "_", old);
+            break :value try t.expressionAs(rhs, ty, .plain);
+        };
+        // The root before and after the write, once the value is known:
+        // evaluating it may write too.
+        const at = t.offset(tree.firstToken(lhs));
+        var before: Value = if (names.items.len > 0) try t.unpack(try t.placeRead(place, at), root_ty) else undefined;
+        try t.written(ty);
+        var after = try t.unpack(try t.placeRead(place, at), root_ty);
+        for (names.items, structs, 0..) |name, st, k| {
+            for (st.fields) |f| {
+                if (std.mem.eql(u8, f.name, name) or f.ty.* != .int) continue;
+                const a = try t.unpack(try t.c.field(try t.ref(after.operand), f.name), f.ty.*);
+                const b = try t.unpack(try t.c.field(try t.ref(before.operand), f.name), f.ty.*);
+                try t.fact(at, try t.intEq(try t.ref(a.operand), try t.ref(b.operand)));
+            }
+            const next = memberNamed(st.fields, name).?.ty.*;
+            after = try t.unpack(try t.c.field(try t.ref(after.operand), name), next);
+            if (k + 1 < names.items.len) before = try t.unpack(try t.c.field(try t.ref(before.operand), name), next);
+        }
+        if (ty == .int) try t.fact(at, try t.intEq(try t.ref(after.operand), try t.ref(value.operand)));
+    }
+
+    /// The read of `place` in memory now, with its bounds assumed: they
+    /// were claimed before.
+    fn placeRead(t: *Translation, place: MemoryPlace, at: usize) Allocator.Error!Term {
+        return switch (place) {
+            .element => |e| t.call(.at, &.{ try t.refined(e.base.ty.slice.elem.*), try t.ref(e.base.operand), try t.memoryOf(e.base.ty.slice.elem.*), try t.ref(e.index.operand), try t.assumedHole(at), try t.assumedHole(at) }),
+            .pointer => |p| t.call(.load, &.{ try t.refined(p.ty.pointer.child.*), try t.ref(p.operand), try t.memoryOf(p.ty.pointer.child.*) }),
+        };
+    }
+
+    /// Binds the fact `prop`, which holds without proof, by an assumed hole
+    /// at `at`.
+    fn fact(t: *Translation, at: usize, prop: Term) Allocator.Error!void {
+        _ = try t.bind(.let, .zero, "_", try t.c.ann(try t.assumedHole(at), prop));
     }
 
     /// The slice `xs[a..b]` or `xs[a..]` of a slice: `a <= b <= xs.len`.
@@ -3843,8 +4360,8 @@ const Translation = struct {
         return t.c.lambda("t", try t.call(.Eq, &.{ try t.c.builtin(.Int), len, difference }));
     }
 
-    /// `@memcpy(dst, src)` on slices: their lengths must be equal. The
-    /// contents are not modeled.
+    /// `@memcpy(dst, src)` on slices: their lengths must be equal. What
+    /// `dst` points at changes.
     fn memcpy(t: *Translation, node: Node.Index, dst_node: Node.Index, src_node: Node.Index) Error!void {
         const dst = try t.expression(dst_node);
         const src = try t.expression(src_node);
@@ -3854,6 +4371,7 @@ const Translation = struct {
         const src_len = (try t.length(src)).?;
         const goal = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(dst_len.operand), try t.ref(src_len.operand) });
         try t.obligation(node, goal, "{s}.len == {s}.len", .{ t.text(dst_node), t.text(src_node) }, "@memcpy lengths");
+        try t.written(dst.ty.slice.elem.*);
     }
 
     /// Whether the callee `node` is `std.debug.assert`, or `assert` where
@@ -3887,7 +4405,7 @@ const Translation = struct {
         const ty = if (peerCoerces(a, b.ty)) b.ty else if (peerCoerces(b, a.ty)) a.ty else return t.mismatch(node, a.ty, b.ty);
         return switch (ty) {
             .int, .comptime_int, .float => ty,
-            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union => t.mismatch(node, a.ty, b.ty),
+            .bool, .slice, .array, .void, .enumeration, .optional, .error_union, .error_set, .structure, .tagged_union, .pointer => t.mismatch(node, a.ty, b.ty),
         };
     }
 
@@ -3924,12 +4442,17 @@ const Translation = struct {
     fn holeAtOffset(t: *Translation, at: usize, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Term {
         std.debug.assert(t.obligations.items.len == t.c.holes);
         const names = try t.c.arena.alloc([]const u8, t.binders.items.len);
-        for (t.binders.items, names) |b, *name| name.* = b.name;
+        const stamps = try t.c.arena.alloc(?i128, t.binders.items.len);
+        for (t.binders.items, names, stamps) |b, *name, *s| {
+            name.* = b.name;
+            s.* = b.stamp;
+        }
         try t.obligations.append(t.c.arena, .{
             .offset = at,
             .claim = try std.fmt.allocPrint(t.file.arena, claim, args),
             .kind = kind,
             .names = names,
+            .stamps = stamps,
             .in_loop = t.loops > 0,
         });
         return t.c.hole();
@@ -3961,7 +4484,7 @@ const Translation = struct {
             n.* = null;
         }
         for (t.callees.items) |f| arity[f.level] = @intCast(f.params.len);
-        const names: explain.Names = .{ .levels = levels, .arity = arity, .joins = &t.joins, .calls = &t.call_names };
+        const names: explain.Names = .{ .levels = levels, .arity = arity, .joins = &t.joins, .calls = &t.call_names, .addresses = &t.addresses };
         var reported: std.StringHashMapUnmanaged(void) = .empty;
         for (unfilled.items) |unproven| {
             const o = t.obligations.items[unproven.hole];
@@ -3978,6 +4501,7 @@ const Translation = struct {
             }
             var own = names;
             if (o.names) |snapshot| own.levels = snapshot;
+            if (o.stamps) |snapshot| own.stamps = snapshot;
             try t.explainHole(o, u, own);
         }
     }
@@ -3986,8 +4510,15 @@ const Translation = struct {
     /// leaves unproven (diagnostics spec): the known facts, the values that
     /// break the claim when the procedure found them, where a precondition
     /// comes from, and last a hint for a common fix.
-    fn explainHole(t: *Translation, o: Obligation, u: check.Unfilled, names: explain.Names) Allocator.Error!void {
+    fn explainHole(t: *Translation, o: Obligation, u: check.Unfilled, all: explain.Names) Allocator.Error!void {
         const arena = t.file.arena;
+        const atoms = try arena.alloc(@TypeOf(u.why.facts[0]), if (u.why.values) |values| values.len else 0);
+        if (u.why.values) |values| for (values, atoms) |a, *slot| {
+            slot.* = a.atom;
+        };
+        const newest = try explain.newest(t.c, arena, u.depth, all, u.why.facts, atoms);
+        var names = all;
+        names.newest = &newest;
         if (o.via) |via| switch (via.kind) {
             .entry => try t.file.note(via.offset, "when the loop starts here", .{}),
             .end => try t.file.note(via.offset, "after an iteration that ends here", .{}),
@@ -4064,6 +4595,7 @@ const Translation = struct {
             .field_access => return t.unsupportedAt(main, "field access", .{}),
             .array_access => return t.unsupportedAt(main, "indexing", .{}),
             .slice_open, .slice, .slice_sentinel => return t.unsupportedAt(main, "slicing", .{}),
+            .address_of => return t.unsupportedAt(main, "'&' other than for a pointer argument of a call", .{}),
             else => {},
         }
         if (tree.tokenTag(main).lexeme()) |lexeme| return t.unsupportedAt(main, "'{s}'", .{lexeme});

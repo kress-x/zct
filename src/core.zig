@@ -91,6 +91,14 @@ pub const Builtin = enum {
     atArray,
     Ptr,
     PtrConst,
+    /// `load(T, p, m)` reads what pointer `p` points to, in the memory of
+    /// type `T` at version `m`. A write to memory of type `T` gives it a new
+    /// version, so a read before the write and one after are different
+    /// terms. Provisional name.
+    load,
+    /// `addr(T, k)` is the address of a local, told apart from other
+    /// addresses by the number `k`. Provisional name.
+    addr,
     Bool,
     Option,
     Result,

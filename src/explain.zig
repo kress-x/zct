@@ -11,7 +11,9 @@
 //! An `Int` value prints as the Zig expression it stands for: a variable by
 //! its name, `add`, `sub` and `mul` as operators, `len(T, xs)` as `xs.len`,
 //! a call's result as the call, without the number that tells calls apart
-//! or the proofs, and the value of an `if` or `switch` as its source.
+//! or the proofs, and the value of an `if` or `switch` as its source. An
+//! element read prints as `xs[i]` and a pointer read as `p.*`, without the
+//! memory version, and a read through the address of local `x` as `x`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,7 +37,30 @@ pub const Names = struct {
     joins: *const std.AutoHashMapUnmanaged(Term, []const u8),
     /// The name of the `const` a call is bound to, by the call's number.
     calls: *const std.AutoHashMapUnmanaged(u32, []const u8),
+    /// The name of the local whose address `addr(T, k)` is, by `k`.
+    addresses: *const std.AutoHashMapUnmanaged(i128, []const u8),
+    /// For each binder, by level, the memory version it comes after, when
+    /// it stands for memory at a loop's head. With the versions themselves,
+    /// which grow as the translation makes them, it orders reads of memory.
+    stamps: []const ?i128 = &.{},
+    /// The newest version of memory that each place is read in, by the
+    /// place's text, as `newest` gives it: a read of an older version
+    /// prints with " (earlier)", so that two reads of one place differ.
+    newest: ?*const std.StringHashMapUnmanaged(i128) = null,
 };
+
+/// The newest version of memory that each place is read in, by the
+/// place's text, among the facts `props` and the values `atoms`, for
+/// `Names.newest`. Allocated from `arena`.
+pub fn newest(c: *Core, arena: Allocator, depth: u32, names: Names, props: []const *const Value, atoms: []const *const Value) Allocator.Error!std.StringHashMapUnmanaged(i128) {
+    var record: std.StringHashMapUnmanaged(i128) = .empty;
+    var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names, .record = &record };
+    p.names.newest = null;
+    for (props) |v| _ = try p.render(try p.prop(v, true), false);
+    var out: Writer.Allocating = .init(arena);
+    for (atoms) |v| p.expr(&out.writer, v, .lowest) catch return error.OutOfMemory;
+    return record;
+}
 
 /// Each fact of `values`, types under `depth` binders, that says something
 /// about integers, in Zig syntax, in the order given and once each.
@@ -83,6 +108,8 @@ const Printer = struct {
     depth: u32,
     arena: Allocator,
     names: Names,
+    /// Where `newest` notes the version of each read it prints.
+    record: ?*std.StringHashMapUnmanaged(i128) = null,
 
     /// What the type `ty` says, or its negation when `positive` is false.
     fn prop(p: *Printer, ty: *const Value, positive: bool) Allocator.Error!Prop {
@@ -212,7 +239,11 @@ const Printer = struct {
                 if (args(v, .floorDiv, 3)) |a| return p.builtinCall(w, "@divFloor", &.{ a[0], a[1] });
                 if (args(v, .divFloor, 2)) |a| return p.builtinCall(w, "@divFloor", &a);
                 if (args(v, .divTrunc, 2)) |a| return p.builtinCall(w, "@divTrunc", &a);
-                if (args(v, .at, 5)) |a| return p.index(w, a[1], a[2]);
+                if (memoryRead(v)) |m| return p.read(w, v, m);
+                if (args(v, .addr, 2)) |a| {
+                    const name = if (a[1].* == .int) p.names.addresses.get(a[1].int) else null;
+                    return w.print("&{s}", .{name orelse "?"});
+                }
                 if (args(v, .atArray, 6)) |a| return p.index(w, a[2], a[3]);
                 if (args(v, .slice, 7)) |a| {
                     try p.expr(w, a[1], .primary);
@@ -225,6 +256,7 @@ const Printer = struct {
                 return w.print("{t}(?)", .{b});
             },
             .field => |f| {
+                if (memoryRead(v)) |m| return p.read(w, v, m);
                 try p.expr(w, f.record, .primary);
                 return w.print(".{s}", .{f.name});
             },
@@ -233,6 +265,54 @@ const Printer = struct {
                 return w.print("({s})", .{text});
             },
             .hole, .rec => return w.writeAll("?"),
+        }
+    }
+
+    /// The read `v` of the memory `m`, or a field of one: its place, then
+    /// " (earlier)" when the facts also read the place in a newer version
+    /// of memory.
+    fn read(p: *Printer, w: *Writer, v: *const Value, m: *const Value) (Writer.Error || Allocator.Error)!void {
+        try p.place(w, v);
+        const version = p.stamp(m) orelse return;
+        if (p.record == null and p.names.newest == null) return;
+        var plain = p.*;
+        plain.record = null;
+        plain.names.newest = null;
+        var key: Writer.Allocating = .init(p.arena);
+        plain.place(&key.writer, v) catch return error.OutOfMemory;
+        const text = key.written();
+        if (p.record) |record| {
+            const entry = try record.getOrPut(p.arena, text);
+            if (!entry.found_existing or entry.value_ptr.* < version) entry.value_ptr.* = version;
+        }
+        if (p.names.newest) |all| if (all.get(text)) |n| if (n > version) try w.writeAll(" (earlier)");
+    }
+
+    /// The place that the read `v` of memory reads: `xs[i]`, `p.*`, the
+    /// local whose address `p` is, or a field of one of these.
+    fn place(p: *Printer, w: *Writer, v: *const Value) (Writer.Error || Allocator.Error)!void {
+        if (v.* == .neutral and v.neutral.head == .field) {
+            const f = v.neutral.head.field;
+            try p.place(w, f.record);
+            return w.print(".{s}", .{f.name});
+        }
+        if (args(v, .at, 6)) |a| return p.index(w, a[1], a[3]);
+        const a = args(v, .load, 3).?;
+        if (args(a[1], .addr, 2)) |r| if (r[1].* == .int) if (p.names.addresses.get(r[1].int)) |name|
+            return w.writeAll(name);
+        try p.expr(w, a[1], .primary);
+        return w.writeAll(".*");
+    }
+
+    /// The version that the memory `m` is or comes after, if known.
+    fn stamp(p: *const Printer, m: *const Value) ?i128 {
+        switch (m.*) {
+            .int => |n| return n,
+            .neutral => |n| switch (n.head) {
+                .level => |level| return if (n.spine == null and level < p.names.stamps.len) p.names.stamps[level] else null,
+                else => return null,
+            },
+            else => return null,
         }
     }
 
@@ -289,6 +369,16 @@ const Printer = struct {
     }
 };
 
+/// The memory that `v` reads, when `v` is a read of memory or a field of
+/// one.
+fn memoryRead(v: *const Value) ?*const Value {
+    var base = v;
+    while (base.* == .neutral and base.neutral.head == .field) base = base.neutral.head.field.record;
+    if (args(base, .at, 6)) |a| return a[2];
+    if (args(base, .load, 3)) |a| return a[2];
+    return null;
+}
+
 fn binary(b: core.Builtin) ?[]const u8 {
     return switch (b) {
         .add => "+",
@@ -327,7 +417,8 @@ fn expectFacts(levels: []const []const u8, arity: []const ?u32, terms: []const *
     for (terms) |t| try values.append(arena.allocator(), try normalize.eval(&c, env, try t(&c)));
     const joins: std.AutoHashMapUnmanaged(Term, []const u8) = .empty;
     const calls: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-    const names: Names = .{ .levels = levels, .arity = arity, .joins = &joins, .calls = &calls };
+    const addresses: std.AutoHashMapUnmanaged(i128, []const u8) = .empty;
+    const names: Names = .{ .levels = levels, .arity = arity, .joins = &joins, .calls = &calls, .addresses = &addresses };
     const got = try facts(&c, arena.allocator(), @intCast(levels.len), names, values.items);
     try std.testing.expectEqual(expected.len, got.len);
     for (expected, got) |e, g| try std.testing.expectEqualStrings(e, g);
