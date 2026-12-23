@@ -23,4 +23,4 @@ Built after `fix-false-alarms`, whose field writes it needs.
 
 - [x] 3.1 Put rules on two structs of zct's own source; verify that they remove more errors than they add, and write the numbers into design.md
 - [x] 3.2 Measure zct's own source without struct rules, five runs before and after; verify that it takes at most 5% more time
-- [ ] 3.3 Verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
+- [x] 3.3 Verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
