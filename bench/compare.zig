@@ -648,6 +648,8 @@ const Results = struct {
 
     fn report(r: Results, arena: Allocator, w: *Io.Writer) !void {
         try w.writeAll(
+            \\<!-- covers: src/inet/ src/normalize.zig bench/compare.zig -->
+            \\
             \\# The normalizer and an interaction-net evaluator
             \\
             \\<!-- `zig build compare` writes this file. Do not edit it. -->
