@@ -4,7 +4,7 @@
 
 - [x] 1.1 Multiply products out with their factors in one order (design D1); verify with solver tests that `y * x` is `x * y`, that `(x + 1) * y` is `x * y + y`, and that a product of more than 16 parts still compares as before
 - [x] 1.2 Multiply pairs of facts when a claim about a product fails (design D2); verify with cases for each scenario of the spec, a buggy twin for each, and the new expectation in `tests/cases/wide_integers.zig`
-- [ ] 1.3 Compare the solver with brute force over small numbers for at least 100,000 random sets of facts with products; verify that no claim it proves is false, and that the test fails when a sign in D2 is flipped on purpose
+- [x] 1.3 Compare the solver with brute force over small numbers for at least 100,000 random sets of facts with products; verify that no claim it proves is false, and that the test fails when a sign in D2 is flipped on purpose
 - [ ] 1.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 2. Impossible paths

@@ -65,6 +65,24 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "tests/cases", "examples", "src" }) |files| same_output.addDirectoryArg(b.path(files));
     test_step.dependOn(&same_output.step);
 
+    // No goal about products that zct proves is false for small numbers.
+    const random_products = b.addRunArtifact(b.addExecutable(.{
+        .name = "random_products",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/random_products.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "zct", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+                .imports = &.{build_options},
+            }) }},
+        }),
+    }));
+    random_products.addArgs(&.{ "100000", "1" });
+    test_step.dependOn(&random_products.step);
+
     // `zig build compare` runs the tests and the benchmark again with a zct
     // that records what its normalizer gets, normalizes that with both
     // evaluators, and writes docs/comparison.md.
