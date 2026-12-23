@@ -28,6 +28,17 @@ zct SHALL exit with status 0 when it reports no error, 1 when it reports at leas
 - **WHEN** `zct check` reports only warnings
 - **THEN** it exits with status 0
 
+### Requirement: Setting the borrow rule
+`zct check --borrows <level>` SHALL report borrow conflicts at that level, `error` or `warning`, and as errors without the option. Any other level SHALL be a bad argument.
+
+#### Scenario: Default
+- **WHEN** `zct check src` finds one borrow conflict and nothing else
+- **THEN** it reports an error and exits with status 1
+
+#### Scenario: Unknown level
+- **WHEN** a user runs `zct check --borrows off src`
+- **THEN** zct prints an error that names `error` and `warning`, and exits with status 2
+
 ### Requirement: Standard library source
 zct SHALL read the types that the standard library declares in its source, in the `std` directory of the Zig that built zct or of the one `--zig-lib-dir <path>` names, and only the files that checked code names something of. When it cannot read them, those types SHALL be opaque.
 

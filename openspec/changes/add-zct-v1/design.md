@@ -504,7 +504,7 @@ Two passes per checked function, after type checking, over the translated contro
 
 - Use counting. Each resource binding has multiplicity 1 and must be used up exactly once on every path. Sources: allocations from `alloc`, `create` and `dupe` on a general allocator, `.empty` or `init` of a type with `deinit`, and return values a callee hands over. A copy moves the value; a later use of the source is a use after move.
 - Parameter ownership is inferred: a checked function takes ownership of a parameter when every path uses it up, borrows it when no path does, and is in error when only some paths do. Mutually recursive functions are solved together; the answer per parameter is one bit and only flips from borrow to take, so iteration ends.
-- Borrow dataflow. Each `&x`, slice, `.items` and borrowed argument creates a loan on its owner, shared or mutable. A loan is live while any value derived from it is live, computed by liveness analysis, which gives non-lexical lifetimes. Mutating, growing, moving, freeing or deinitializing an owner with a conflicting live loan is an error.
+- Borrow dataflow. Each `&x`, slice, `.items` and borrowed argument creates a loan on its owner, shared or mutable. A loan is live while any value derived from it is live, computed by liveness analysis, which gives non-lexical lifetimes. Mutating, growing, moving, freeing or deinitializing an owner with a conflicting live loan is reported, at the level that the settings below give.
 - Returned borrows come from the one parameter they can come from; `//@ ensures |r| borrows(r, p)` picks one when several qualify. `borrows` is a built-in spec function, part of the contract, so it is in the digest for `pub` functions.
 - Allocators. Claude's call: an allocator from `arena.allocator()` on a local `std.heap.ArenaAllocator` is an arena; any other `std.mem.Allocator`, parameters included, is general. Arena allocations need no free, carry a loan on the arena, and end at `arena.deinit()`.
 - Fields. Claude's call for the open point of the earlier draft, structs that hold a borrow: in a type with `deinit`, a field that `deinit` uses up directly, by `free`, `destroy` or the field's own `deinit`, is owned. Every other pointer or slice field holds a borrow, and a struct value carries the loans of those fields while it is alive. Each field carries its own loans, so one struct may borrow from several owners (changed in task 5.14: the first draft wanted `trusted` for that, but a field's loans are tracked apart anyway). For std containers the table says which parts are owned.
@@ -523,6 +523,15 @@ As built in tasks 5.8 to 5.15 (Claude's calls):
 - `borrows` lines may repeat, for a result that comes from one of several parameters. Only a pointer or slice result with several sources needs one.
 - Unique memory (task 5.10) is a second memory version for what a `const x = try a.alloc(...)`, `create` or `dupe` made. It ends at the first statement that may alias it, and a loop or `defer` counts as one statement. It is off in a file that names `FixedBufferAllocator`, whose buffer the caller can reach.
 - A store is checked for cycles by following what the stored value leads to (task 5.15).
+
+Settings of the borrow rule (Chris, 2026-12-23: "configurable and skippable with comments like tsignore", and "ignoring borrow always need a justification string"). The rest is Claude's call:
+
+- The rule covers a change to an owner, growing it included: the reports `changes while` and `changes through`, which were 218 of the 261 ownership reports on Zig's library. Freeing, moving or deinitializing a borrowed owner stays an error, since the later use is then a use after free or after a move.
+- `--borrows error|warning` sets the level, `error` by default. With `warning` as the default, the bug that started the project would pass: a pointer into a list that then grows. There is no `off`, since it would hide every conflict without a reason.
+- The form is `//@ ignore borrow "add() never touches names"`: a word, the rule and a Zig string literal, as in `test "name"`. Naming the rule leaves room for others. The reason is required even with `--borrows warning`.
+- A comment covers one statement, as `@ts-ignore` covers one line. Unlike `@ts-ignore`, one that hides nothing is a warning, so that old ones get removed.
+- The laws digest covers each comment, so an agent cannot add one unseen. It does not cover `--borrows`: that sits in `build.zig` beside `--expect-digest`, which an agent could remove as easily.
+- An ignored conflict changes no proof. Facts about memory come from the translation, not from the borrow rule: in three functions with conflicts, tried on 2026-12-23, the asserts that the changes had made stale were still not proven.
 - Seeded bugs in code that has none (2026-12-22): one line that frees something is deleted or written twice, and zct should report it. In the case files it reported 120 of 160 deletions and 145 of 160 doublings. In 22 small files of Zig's own library, 58 such lines came up. 23 are in a `deinit`, where a missing line makes its field a borrow by the convention. 12 are in functions with a construct zct cannot read, which get that error and no ownership check, and 11 in generic functions nothing calls. Of the 11 lines left, zct reported 5 deletions and 9 doublings. The misses are memory in a field of an unchecked function's result, memory reached through a list's elements, and a field behind a pointer: the gaps the README names.
 
 ### D9. Laws digest
@@ -604,7 +613,7 @@ As built (Claude's calls):
 - [The `deinit` convention marks a type whose values may be dropped] → Arena allocations need no `deinit`; for anything else the leak error is usually right in Zig, and a `trusted` wrapper remains.
 - [A general `Allocator` parameter that callers always pass an arena to gives leak errors] → Conservative by design, since the callee cannot know; pass the arena itself, or free.
 - [Owned fields freed through a helper inside `deinit` are not seen as owned] → The field is then a borrow and the store errors, never passes; inline the free or use `trusted`.
-- [The aliasing rule is Rust's, and Zig code that passes one mutable context pointer around breaks it often: a slice of `t.names` may not live across `t.add()`] → It finds real bugs, such as an iterator over a map that a callee may grow, but most reports on zct's own source and on the standard library are of code that happens to be right. ⚠️ Whether to keep it an error is Chris's call once it has run on more code.
+- [The aliasing rule is Rust's, and Zig code that passes one mutable context pointer around breaks it often: a slice of `t.names` may not live across `t.add()`] → It finds real bugs, such as an iterator over a map that a callee may grow, but most reports on zct's own source and on the standard library are of code that happens to be right. Chris chose on 2026-12-23 to make it configurable and to let a comment with a reason ignore it (D8).
 - [Unchecked and `trusted` callees are assumed to borrow, so a callee that frees hides a double free] → Counted as ownership gaps in the summary and listed in notes.
 - [`std.zig.Ast` changes on Zig upgrades] → mise pins 0.17.1; an upgrade is its own change.
 - [The checker and translation are not verified] → Stated in the README, as in Bend 2 where only the `--verdict` kernel is proven; `tests/cases/` and `examples/bugs/` are the evidence.
@@ -627,9 +636,9 @@ These are left to the builder and change no spec or task:
 Claude picked these names, and none is settled until Chris chooses it, the `//@` words included: approving how the syntax looks did not settle its words. Rename freely before archive; after archive a capability name becomes a directory under `openspec/specs/`.
 
 - Project, repository and package: `zig-comment-types`; binary `zct`.
-- The annotation marker `//@` and its eight words: `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma`, `spec`.
+- The annotation marker `//@` and its nine words: `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma`, `spec`, `ignore`, and the rule name `borrow` after `ignore`.
 - The built-in spec function `borrows`.
-- Commands and flags: `zct check`, `zct laws`, `--expect-digest`, `--module`; build steps `zig build check` and `zig build bench`.
+- Commands and flags: `zct check`, `zct laws`, `--expect-digest`, `--module`, `--borrows`; build steps `zig build check` and `zig build bench`.
 - The laws digest and its file `laws.digest`.
 - Concepts: ghost code, spec function, lemma, resource, loan, trust gap, ownership gap, the `deinit` convention.
 - Change `add-zct-v1` and the capabilities `annotations`, `contracts`, `zig-subset`, `arithmetic`, `proofs`, `laws-digest`, `ownership`, `diagnostics`, `cli`, `check-speed`, `evaluator-comparison`.

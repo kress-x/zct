@@ -84,7 +84,7 @@ A pointer or slice that `alloc`, `create` or `dupe` returns SHALL be unique unti
 - **THEN** zct reports no borrow error
 
 ### Requirement: Borrows live until their last use
-A borrow SHALL be alive from where it is taken until its last use, as in Rust's non-lexical lifetimes. Mutating, growing, moving, freeing or deinitializing the owner while a borrow is alive SHALL be an error at that operation.
+A borrow SHALL be alive from where it is taken until its last use, as in Rust's non-lexical lifetimes. Mutating, growing, moving, freeing or deinitializing the owner while a borrow is alive SHALL be reported at that operation.
 
 #### Scenario: Pointer into a list that grows
 - **WHEN** a checked function takes `const p = &list.items[0];`, appends to `list`, then writes `p.* = 5`
@@ -93,6 +93,43 @@ A borrow SHALL be alive from where it is taken until its last use, as in Rust's 
 #### Scenario: Borrow no longer used
 - **WHEN** a checked function takes `const first = list.items[0];` by value, then appends to `list`
 - **THEN** zct reports no error
+
+### Requirement: Severity of borrow conflicts
+A borrow conflict is a change to an owner, growing it included, while a borrow of it that the change ends is still used later. It SHALL be an error, or a warning with `--borrows warning`. Freeing, deinitializing or moving a borrowed owner SHALL stay an error in both cases, and so SHALL every other ownership error.
+
+#### Scenario: Conflict as a warning
+- **WHEN** `zct check --borrows warning` runs on a function that appends to `list` while a pointer into `list.items` is still used later
+- **THEN** zct reports the conflict as a warning with the same text and notes, and exits with status 0
+
+#### Scenario: Free stays an error
+- **WHEN** `zct check --borrows warning` runs on a function that frees `buf` while a slice of it is still used later
+- **THEN** zct reports an error at the free and exits with status 1
+
+### Requirement: Ignoring a borrow conflict
+`//@ ignore borrow "<reason>"` before a statement SHALL hide the borrow conflicts in that statement, and nothing else. Before a statement with a block, such as an `if` or a loop, it SHALL cover the part before the block only. No option or comment SHALL hide a borrow conflict without a reason.
+
+#### Scenario: Ignored conflict
+- **WHEN** `//@ ignore borrow "add() never touches names"` comes before `try self.add(gpa, entry);`, which changes `self` while a slice of `self.names.items` is still used later
+- **THEN** zct reports no conflict there
+
+#### Scenario: Next statement
+- **WHEN** the statement after the ignored one has a borrow conflict too
+- **THEN** zct reports that conflict
+
+#### Scenario: Body of a loop
+- **WHEN** the comment comes before a `while` whose body has a borrow conflict
+- **THEN** zct reports that conflict
+
+#### Scenario: Use after free
+- **WHEN** the comment comes before `gpa.free(buf);` and a slice of `buf` is still used later
+- **THEN** zct reports the error at the free
+
+### Requirement: Unused ignore comments
+An `ignore` comment that hides no borrow conflict SHALL be a warning, unless zct could not check the function's ownership.
+
+#### Scenario: Conflict fixed since
+- **WHEN** a statement after `//@ ignore borrow "..."` has no borrow conflict
+- **THEN** zct warns at the comment that it hides nothing
 
 ### Requirement: Borrows do not outlive their owner
 A function SHALL NOT return, or store into a value that outlives it, a pointer or slice that borrows from one of its locals.

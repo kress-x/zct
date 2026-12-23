@@ -7,7 +7,7 @@ Stops an agent from passing a check by weakening the specs: zct prints a digest 
 ## ADDED Requirements
 
 ### Requirement: What the digest covers
-The laws digest SHALL cover every law without its ghost lines, every spec function, the contract of every `pub` checked function, the files and functions marked `//@ check`, and the `trusted` functions. It SHALL leave out lemmas, ghost proof steps and the contracts of private functions.
+The laws digest SHALL cover every law without its ghost lines, every spec function, the contract of every `pub` checked function, the files and functions marked `//@ check`, the `trusted` functions, and every `ignore` comment with its reason and the statement it covers. It SHALL leave out lemmas, ghost proof steps and the contracts of private functions.
 
 #### Scenario: Deleting a public precondition
 - **WHEN** an agent removes a leading assert from a `pub` checked function
@@ -23,6 +23,10 @@ The laws digest SHALL cover every law without its ghost lines, every spec functi
 
 #### Scenario: Marking a function trusted
 - **WHEN** an agent adds `//@ trusted` before a function
+- **THEN** the digest changes
+
+#### Scenario: Ignoring a borrow conflict
+- **WHEN** an agent adds an `ignore` comment, changes its reason, or changes the statement after it
 - **THEN** the digest changes
 
 #### Scenario: Adding a proof step
@@ -45,7 +49,7 @@ The digest SHALL depend only on the parsed content it covers, not on whitespace,
 
 #### Scenario: Reviewing laws
 - **WHEN** a human runs `zct laws src`
-- **THEN** zct prints each covered law, spec function, public contract, check marker and trusted function, then the digest, and exits with status 0
+- **THEN** zct prints each covered law, spec function, public contract, check marker, trusted function and `ignore` comment, then the digest, and exits with status 0
 
 ### Requirement: Expected digest fails the build
 `zct check --expect-digest <file> <paths...>` SHALL fail with an error when the computed digest differs from the one stored in `<file>`, and the error SHALL print both digests.

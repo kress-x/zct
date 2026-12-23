@@ -17,8 +17,8 @@ Every annotation SHALL be a `//@` line comment, so the Zig compiler ignores it. 
 - **WHEN** `zig fmt --check` runs on an annotated file
 - **THEN** it reports no change, and each `//@` line stays before the token it annotates
 
-### Requirement: Eight annotation words
-A `//@` block SHALL start with one of eight words, `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma` or `spec`, or else SHALL be ghost code. The text after a word, and ghost code, SHALL be parsed as Zig.
+### Requirement: Nine annotation words
+A `//@` block SHALL start with one of nine words, `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma`, `spec` or `ignore`, or else SHALL be ghost code. The text after a word, and ghost code, SHALL be parsed as Zig, except that `ignore` takes the name of a rule and a Zig string literal.
 
 #### Scenario: Word followed by a Zig expression
 - **WHEN** a function is preceded by `//@ ensures |r| r <= xs.len`
@@ -32,8 +32,23 @@ A `//@` block SHALL start with one of eight words, `check`, `trusted`, `ensures`
 - **WHEN** ghost code calls a function named `check` as `@"check"(x)`
 - **THEN** zct reads it as a ghost call, not as the `check` annotation
 
+### Requirement: An ignore comment gives its reason
+`ignore` SHALL be followed by the rule it ignores, of which `borrow` is the only one, and by a string that says why. A missing rule, an unknown rule, a missing reason, or a reason with nothing but spaces SHALL be an error, and such a comment SHALL hide nothing.
+
+#### Scenario: No reason
+- **WHEN** a statement with a borrow conflict comes after `//@ ignore borrow`
+- **THEN** zct reports an error at the comment that asks for a reason, and reports the conflict too
+
+#### Scenario: Empty reason
+- **WHEN** a comment reads `//@ ignore borrow ""`
+- **THEN** zct reports the same error as for a missing reason
+
+#### Scenario: Unknown rule
+- **WHEN** a comment reads `//@ ignore overflow "it fits"`
+- **THEN** zct reports an error that names `borrow` as the only rule that can be ignored
+
 ### Requirement: A block attaches to the next token
-A block of consecutive `//@` lines SHALL apply to the first Zig token after it. `check` SHALL be accepted at the top of a file; `check`, `ensures`, `decreases`, `trusted`, `law`, `lemma` and `spec` before `fn`, in any order with `///` doc comments; `invariant` and `decreases` before `while` or `for`; and ghost code where a statement may go.
+A block of consecutive `//@` lines SHALL apply to the first Zig token after it. `check` SHALL be accepted at the top of a file; `check`, `ensures`, `decreases`, `trusted`, `law`, `lemma` and `spec` before `fn`, in any order with `///` doc comments; `invariant` and `decreases` before `while` or `for`; and `ignore` and ghost code where a statement may go.
 
 #### Scenario: Block before a function
 - **WHEN** an `ensures` line sits between a `///` doc comment and `fn`
@@ -44,7 +59,7 @@ A block of consecutive `//@` lines SHALL apply to the first Zig token after it. 
 - **THEN** zct reports an error at that line
 
 ### Requirement: Ghost code
-`//@` text that does not start with one of the eight words SHALL be ghost code: Zig statements that zct checks and the Zig compiler never sees. Ghost code MAY read real variables, MUST NOT assign them, write to memory or return, and real code SHALL NOT see ghost names. Consecutive ghost lines SHALL form one block, so a ghost `if` may span several lines.
+`//@` text that does not start with one of the nine words SHALL be ghost code: Zig statements that zct checks and the Zig compiler never sees. Ghost code MAY read real variables, MUST NOT assign them, write to memory or return, and real code SHALL NOT see ghost names. Consecutive ghost lines SHALL form one block, so a ghost `if` may span several lines.
 
 #### Scenario: Ghost assert
 - **WHEN** a function body holds `//@ assert(i < xs.len);`

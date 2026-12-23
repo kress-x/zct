@@ -7,10 +7,11 @@ Zig code that Chris or an agent writes can overflow, index out of bounds, leak o
 ## What Changes
 
 - New Zig program `zct`, a provisional name, that reads the `assert` calls Zig code already has and `//@` comments written in Zig syntax, translates checked functions into a small dependent core, and proves them, or fails with Zig-style `file:line:col` errors.
-- `//@` adds eight words: `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma` and `spec`. Any other `//@` text is ghost code. Leading asserts are preconditions. Adding `//@` lines never changes what Zig builds.
+- `//@` adds nine words: `check`, `trusted`, `ensures`, `invariant`, `decreases`, `law`, `lemma`, `spec` and `ignore`. Any other `//@` text is ghost code. Leading asserts are preconditions. Adding `//@` lines never changes what Zig builds.
 - Safety obligations for integer arithmetic, division, shifts, casts, indexing, slicing, optionals, `unreachable`, asserts, calls and returns, filled by a sound procedure for linear integer arithmetic that never passes when it gives up.
 - Laws, lemmas and spec functions, with proofs written as Zig code, and a laws digest that fails the build when a spec is weakened.
 - Ownership checks in v1, as Chris chose on 2026-12-21: pointers, allocators, `defer` and `errdefer`, linear resources, unique allocations, and borrows with non-lexical lifetimes. They catch leaks, double free, use after free, pointers that outlive their target, and writes into a buffer its owner moved.
+- The borrow rule is configurable, as Chris chose on 2026-12-23: a conflict is an error or a warning for the whole run, and `//@ ignore borrow "<reason>"` hides those of one statement. A reason is always required.
 - Diagnostics with counterexample values, a summary that names every trusted assumption, a `zct` command line, and a `zig build check` step for consumer projects.
 - A speed gate: `zig build bench` fails when checking its benchmark takes one second or more.
 - An interaction-combinator evaluator ported to Zig and compared with the checker's normalizer, which Chris made the condition for accepting the normalizer.

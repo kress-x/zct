@@ -112,6 +112,15 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 - [x] 7.5 Verify the README lists every soundness gap the zig-subset spec names, and `docs/comparison.md` comes from a run on the final tests and bench
 - [x] 7.6 Verify `mise run ci` passes, `openspec validate --all --strict` included
 
+## 8. Settings of the borrow rule
+
+- [ ] 8.1 Read `//@ ignore borrow "<reason>"` in `src/annotations.zig`; verify with cases for a missing, empty and blank reason, an unknown rule, and a comment in the wrong place
+- [ ] 8.2 Hide the borrow conflicts of the statement a comment covers, name each used comment in a note, count them in the summary line, and warn about unused ones; verify with cases for the next statement, the body of a loop, a free, a `defer` and a generic function
+- [ ] 8.3 Add `--borrows error|warning`; verify with command-line tests for both levels, the default and a bad level, and their exit statuses
+- [ ] 8.4 Cover the comments in the laws digest and in `zct laws`; verify that adding one, changing its reason and changing its statement each change the digest, and that `zig fmt` does not
+- [ ] 8.5 Describe the comment and the option in the README, with an example in `examples/`; verify that the example compiles and checks as the README says
+- [ ] 8.6 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+
 ## Workflow follow-up
 
 - Settle the provisional names in design.md with Chris before archive, since archive turns capability names into directories.

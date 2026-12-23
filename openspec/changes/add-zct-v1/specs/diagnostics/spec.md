@@ -43,7 +43,7 @@ An overflow, bounds, division or unwrap error SHALL end with a note suggesting a
 - **THEN** the last note suggests asserting a bound at the start of the function or using `+%`
 
 ### Requirement: Summary line
-As its last line, `zct check` SHALL print one summary line with the number of functions checked, laws proven, trusted functions, unchecked calls, calls from unchecked code, ownership trust gaps, and the laws digest. It SHALL also give the number of unchecked operations when there are any.
+As its last line, `zct check` SHALL print one summary line with the number of functions checked, laws proven, trusted functions, unchecked calls, calls from unchecked code, ownership trust gaps, and the laws digest. It SHALL also give the number of unchecked operations, and of ignored borrow conflicts, when there are any.
 
 #### Scenario: Summary of a run
 - **WHEN** `zct check src` finishes
@@ -55,6 +55,13 @@ Before the summary line, zct SHALL print one note per trusted function, unchecke
 #### Scenario: Listing trusted functions
 - **WHEN** `zct check src` runs on code with one `trusted` function
 - **THEN** zct prints a note at that function's `fn` token naming it as trusted, before the summary line
+
+### Requirement: Ignored conflicts are named
+Before the summary line, zct SHALL print one note per `ignore` comment that hides a borrow conflict, at the comment, with its reason.
+
+#### Scenario: Listing an ignored conflict
+- **WHEN** `zct check src` runs on code where `//@ ignore borrow "add() never touches names"` hides one conflict
+- **THEN** zct prints a note at the comment that holds `add() never touches names`, and the summary line counts `1 ignored borrow conflict`
 
 ### Requirement: Unsupported constructs are named
 An unsupported-construct error SHALL name the construct and, where one exists, the way around it, such as a `trusted` wrapper.
