@@ -146,6 +146,68 @@ test "equal arguments give equal results" {
     try expectUnproven("(f: Int -> Int) -> (i: Int) -> le(0, i) -> le(i, 2) -> le(f(0), 5) -> le(f(1), 5) -> le(f(i), 5)");
 }
 
+test "a goal gets the same verdict after goals with other facts as it gets alone" {
+    const gpa = std.testing.allocator;
+    // The last three are the goals. Every list has the first two facts,
+    // since a value is a number only once a fact compares it.
+    const source = "(f: Int -> Int) -> (i: Int) -> (j: Int) -> le(i, 9) -> le(j, 9) -> le(i, j) -> le(j, i) -> le(f(i), 5) -> le(7, f(j)) -> le(j, 3) -> " ++
+        "le(f(j), 6) -> le(i, 4) -> Empty -> Int";
+    const first = 5;
+    const last = 10;
+    const Problem = struct {
+        c: Core,
+        types: [13]*const Value,
+
+        fn init(arena: std.mem.Allocator) !@This() {
+            var p: @This() = .{ .c = .init(arena), .types = undefined };
+            const c = &p.c;
+            const term = try zct.syntax.parse(c, source);
+            _ = try zct.check.infer(c, .empty, term);
+            var ty = try zct.normalize.eval(c, null, term);
+            for (&p.types, 0..) |*t, depth| {
+                t.* = ty.pi.domain;
+                ty = try zct.normalize.instantiate(c, zct.normalize.codomainOf(c, ty), try zct.normalize.variable(c, @intCast(depth)));
+            }
+            return p;
+        }
+
+        /// The verdict on each goal with the facts that `set` picks, in
+        /// digits.
+        fn verdicts(p: *@This(), set: u32) !u32 {
+            var facts: std.ArrayList(*const Value) = .empty;
+            for (0..last) |i| {
+                if (i < first or set >> @intCast(i - first) & 1 == 1) try facts.append(p.c.arena, p.types[i]);
+            }
+            var out: u32 = 0;
+            for (p.types[last..]) |goal| {
+                const verdict = try zct.arith.prove(&p.c, p.c.arena, p.types.len, facts.items, goal, .{});
+                out = out * 100 + switch (verdict) {
+                    .proven => 0,
+                    .unproven => |why| 10 + @as(u32, @intCast(why.facts.len)),
+                };
+            }
+            return out;
+        }
+    };
+    var shared_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer shared_arena.deinit();
+    var shared: Problem = try .init(shared_arena.allocator());
+    var seen: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(gpa);
+    // Counting changes the first fact each time, so the lists share few, and
+    // counting with the bits reversed changes the last one.
+    for (0..2 << (last - first)) |n| {
+        const set: u32 = if (n < 1 << (last - first)) @intCast(n) else @bitReverse(@as(u5, @truncate(n)));
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var alone: Problem = try .init(arena.allocator());
+        const expected = try alone.verdicts(set);
+        try std.testing.expectEqual(expected, try shared.verdicts(set));
+        try seen.put(gpa, expected, {});
+    }
+    try std.testing.expect(seen.count() > 5);
+}
+
 test "two elements in the same memory are equal when their indexes are, and not in two memories" {
     const two = "(s: Slice(Int)) -> (m: Int) -> (n: Int) -> (i: Int) -> (j: Int) -> (a: le(0, i)) -> (b: lt(i, len(Int, s))) -> (c: le(0, j)) -> (d: lt(j, len(Int, s))) -> le(i, j) -> le(j, i) -> ";
     try expectProven(two ++ "Eq(Int, at(Int, s, m, i, a, b), at(Int, s, m, j, c, d))");

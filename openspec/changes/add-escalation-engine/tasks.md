@@ -2,9 +2,9 @@
 
 ## 1. Where the time and memory go
 
-- [ ] 1.1 Measure time and peak memory again once `reuse-checker-memory` has landed, which found what held the 6.6 GB and fixes it; verify by the new numbers, written into design.md
-- [ ] 1.2 Find why `loop` in `src/translate.zig` takes a third of all function time, and fix it if the cause is in zct and not in the size of the function; verify by its time before and after, written into design.md
-- [ ] 1.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 1.1 Measure time and peak memory again once `reuse-checker-memory` has landed, which found what held the 6.6 GB and fixes it; verify by the new numbers, written into design.md
+- [x] 1.2 Find why `loop` in `src/translate.zig` takes a third of all function time, and fix it if the cause is in zct and not in the size of the function; verify by its time before and after, written into design.md
+- [x] 1.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 2. All cores
 

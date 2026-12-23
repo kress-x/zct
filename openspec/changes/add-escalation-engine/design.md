@@ -10,6 +10,8 @@ See proposal.md for why. What shapes the approach, all measured on 2026-12-23 on
 - Each function already has its own arena and its own `Core` (`File.translate`). The state that functions share is in `Units` (library files, flows), the file's messages, summary and queue of generic instances, and the counters of `src/timing.zig`.
 - `ownership.solve` runs once over all functions, callees first, until nothing changes.
 
+Measured again after `reuse-checker-memory` (`34595f5`): 55.8 G instructions instead of 68.0 G, a peak of 1.05 GB, and about 3.3 s on one core of a quiet machine.
+
 ### What the other levels would give
 
 | Tried | Result |
@@ -80,6 +82,19 @@ Claude's call, from the table above:
 - **HVM2, HVM4**: no. Lambdas that copy a copy of themselves are unsound in both: HVM4 returned a wrong term without an error in a test, and HVM2's paper describes the same limit. HVM2 also has numbers of 24 bits only.
 
 The GPU program and its results go to `experiments/gpu/`, so that the first condition can be tested again.
+
+### D8. Goals share an index of their facts
+
+`arith.prove` took 0.39 s of the 0.78 s of `loop`. Counting there showed two things that depend on the length of a function, and are zct's fault:
+
+- Each of its 4,083 goals read all its facts again, about 1,380 of them, though the next goal has nearly the same ones. `Core.fact_index` now keeps them, by the atoms they mention, and a goal changes only what differs from the last one.
+- To find reads and calls that may be equal, each goal walked every value of the same outline that the function ever had: 174 million pairs, of which 329,000 were worth a look. The index now lists only the values that the current facts mention.
+
+The first was the guess before measuring, and gave 2% of the instructions of the large run. The second gave 5%. Together 55.9 G became 52.2 G, with the same output, and the arithmetic of `loop` went from 0.39 s to 0.28 s.
+
+The rest of `loop` is its size: 1.27 million terms and 4,083 goals. It stays the longest function, at about 0.7 s of 2.8 s.
+
+Left out: goals about nothing but an impossible path try each group of facts again, which is 17,900 of the 23,100 decisions in `loop`. Keeping those verdicts would save about 3% of a run, but a new fact can change the verdict of an old group through equal arguments, so it would need care for little gain.
 
 ## Risks / Trade-offs
 

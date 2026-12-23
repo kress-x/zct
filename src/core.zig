@@ -215,6 +215,21 @@ const Leaves = struct {
 /// value is null before the first. Provisional name.
 pub const Evaluated = struct { env: ?*const anyopaque = null, value: ?*const anyopaque = null };
 
+/// The facts of the last goal of the arithmetic procedure, by the atoms they
+/// mention. The next goal shares most of them, so they are not read again
+/// (design D8). Provisional name.
+pub const FactIndex = struct {
+    /// The type of each fact and what it says, as `Core.facts` has it.
+    types: std.ArrayList(*const anyopaque) = .empty,
+    facts: std.ArrayList(*const anyopaque) = .empty,
+    /// The first and last link of each atom's list, in the order of the
+    /// facts. An atom past the end has none.
+    lists: std.ArrayList(?struct { first: u32, last: u32 }) = .empty,
+    links: std.ArrayList(Link) = .empty,
+
+    pub const Link = struct { fact: u32, atom: u32, previous: ?u32, next: ?u32 = null };
+};
+
 pub const Core = struct {
     /// Allocates the nodes; names are kept as given, not copied.
     arena: Allocator,
@@ -240,7 +255,8 @@ pub const Core = struct {
     atoms: std.ArrayList(*const anyopaque) = .empty,
     /// What each number's value has in common with those that differ from it
     /// only in integers, if it has such parts, and the numbers of each such
-    /// group. Provisional names.
+    /// group that the facts in `fact_index` mention, in order. Provisional
+    /// names.
     forms: std.ArrayList(?u64) = .empty,
     alike: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
     /// The key in `like` of each value met, and the linear form of each sum
@@ -252,6 +268,7 @@ pub const Core = struct {
     named_values: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
     /// What the procedure read each fact it met as.
     facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
+    fact_index: FactIndex = .{},
     /// Only for `zig build compare`.
     recorded: recording.Known = if (recording.enabled) .empty else {},
     /// The place of each atom among those related to the goal at hand, which

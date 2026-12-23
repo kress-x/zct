@@ -265,13 +265,6 @@ const Graph = struct {
     related: std.ArrayList(u32) = .empty,
     /// How many of `related` have had their facts taken.
     followed: usize = 0,
-    /// For each atom that had a number when the facts were read, the last
-    /// link of a list of the facts that mention it.
-    heads: []?u32,
-    links: []const Link,
-
-    const Link = struct { fact: u32, next: ?u32 };
-
     fn markAtom(g: *Graph, atom: u32) Allocator.Error!void {
         const columns = try columnsOf(g.p.c);
         if (columns[atom] != null) return;
@@ -326,15 +319,24 @@ const Graph = struct {
     /// first `end` related atoms.
     fn follow(g: *Graph, parts: *std.ArrayList(Formula), end: usize) Allocator.Error!void {
         while (g.followed < end) : (g.followed += 1) {
-            const atom = g.related.items[g.followed];
-            if (atom >= g.heads.len) continue;
-            var link = g.heads[atom];
-            while (link) |l| : (link = g.links[l].next) {
-                if (!g.taken[g.links[l].fact]) try g.take(g.links[l].fact, parts);
+            const index = &g.p.c.fact_index;
+            var link = firstMention(index, g.related.items[g.followed]);
+            while (link) |l| : (link = index.links.items[l].next) {
+                const i = index.links.items[l].fact;
+                if (!g.taken[i]) try g.take(i, parts);
             }
         }
     }
 };
+
+fn orderOf(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
+}
+
+/// The first link of the facts that mention `atom`, if one does.
+fn firstMention(index: *const core.FactIndex, atom: u32) ?u32 {
+    return if (atom < index.lists.items.len) (index.lists.items[atom] orelse return null).first else null;
+}
 
 /// `Core.columns` with an entry for each atom there is.
 fn columnsOf(c: *Core) Allocator.Error![]?u32 {
@@ -415,31 +417,54 @@ const Prover = struct {
         return f;
     }
 
-    /// What each of `types` says, with no atom related to a goal yet.
+    /// What each of `types` says, with no atom related to a goal yet. Only
+    /// the facts after those that the last goal had too are read.
     fn connections(p: *Prover, types: []const *const Value) Error!Graph {
-        const facts = try p.arena.alloc(*const Fact, types.len);
-        var count: usize = 0;
-        for (types, facts) |ty, *f| {
-            f.* = try p.fact(ty);
-            count += f.*.atoms.len;
-        }
-        const heads = try p.arena.alloc(?u32, p.c.atoms.items.len);
-        @memset(heads, null);
-        const links = try p.arena.alloc(Graph.Link, count);
-        var next: u32 = 0;
-        // Backward, so that each list has the first fact first.
-        var i = facts.len;
-        while (i > 0) {
-            i -= 1;
-            for (facts[i].atoms) |atom| {
-                links[next] = .{ .fact = @intCast(i), .next = heads[atom] };
-                heads[atom] = next;
-                next += 1;
+        const m = &p.c.fact_index;
+        const both = @min(types.len, m.types.items.len);
+        const shared = for (types[0..both], m.types.items[0..both], 0..) |x, y, i| {
+            if (@as(*const anyopaque, x) != y) break i;
+        } else both;
+        while (m.links.items.len > 0 and m.links.items[m.links.items.len - 1].fact >= shared) {
+            const link = m.links.pop().?;
+            const list = &m.lists.items[link.atom];
+            if (link.previous) |previous| {
+                m.links.items[previous].next = null;
+                list.*.?.last = previous;
+            } else {
+                list.* = null;
+                if (p.c.forms.items[link.atom]) |outline| {
+                    const alike = p.c.alike.getPtr(outline).?;
+                    _ = alike.orderedRemove(std.sort.lowerBound(u32, alike.items, link.atom, orderOf));
+                }
             }
+        }
+        m.types.shrinkRetainingCapacity(shared);
+        m.facts.shrinkRetainingCapacity(shared);
+        for (types[shared..], shared..) |ty, i| {
+            const f = try p.fact(ty);
+            try m.lists.appendNTimes(p.c.arena, null, p.c.atoms.items.len - m.lists.items.len);
+            for (f.atoms) |atom| {
+                const link: u32 = @intCast(m.links.items.len);
+                const list = &m.lists.items[atom];
+                try m.links.append(p.c.arena, .{ .fact = @intCast(i), .atom = atom, .previous = if (list.*) |l| l.last else null });
+                if (list.*) |*l| {
+                    m.links.items[l.last].next = link;
+                    l.last = link;
+                } else {
+                    list.* = .{ .first = link, .last = link };
+                    if (p.c.forms.items[atom]) |outline| {
+                        const alike = try p.c.alike.getOrPutValue(p.c.arena, outline, .empty);
+                        try alike.value_ptr.insert(p.c.arena, std.sort.lowerBound(u32, alike.value_ptr.items, atom, orderOf), atom);
+                    }
+                }
+            }
+            try m.types.append(p.c.arena, ty);
+            try m.facts.append(p.c.arena, f);
         }
         const taken = try p.arena.alloc(bool, types.len);
         @memset(taken, false);
-        return .{ .p = p, .facts = facts, .taken = taken, .heads = heads, .links = links };
+        return .{ .p = p, .facts = @ptrCast(m.facts.items), .taken = taken };
     }
 
     /// What type `ty` says, or its negation when `positive` is false.
@@ -602,12 +627,7 @@ const Prover = struct {
         }
         const new: u32 = @intCast(p.c.atoms.items.len);
         try p.c.atoms.append(p.c.arena, v);
-        const outline = try outlineOf(p.c, v, true);
-        try p.c.forms.append(p.c.arena, outline);
-        if (outline) |o| {
-            const alike = try p.c.alike.getOrPutValue(p.c.arena, o, .empty);
-            try alike.value_ptr.append(p.c.arena, new);
-        }
+        try p.c.forms.append(p.c.arena, try outlineOf(p.c, v, true));
         const like = try p.c.like.getOrPutValue(p.c.arena, key, .empty);
         try like.value_ptr.append(p.c.arena, new);
         try p.c.numbered.put(p.c.arena, v, new);
@@ -667,16 +687,28 @@ const Prover = struct {
     /// that break this in `model`: both related to the goal, or one that is
     /// and one that a fact not taken yet mentions. Null if there are none.
     fn congruence(p: *Prover, graph: *const Graph, model: Model) Error!?Formula {
-        for ([_]bool{ true, false }) |both| for (graph.related.items) |a| {
-            const like = p.c.alike.get(p.c.forms.items[a] orelse continue).?;
-            for (like.items) |b| {
-                const near = b < p.c.columns.items.len and p.c.columns.items[b] != null;
-                if (near != both or near and (b >= a or model.of(a) == model.of(b))) continue;
-                // Only a fact not taken yet tells more about `a`.
-                if (!near and (b >= graph.heads.len or graph.heads[b] == null)) continue;
+        for (graph.related.items) |a| {
+            const outline = p.c.forms.items[a] orelse continue;
+            // In the order of their numbers.
+            var from: u32 = 0;
+            while (true) {
+                var next: ?u32 = null;
+                for (graph.related.items) |b| {
+                    if (b >= from and b < @min(a, next orelse a) and p.c.forms.items[b] == outline and model.of(a) != model.of(b)) next = b;
+                }
+                const b = next orelse break;
+                if (try p.congruent(a, b, model)) |lemma| return lemma;
+                from = b + 1;
+            }
+        }
+        // Only a fact not taken yet tells more about `a`.
+        for (graph.related.items) |a| {
+            const alike = p.c.alike.get(p.c.forms.items[a] orelse continue) orelse continue;
+            for (alike.items) |b| {
+                if (p.c.columns.items[b] != null) continue;
                 if (try p.congruent(a, b, model)) |lemma| return lemma;
             }
-        };
+        }
         return null;
     }
 
