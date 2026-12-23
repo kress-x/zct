@@ -153,6 +153,13 @@ test "two elements in the same memory are equal when their indexes are, and not 
     try expectUnproven(two ++ "Eq(Int, m, n) -> Eq(Int, at(Int, s, m, i, a, b), at(Int, s, n, j, c, d))");
 }
 
+test "two functions in memory give two results" {
+    const two = "(p: Ptr(Int -> Int)) -> (q: Ptr(Int -> Int)) -> (m: Int) -> (i: Int) -> (j: Int) -> Eq(Int, i, j) -> ";
+    try expectProven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, p, m)(j))");
+    try expectUnproven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, q, m)(j))");
+    try expectUnproven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, q, m)(i))");
+}
+
 test "an equality at a type other than Int tells nothing" {
     try expectUnproven("(p: Bool) -> (q: Bool) -> Eq(Bool, p, q) -> Eq(Bool, q, p)");
 }

@@ -706,15 +706,17 @@ const Prover = struct {
             },
             .hole, .rec, .match => return false,
         }
-        var x = a.neutral.spine;
-        var y = b.neutral.spine;
-        while (x != null and y != null) : ({
-            x = x.?.next;
-            y = y.?.next;
-        }) {
-            if (skipped > 0) skipped -= 1 else if (!try p.differ(x.?.value, y.?.value, differences, false)) return false;
-        }
-        return x == null and y == null;
+        return p.spinesDiffer(a.neutral.spine, b.neutral.spine, skipped, differences);
+    }
+
+    /// `differ` for each argument but the last `skipped`. The first goes
+    /// first: only where the earlier ones agree do the others have one type,
+    /// and an `Int` compared with a slice would make the slice an atom.
+    fn spinesDiffer(p: *Prover, a: normalize.Spine, b: normalize.Spine, skipped: usize, differences: *std.ArrayList(Linear)) Error!bool {
+        const x = a orelse return b == null;
+        const y = b orelse return false;
+        if (!try p.spinesDiffer(x.next, y.next, skipped -| 1, differences)) return false;
+        return skipped > 0 or try p.differ(x.value, y.value, differences, false);
     }
 
     fn entriesDiffer(p: *Prover, a: []const normalize.Entry, b: []const normalize.Entry, differences: *std.ArrayList(Linear)) Error!bool {
@@ -1150,10 +1152,12 @@ fn builtinArgs(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const V
     var i: usize = n;
     while (i > 0) {
         i -= 1;
-        out[i] = spine.?.value;
-        spine = spine.?.next;
+        const cell = spine orelse return null;
+        out[i] = cell.value;
+        spine = cell.next;
     }
-    return out;
+    // A function of the code is a `load`, and a call of it has more.
+    return if (spine == null) out else null;
 }
 
 /// Adds to `atoms` those that `f` mentions, each once.

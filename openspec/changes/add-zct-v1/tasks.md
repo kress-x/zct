@@ -121,6 +121,11 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 - [x] 8.5 Describe the comment and the option in the README, with an example in `examples/`; verify that the example compiles and checks as the README says
 - [x] 8.6 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
+## 9. Fixes found after v1
+
+- [x] 9.1 Treat calls of two different functions on the same arguments as two values, and compare the arguments of two calls from the first on; verify with cases for a number, a slice of the same element type and one of another, each accepted before, and that no message names a slice as a number
+  - Found while testing `reuse-checker-memory`. `zct` accepted `if (low(n) > 5) return; assert(high(n) <= 5);`, which panics.
+
 ## Workflow follow-up
 
 - Settle the provisional names in design.md with Chris before archive, since archive turns capability names into directories.
