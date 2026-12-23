@@ -74,6 +74,25 @@ In a checked function:
 
 Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if`, `//@ switch` and calls. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. It may call a checked function that changes nothing and that zct proves to end. Its arithmetic is exact: `x + y` in ghost code never overflows. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
 
+To see what zct knows at a place, put `//@ @compileLog(x);` there, with any number of values. zct prints the known facts about each, and its value if only one is possible, or that no run gets there:
+
+```zig
+//@ check
+fn digit(digits: [10]u8, i: u8) u8 {
+    // expect: 10:9: error: found compile log statement
+    // expect: 10:21: note: known facts about 'i': i >= 0, i <= 255, i <= 10
+    // expect: 11:18: error: cannot prove i < 10 (index out of bounds)
+    // expect: 11:18: note: known facts: i >= 0, i <= 255, i <= 10
+    // expect: 11:18: note: the facts allow i = 10
+    // expect: 11:18: note: to fix: test 'if (i < 10)' first, or assert it at the start of the function
+    if (i > 10) return 0;
+    //@ @compileLog(i);
+    return digits[i];
+}
+```
+
+Here the test lets 10 through. After an `if` whose paths know different things, there is a note for each path. A fact may name a value that has changed since, which then reads `n (earlier)`. An operation zct cannot read, such as `a -| b`, prints as its source, with the values it had then. As in Zig, a compile log is an error, so that none stays in the code, but it changes nothing else that zct reports. [`tests/cases/compile_log.zig`](tests/cases/compile_log.zig) has more.
+
 ## Laws
 
 A law is a function marked `//@ law` that says what is true of other functions, for every argument:

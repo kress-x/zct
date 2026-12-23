@@ -2,8 +2,9 @@
 //! checks, so the README must show that file as it is.
 const std = @import("std");
 
-test "the README shows tests/cases/readme.zig as it is" {
+test "the README shows its cases as they are" {
     const readme = @embedFile("readme");
-    const case = @embedFile("cases/readme.zig");
-    try std.testing.expect(std.mem.indexOf(u8, readme, case) != null);
+    for ([_][]const u8{ @embedFile("cases/readme.zig"), @embedFile("cases/readme_log.zig") }) |case| {
+        try std.testing.expect(std.mem.indexOf(u8, readme, case) != null);
+    }
 }

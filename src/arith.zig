@@ -423,6 +423,66 @@ const Model = struct {
 };
 
 /// The verdict for a goal left unproven, with the `facts` that were `taken`.
+/// What facts say of an integer. Provisional name.
+pub const Known = struct {
+    of: *const Value,
+    /// Those that share an atom with it, directly or through others, in the
+    /// order they were given.
+    facts: []const *const Value,
+    /// Its value, when they allow only one.
+    value: ?Number,
+};
+
+/// What `facts` say of `a`, where `goal` is `a < a`. Such a goal holds only
+/// if the facts contradict each other, and keeps `a`. Null if it is another
+/// goal. Provisional name.
+pub fn known(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value) Allocator.Error!?Known {
+    const a = (builtinArgs(goal, .lt, 2) orelse return null)[0];
+    if (a.* == .int) return .{ .of = a, .facts = &.{}, .value = a.int.* };
+    const zero = try integer(c, 0);
+    const related = try relatedFacts(c, gpa, depth, facts, try applied(c, .le, &.{ a, zero }));
+    const only = onlyValue(c, gpa, depth, related, a, zero) catch |err| switch (err) {
+        error.GaveUp => null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .of = a, .facts = related, .value = only };
+}
+
+/// The only value of `a` that `facts` allow, if there is just one: that of
+/// a counterexample to `a <= 0`, or else to `a > 0`, once proven.
+fn onlyValue(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, a: *const Value, zero: *const Value) Error!?Number {
+    // A counterexample gives the values of atoms, so `a` gets one.
+    const atom = try normalize.variable(c, depth);
+    const int = try applied(c, .Int, &.{});
+    const all = try std.mem.concat(c.arena, *const Value, &.{ facts, &.{ int, try applied(c, .Eq, &.{ int, atom, a }) } });
+    const values = for ([_]*const Value{ try applied(c, .le, &.{ atom, zero }), try applied(c, .lt, &.{ zero, atom }) }) |goal| {
+        switch (try prove(c, gpa, depth + 1, all, goal, .{})) {
+            .proven => {},
+            .unproven => |u| break u.values orelse return null,
+        }
+    } else return null;
+    const found = for (values) |v| {
+        if (v.atom == atom) break v.value;
+    } else return null;
+    const value = try integer(c, found);
+    for ([_][2]*const Value{ .{ atom, value }, .{ value, atom } }) |sides| {
+        if (try prove(c, gpa, depth + 1, all, try applied(c, .le, &sides), .{}) != .proven) return null;
+    }
+    return found;
+}
+
+fn integer(c: *Core, n: Number) Allocator.Error!*const Value {
+    const p = try c.arena.create(Number);
+    p.* = n;
+    return normalize.make(c, .{ .int = p });
+}
+
+fn applied(c: *Core, b: core.Builtin, args: []const *const Value) Allocator.Error!*const Value {
+    var v = try normalize.eval(c, null, try c.builtin(b));
+    for (args) |arg| v = try normalize.apply(c, v, arg);
+    return v;
+}
+
 fn unproven(c: *Core, facts: []const *const Value, taken: []const bool, values: ?[]const Assignment) Allocator.Error!Verdict {
     var kept: std.ArrayList(*const Value) = .empty;
     for (facts, taken) |f, t| if (t) try kept.append(c.arena, f);

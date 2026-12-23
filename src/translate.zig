@@ -373,6 +373,7 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
         try f.uncheckedCallees();
         try f.uncheckedOperations();
         try f.callsFromUnchecked();
+        try f.compileLogs();
         std.mem.sort(Message, output.summary.notes.items, {}, earlier);
         file.messages = output.messages;
         file.summary = output.summary;
@@ -903,6 +904,19 @@ const Output = struct {
     /// claim is about.
     found: ?*Found = null,
     claims: std.AutoHashMapUnmanaged(usize, Claim) = .empty,
+    /// What the compile logs of the functions zct checked say, by the offset
+    /// of each: nothing for one that no run reaches. Provisional name.
+    logs: std.AutoArrayHashMapUnmanaged(usize, Notes) = .empty,
+
+    /// Notes, once each. Provisional name.
+    const Notes = std.ArrayList(struct { offset: usize, text: []const u8 });
+
+    /// Notes `text` at `offset` for the compile log at `log`.
+    fn say(file: *Output, arena: Allocator, log: usize, offset: usize, text: []const u8) Allocator.Error!void {
+        const notes = (try file.logs.getOrPutValue(arena, log, .empty)).value_ptr;
+        for (notes.items) |n| if (n.offset == offset and std.mem.eql(u8, n.text, text)) return;
+        try notes.append(arena, .{ .offset = offset, .text = text });
+    }
 
     /// Adds what a function of the file found, after what those before it
     /// did. False, with nothing but instances added, if the function counted
@@ -919,6 +933,10 @@ const Output = struct {
         for (function.unchecked.keys(), function.unchecked.values()) |node, callee| try file.unchecked.put(arena, node, callee);
         for (function.unresolved.keys(), function.unresolved.values()) |node, gap| try file.unresolved.put(arena, node, gap);
         for (function.unread.keys(), function.unread.values()) |offset, name| try file.unread.put(arena, offset, name);
+        for (function.logs.keys(), function.logs.values()) |log, notes| {
+            _ = try file.logs.getOrPutValue(arena, log, .empty);
+            for (notes.items) |n| try file.say(arena, log, n.offset, n.text);
+        }
         return true;
     }
 };
@@ -1721,12 +1739,38 @@ const File = struct {
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, body).?;
         for (statements, 0..) |statement, i| {
-            for (f.blocks) |block| if (block.token == tree.firstToken(statement)) return i;
+            for (f.blocks) |block| if (block.token == tree.firstToken(statement) and !annotations.onlyLogs(block)) return i;
             const cond = try f.assertCondition(tree, statement) orelse return i;
             if (try f.callsCode(cond)) return i;
         }
-        for (f.blocks) |block| if (block.token == tree.lastToken(body)) return statements.len;
+        for (f.blocks) |block| if (block.token == tree.lastToken(body) and !annotations.onlyLogs(block)) return statements.len;
         return statements.len -| 1;
+    }
+
+    /// Reports each compile log, as Zig does, with what zct knows there
+    /// (annotations spec). Provisional name.
+    fn compileLogs(f: File) Allocator.Error!void {
+        var logs: std.ArrayList(usize) = .empty;
+        for (f.blocks) |block| try logsIn(f.arena, block, &logs);
+        for (logs.items) |log| {
+            try f.fail(log, "found compile log statement", .{});
+            const notes = f.output.logs.get(log) orelse {
+                try f.note(log, "zct did not check this code", .{});
+                continue;
+            };
+            if (notes.items.len == 0) try f.note(log, "no run reaches this", .{});
+            for (notes.items) |n| try f.note(n.offset, "{s}", .{n.text});
+        }
+    }
+
+    /// Appends the offsets of the compile logs in `block`. Provisional name.
+    fn logsIn(arena: Allocator, block: Block, logs: *std.ArrayList(usize)) Allocator.Error!void {
+        if (block.word != null) return;
+        const text = block.text orelse return;
+        for (0..text.tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (annotations.isLog(text.tree, node)) try logs.append(arena, text.base + text.tree.tokenStart(text.tree.nodeMainToken(node)));
+        }
     }
 
     /// Whether the condition `node` calls a function that is neither a spec
@@ -1756,7 +1800,7 @@ const File = struct {
 
     /// Appends to `pre` the conditions of the ghost blocks that annotate
     /// `token`, and their indices in `blocks` to `ghost`, if each block holds
-    /// only `assert` calls. Returns whether they do.
+    /// only `assert` calls, compile logs aside. Returns whether they do.
     fn ghostAsserts(f: File, arena: Allocator, token: Ast.TokenIndex, pre: *std.ArrayList(Expr), ghost: *std.ArrayList(usize)) Allocator.Error!bool {
         const pre_len = pre.items.len;
         const ghost_len = ghost.items.len;
@@ -1765,6 +1809,7 @@ const File = struct {
             const ok = if (block.text) |text| ok: {
                 var buffer: [2]Node.Index = undefined;
                 for (text.tree.blockStatements(&buffer, text.node).?) |statement| {
+                    if (annotations.isLog(text.tree, statement)) continue;
                     const cond = try f.assertCondition(text.tree, statement) orelse break :ok false;
                     try pre.append(arena, .{ .tree = text.tree, .base = text.base, .node = cond, .unit = f.index });
                 }
@@ -2759,6 +2804,30 @@ const Obligation = struct {
     /// the same (`madeAgain`).
     bound: ?struct { level: u32, term: Term } = null,
     repeated: bool = false,
+    /// The value of a compile log that the hole asks about.
+    log: ?*const Log = null,
+    /// The case of an optional that the hole asks about.
+    case: ?[]const u8 = null,
+};
+
+/// A value of a compile log on one path. Provisional name.
+const Log = struct {
+    /// The offset of the log, and of the value, or of the log without one.
+    at: usize,
+    offset: usize,
+    /// The depth from which claims are those of the log itself.
+    floor: u32,
+    source: ?[]const u8 = null,
+    /// The only value it may have, if the path tells, and what tests on the
+    /// path say of it.
+    only: ?[]const u8 = null,
+    tests: []const []const u8 = &.{},
+    /// The versions of memory there, and the binders whose names now stand
+    /// for other values.
+    memory: []const explain.Version = &.{},
+    renamed: []const u32 = &.{},
+    /// Whether it is an integer, so that the facts may leave it one value.
+    whole: bool = false,
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
@@ -2948,6 +3017,9 @@ const Statement = struct {
         /// Asks for values that meet the facts so far, those from this depth
         /// up among them.
         possible: u32,
+        /// A compile log, on its own: the facts from this depth up that are
+        /// claims are those of its values.
+        log: u32,
     } = .own,
 };
 
@@ -4959,11 +5031,211 @@ pub const Translation = struct {
         }
         t.source = s.source;
         t.step = .{ .s = s, .rest = rest };
-        try t.shareMemory(s.node);
+        if (s.source.ghost and annotations.isLog(s.source.tree, s.node)) {
+            if (s.role == .own) {
+                try t.compileLog(s);
+                return null;
+            }
+        } else try t.shareMemory(s.node);
         return t.stepOn() catch |err| switch (err) {
             error.Split => return try t.splitThen(&k_step),
             else => |e| return e,
         };
+    }
+
+    /// The compile log `s`, as a term of its own that the code after it
+    /// knows nothing of, so that it changes nothing that zct proves.
+    /// Provisional name.
+    fn compileLog(t: *Translation, s: Statement) Error!void {
+        // The callee's own check says what it knows there.
+        if (t.visit != null or t.file.output.found != null) {
+            t.translated -= 1;
+            return;
+        }
+        const locals = try t.save();
+        const motive = t.return_motive;
+        // Without the log itself, which `sequence` counted.
+        const translated = t.translated - 1;
+        const first = t.obligations.items.len;
+        var alone = s;
+        alone.role = .{ .log = t.depth() };
+        const int = try t.c.builtin(.Int);
+        t.return_motive = int;
+        defer {
+            t.return_motive = motive;
+            t.translated = translated;
+        }
+        const nothing = try t.kPointer(.{ .given = .{ .operand = .{ .int = 0 }, .ty = .comptime_int } });
+        const term = try t.sequence(.{ .statements = try t.c.arena.dupe(Statement, &.{alone}), .next = null, .then = nothing });
+        for (t.obligations.items[first..]) |*o| {
+            if (o.log == null) o.assumed = true;
+        }
+        try t.restore(locals);
+        _ = try t.bind(.let, .zero, "_", try t.c.ann(term, int));
+    }
+
+    /// Asks what the facts say of each value of the current compile log.
+    /// Provisional name.
+    fn logValues(t: *Translation, floor: u32) Error!void {
+        const tree = t.source.tree;
+        const node = t.step.s.node;
+        var buffer: [2]Node.Index = undefined;
+        const params = try t.c.arena.dupe(Node.Index, tree.builtinCallParams(&buffer, node).?);
+        // A split starts the statement again, so they all come first.
+        const values = try t.c.arena.alloc(Value, params.len);
+        for (params, values) |param, *v| v.* = try t.expression(param);
+        var memory: std.ArrayList(explain.Version) = .empty;
+        for (t.locals.items) |local| if (local.memory != null) try memory.append(t.c.arena, switch (local.value.operand) {
+            .int => |n| .{ .int = n },
+            .level => |l| .{ .level = l },
+            .boolean => continue,
+        });
+        var renamed: std.ArrayList(u32) = .empty;
+        for (t.binders.items, 0..) |b, level| {
+            const local = t.locals.items[t.localSeen(b.name, true) orelse continue];
+            if (t.rootOf(local.value.operand) != level) try renamed.append(t.c.arena, @intCast(level));
+        }
+        const at = t.offset(tree.nodeMainToken(node));
+        if (params.len == 0) {
+            const one_ = try t.c.arena.create(Log);
+            one_.* = .{ .at = at, .offset = at, .floor = floor };
+            try t.askFor(null, one_);
+        }
+        for (params, values) |param, v| {
+            var log: Log = .{ .at = at, .offset = t.offset(tree.firstToken(param)), .floor = floor, .source = try collapsed(t.file.arena, t.text(param)), .memory = memory.items, .renamed = renamed.items };
+            var tests: std.ArrayList([]const u8) = .empty;
+            var parts: std.ArrayList(Operand) = .empty;
+            try t.logged(v, &log, &tests, &parts, true);
+            if (log.only == null) log.tests = tests.items;
+            log.whole = v.ty == .int or v.ty == .comptime_int;
+            const one_ = try t.c.arena.create(Log);
+            one_.* = log;
+            // A hole that asks for no integer says whether a run gets here.
+            if (v.ty == .optional and log.only == null and log.tests.len == 0) {
+                try t.askNull(v, one_);
+            } else if (parts.items.len == 0) try t.askFor(null, one_);
+            for (parts.items) |part| try t.askFor(part, one_);
+        }
+    }
+
+    /// The binder that `of` is the value of, itself or through `let`s that
+    /// only give it a type, if it is one. Provisional name.
+    fn rootOf(t: *Translation, of: Operand) ?usize {
+        if (of != .level) return null;
+        var level: usize = of.level;
+        while (t.binders.items[level].kind == .let) {
+            var term = t.binders.items[level].term;
+            while (true) switch (t.c.get(term)) {
+                .ann => |a| term = a.term,
+                .app => |a| {
+                    var head = a.func;
+                    while (t.c.get(head) == .app) head = t.c.get(head).app.func;
+                    if (t.c.get(head) != .builtin or t.c.get(head).builtin != .value) return level;
+                    term = a.arg;
+                },
+                .variable => |index| {
+                    level = level - 1 - index;
+                    break;
+                },
+                else => return level,
+            };
+        }
+        return level;
+    }
+
+    /// Reads what the tests on this path say of `v`, of the compile log
+    /// `log`, and appends the integers in it to `parts`: itself, its length,
+    /// or, if it is the `whole` value, those of its fields, of its payload
+    /// or of what it points at. Provisional name.
+    fn logged(t: *Translation, v: Value, log: *Log, tests: *std.ArrayList([]const u8), parts: *std.ArrayList(Operand), whole: bool) Error!void {
+        const arena = t.file.arena;
+        const active = if (v.operand == .boolean) (if (v.operand.boolean) "true" else "false") else v.variant orelse t.activeVariant(v.operand);
+        switch (v.ty) {
+            .int, .comptime_int => if (whole and v.operand == .int) {
+                log.only = try std.fmt.allocPrint(arena, "{d}", .{v.operand.int});
+            } else try parts.append(t.c.arena, v.operand),
+            .slice => try parts.append(t.c.arena, (try t.length(v)).?.operand),
+            .bool => if (whole) {
+                log.only = active;
+            },
+            .optional => |o| if (whole) {
+                const some = v.payload != null or if (active) |name| std.mem.eql(u8, name, "some") else false;
+                if (some) {
+                    try tests.append(t.c.arena, try std.fmt.allocPrint(arena, "{s} != null", .{log.source.?}));
+                    if (v.payload) |p| try t.logged(.{ .operand = p, .ty = o.child.* }, log, tests, parts, false);
+                } else if (active != null) log.only = "null";
+            },
+            .enumeration, .tagged_union => if (whole) {
+                const members = try t.membersOf(v.ty);
+                for (members) |m| {
+                    const holds = if (active) |name| std.mem.eql(u8, name, m.name) else t.variantKnown(v.operand, members, m.name) orelse continue;
+                    if (!holds and active != null) continue;
+                    if (holds and v.ty == .enumeration) {
+                        log.only = try std.fmt.allocPrint(arena, ".{s}", .{m.name});
+                    } else {
+                        try tests.append(t.c.arena, try std.fmt.allocPrint(arena, "{s} {s} .{s}", .{ log.source.?, if (holds) "==" else "!=", m.name }));
+                    }
+                }
+            },
+            .structure => if (whole) {
+                for (try t.membersOf(v.ty)) |m| switch (m.ty.*) {
+                    .int, .slice => try t.logged(try t.fieldOf(v, m.name, m.ty.*), log, tests, parts, false),
+                    else => {},
+                };
+            },
+            .pointer => |p| if (whole) switch (p.child.*) {
+                .int, .slice => try t.logged(try t.pointee(v), log, tests, parts, false),
+                .structure => try t.logged(try t.pointee(v), log, tests, parts, true),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    /// A hole that only facts that contradict each other fill, which keeps
+    /// `part`, an integer of the value `log` is about, for `tellLogs`.
+    /// Provisional name.
+    fn askFor(t: *Translation, part: ?Operand, log: *const Log) Allocator.Error!void {
+        const p = part orelse {
+            _ = try t.bind(.let, .zero, "_", try t.unreached(log));
+            return;
+        };
+        const goal = try t.call(.lt, &.{ try t.ref(p), try t.ref(p) });
+        const int = try t.c.builtin(.Int);
+        // The type of the binder says nothing, so the next hole does not
+        // rely on this one.
+        const hidden = try t.c.ann(try t.c.lambda("_", try t.c.int(0)), try t.c.pi(.zero, "_", goal, int));
+        _ = try t.bind(.let, .zero, "_", try t.c.app(hidden, try t.logHole(log)));
+    }
+
+    /// An integer that only a place that no run reaches gives, for the value
+    /// `log`. Provisional name.
+    fn unreached(t: *Translation, log: *const Log) Allocator.Error!Term {
+        return t.call(.absurd, &.{ try t.c.builtin(.Int), try t.logHole(log) });
+    }
+
+    fn logHole(t: *Translation, log: *const Log) Allocator.Error!Term {
+        const h = try t.holeAtOffset(log.offset, "", .{}, "compile log");
+        t.obligations.items[t.obligations.items.len - 1].log = log;
+        // What the procedure reads here must not change the notes of the
+        // errors.
+        try t.c.left.put(t.c.arena, t.c.get(h).hole, {});
+        return h;
+    }
+
+    /// A hole for each case of the optional `v`, of which no run gets to one
+    /// that the tests before rule out. Provisional name.
+    fn askNull(t: *Translation, v: Value, log: *const Log) Allocator.Error!void {
+        const names = [_][]const u8{ "none", "some" };
+        var branches: [names.len]core.Branch = undefined;
+        for (names, &branches) |name, *b| {
+            _ = try t.bind(.branch, .many, "_", undefined);
+            b.* = .{ .name = name, .binder = "_", .body = try t.unreached(log) };
+            t.obligations.items[t.obligations.items.len - 1].case = name;
+            t.pop();
+        }
+        const match = try t.c.match(.many, try t.ref(v.operand), "_", try t.c.builtin(.Int), try t.c.arena.dupe(core.Branch, &branches));
+        _ = try t.bind(.let, .zero, "_", match);
     }
 
     /// Translates the current statement, as `statement` does, whose parts
@@ -4988,9 +5260,13 @@ pub const Translation = struct {
             const fails = try t.kPointer(.{ .absurd = .{ .token = tree.firstToken(node), .claim = "", .kind = "assumed", .assumed = true } });
             return try t.branch(.{ .expr = node }, try t.kPointer(.{ .frame = asked }), fails, t.return_motive);
         }
+        if (s.role == .log) {
+            try t.logValues(s.role.log);
+            return null;
+        }
         if (s.role != .own) {
             const fails = try t.kPointer(switch (s.role) {
-                .own, .guess, .possible => unreachable,
+                .own, .guess, .possible, .log => unreachable,
                 .holds => .{ .absurd = .{ .token = tree.firstToken(node), .claim = "", .kind = "assumed", .assumed = true } },
                 .claims => |claimed_| .{ .refuted = .{ .claimed = claimed_, .floor = t.depth() } },
             });
@@ -11196,7 +11472,7 @@ pub const Translation = struct {
         var reported: std.StringHashMapUnmanaged(void) = .empty;
         for (unfilled.items) |unproven| {
             const o = t.obligations.items[unproven.hole];
-            if (o.assumed) continue;
+            if (o.assumed or o.log != null) continue;
             if (o.possible or o.guess) {
                 const found = t.file.output.found.?;
                 if (o.guess) {
@@ -11217,23 +11493,112 @@ pub const Translation = struct {
             } else {
                 try t.file.fail(o.offset, "cannot prove {s} ({s})", .{ o.claim, o.kind });
             }
-            var own = names;
-            if (o.shown) |innermost| {
-                const own_levels = try t.c.arena.alloc([]const u8, innermost.depth + 1);
-                const stamps = try t.c.arena.alloc(?Number, innermost.depth + 1);
-                var next: ?*const Shown = innermost;
-                while (next) |b| : (next = b.outer) {
-                    own_levels[b.depth] = b.name;
-                    stamps[b.depth] = b.stamp;
-                }
-                own.levels = own_levels;
-                own.stamps = stamps;
-            }
+            const own = try t.namesAt(o, names);
             if (t.file.output.found != null) {
                 try t.file.output.claims.put(t.file.arena, t.file.output.messages.items.len - 1, try t.claimOf(o, unproven, own));
                 continue;
             }
             try t.explainHole(o, u, own);
+        }
+        try t.tellLogs(unfilled.items, names);
+    }
+
+    /// `names`, with the binders in scope at `o`. Provisional name.
+    fn namesAt(t: *Translation, o: Obligation, names: explain.Names) Allocator.Error!explain.Names {
+        const innermost = o.shown orelse return names;
+        const levels = try t.c.arena.alloc([]const u8, innermost.depth + 1);
+        const stamps = try t.c.arena.alloc(?Number, innermost.depth + 1);
+        var next: ?*const Shown = innermost;
+        while (next) |b| : (next = b.outer) {
+            levels[b.depth] = b.name;
+            stamps[b.depth] = b.stamp;
+        }
+        var own = names;
+        own.levels = levels;
+        own.stamps = stamps;
+        return own;
+    }
+
+    /// Notes what the facts say of each value of each compile log in the
+    /// function, on each path that a run may take. Provisional name.
+    fn tellLogs(t: *Translation, unfilled: []const check.Unfilled, names: explain.Names) Allocator.Error!void {
+        const arena = t.file.arena;
+        const output = t.file.output;
+        var logs: std.ArrayList(usize) = .empty;
+        for (t.file.blocks) |block| {
+            if (annotations.functionAround(t.file.tree, block.token) == t.node) try File.logsIn(arena, block, &logs);
+        }
+        for (logs.items) |log| _ = try output.logs.getOrPutValue(arena, log, .empty);
+        var next: usize = 0;
+        while (next < unfilled.len) {
+            const o = t.obligations.items[unfilled[next].hole];
+            const log = o.log orelse {
+                next += 1;
+                continue;
+            };
+            var facts: std.ArrayList([]const u8) = .empty;
+            try facts.appendSlice(arena, log.tests);
+            var only = log.only;
+            var none = false;
+            var some = false;
+            var reached = false;
+            while (next < unfilled.len) : (next += 1) {
+                const u = unfilled[next];
+                const asked = t.obligations.items[u.hole];
+                if (asked.log != log) break;
+                var scope: std.ArrayList(@TypeOf(u.goal)) = .empty;
+                var said: std.ArrayList(bool) = .empty;
+                for (u.scope, u.claims, 0..) |fact_, claimed_, level| {
+                    if (level >= log.floor and claimed_) continue;
+                    try scope.append(t.c.arena, fact_);
+                    try said.append(t.c.arena, claimed_);
+                }
+                if (arith.prove(t.c, t.c.arena, u.depth, scope.items, u.goal, .{})) |verdict| {
+                    if (verdict == .proven) continue;
+                } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (try arith.contradictory(t.c, t.c.arena, u.depth, scope.items, said.items, .{})) continue;
+                reached = true;
+                if (asked.case) |case| if (std.mem.eql(u8, case, "none")) {
+                    none = true;
+                } else {
+                    some = true;
+                };
+                const known = try arith.known(t.c, t.c.arena, u.depth, scope.items, u.goal) orelse continue;
+                var own = try t.namesAt(o, names);
+                const newest = try explain.newest(t.c, arena, u.depth, own, known.facts, &.{known.of});
+                own.newest = &newest;
+                own.now = log.memory;
+                const levels = try t.c.arena.dupe([]const u8, own.levels);
+                for (log.renamed) |level| levels[level] = try std.fmt.allocPrint(arena, "{s} (earlier)", .{levels[level]});
+                own.levels = levels;
+                if (log.whole and known.value == null) {
+                    const stands_for = try explain.value(t.c, arena, u.depth, own, known.of);
+                    if (!std.mem.eql(u8, stands_for, log.source.?)) try facts.append(arena, try std.fmt.allocPrint(arena, "{s} == {s}", .{ log.source.?, stands_for }));
+                }
+                for (try explain.facts(t.c, arena, u.depth, own, known.facts)) |text_| {
+                    for (facts.items) |f| {
+                        if (std.mem.eql(u8, f, text_)) break;
+                    } else try facts.append(arena, text_);
+                }
+                if (known.value) |n| if (log.whole) {
+                    only = try std.fmt.allocPrint(arena, "{d}", .{n});
+                };
+            }
+            if (!reached) continue;
+            if (none and !some) only = "null";
+            if (some and !none) try facts.append(arena, try std.fmt.allocPrint(arena, "{s} != null", .{log.source.?}));
+            const source = log.source orelse {
+                try output.say(arena, log.at, log.offset, "a run may reach this");
+                continue;
+            };
+            const list = try std.mem.join(arena, ", ", facts.items);
+            const text_ = if (only) |value|
+                if (list.len == 0) try std.fmt.allocPrint(arena, "'{s}' is {s}", .{ source, value }) else try std.fmt.allocPrint(arena, "'{s}' is {s}, known facts: {s}", .{ source, value, list })
+            else if (list.len == 0)
+                try std.fmt.allocPrint(arena, "no known facts about '{s}'", .{source})
+            else
+                try std.fmt.allocPrint(arena, "known facts about '{s}': {s}", .{ source, list });
+            try output.say(arena, log.at, log.offset, text_);
         }
     }
 
@@ -11630,17 +11995,19 @@ pub const Translation = struct {
     }
 
     /// Appends the statements of the ghost blocks that annotate `token` of
-    /// real code, except those of the precondition, which the body assumes.
+    /// real code, except the claims of the precondition, which the body
+    /// assumes.
     fn ghostAt(t: *Translation, list: *std.ArrayList(Statement), token: Ast.TokenIndex) Allocator.Error!void {
         if (t.source.ghost) return;
         for (t.file.blocks, 0..) |block, i| {
             if (block.token != token or block.word != null) continue;
-            if (std.mem.indexOfScalar(usize, t.contract.ghost, i) != null) continue;
+            const assumed = std.mem.indexOfScalar(usize, t.contract.ghost, i) != null;
             const ghost = block.text orelse continue;
             const source = try t.c.arena.create(Source);
             source.* = .{ .tree = ghost.tree, .base = ghost.base, .ghost = true, .unit = t.file.index };
             var buffer: [2]Node.Index = undefined;
             for (ghost.tree.blockStatements(&buffer, ghost.node).?) |statement_node| {
+                if (assumed and !annotations.isLog(ghost.tree, statement_node)) continue;
                 try list.append(t.c.arena, .{ .node = statement_node, .source = source });
             }
         }

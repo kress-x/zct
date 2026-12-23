@@ -66,6 +66,10 @@ That leaves 96 suggestions, and of the 82 that ran, none was false.
 
 Kind writes a hole as `?name`. Zig already has a builtin that prints values during compilation and makes the build fail until it is removed, so `//@ @compileLog(i);` needs no new syntax. Its facts come from the same place as the note "known facts" of an error. A new word such as `show` was the alternative.
 
+Each log is a term of its own, erased, whose type says nothing, so no proof after it can use it. For each integer `v` in a value it holds a hole that claims `v < v`, which holds only if the facts contradict each other, and so keeps `v` for the note. The checker records these holes and leaves them; they are read after the errors have their notes, so that what the solver learns from them changes no note. Facts that only the log itself claims, as an index in it does, are left out.
+
+An error's notes mark a read of memory as `(earlier)` only when the facts also hold a newer one. A log knows which values are current, so it marks every old one.
+
 ### D5. Callers are part of the answer
 
 A precondition moves the duty to callers, and half of the simulated suggestions gave some caller an error. Without the note, a reader could silence a real bug in a caller by adding a rule to the callee. ⚠️ Checking every caller for every guess may be slow in large projects; only guesses that passed D2 and D3 get this far.
@@ -92,6 +96,16 @@ A precondition moves the duty to callers, and half of the simulated suggestions 
 
 What limits it: most claims are about a local that a loop changes or a call returned, which no condition at the start can name.
 
+The compile log, same machine and day:
+
+| | Wanted | Found |
+|---|---|---|
+| Other messages that change when logs are put at random places, zct's own source, ten runs with 32,556 logs | 0 of 4,973 | 0 |
+| The same on TigerBeetle, one run with 3,708 logs | 0 of 16,907 | 0 |
+| Notes that are false when the code runs, three runs of zct with 4,758 of them compiled in | 0 of 4,290 reached | 9, all about `i -| max_parts` |
+
+The 9 are what the spec allows: zct cannot read `-|`, so it prints the source, and `i` has changed since. The first version had 49 false of 1,935, which named old values as if they were current; D4 fixes that.
+
 ## Provisional names
 
-The change `help-write-rules`, the capability `rule-suggestions`, the command `zct suggest`, the word `suggestion:` in its output, and its last line. `@compileLog` and `found compile log statement` are Zig's. In the code: `suggest.zig`, `Again`, `Trial`, `FunctionAt`, `Finding`, `Claim`, `Found`, `Suggestions`, `Escapes`, `Finder`, `guesses` and the roles `guess` and `possible`.
+The change `help-write-rules`, the capability `rule-suggestions`, the command `zct suggest`, the word `suggestion:` in its output, and its last line. `@compileLog` and `found compile log statement` are Zig's. In the code: `suggest.zig`, `Again`, `Trial`, `FunctionAt`, `Finding`, `Claim`, `Found`, `Suggestions`, `Escapes`, `Finder`, `guesses` `Log`, `Version`, `Known` and the roles `guess`, `possible` and `log`.

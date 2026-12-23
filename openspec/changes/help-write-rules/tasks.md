@@ -12,9 +12,9 @@ Built after `fix-false-alarms`, whose check for impossible paths it uses.
 
 ## 2. Compile log
 
-- [ ] 2.1 Read `@compileLog` in ghost code and print what is known (design D4); verify with cases for each scenario of the spec, and that a file gives the same other errors with the log as without
-- [ ] 2.2 Describe it in the README with an example that a case checks; verify that `mise run ci` passes
+- [x] 2.1 Read `@compileLog` in ghost code and print what is known (design D4); verify with cases for each scenario of the spec, and that a file gives the same other errors with the log as without
+- [x] 2.2 Describe it in the README with an example that a case checks; verify that `mise run ci` passes
 
 ## 3. Integration
 
-- [ ] 3.1 Verify that `zct check` gives the same bytes as before on `tests/cases`, `examples` and zct's own source, and takes as long, five runs each; and that `zig build test` passes on klap1-mac and klap0-devuan
+- [x] 3.1 Verify that `zct check` gives the same bytes as before on `tests/cases`, `examples` and zct's own source, and takes as long, five runs each; and that `zig build test` passes on klap1-mac and klap0-devuan

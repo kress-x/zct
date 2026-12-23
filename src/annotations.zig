@@ -89,6 +89,24 @@ pub const Text = struct {
     node: Ast.Node.Index,
 };
 
+/// Whether the statement `node` of the ghost code `tree` is a compile log,
+/// which only prints. Provisional name.
+pub fn isLog(tree: Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@compileLog"),
+        else => false,
+    };
+}
+
+/// Whether `block` is ghost code that only prints. Provisional name.
+pub fn onlyLogs(block: Block) bool {
+    if (block.word != null) return false;
+    const text = block.text orelse return false;
+    var buffer: [2]Ast.Node.Index = undefined;
+    for (text.tree.blockStatements(&buffer, text.node).?) |statement| if (!isLog(text.tree, statement)) return false;
+    return true;
+}
+
 /// Finds the blocks of `tree`, a file without parse errors, in source order,
 /// and appends an error to `messages` for each block zct cannot use. A
 /// misplaced block is left out; a malformed one is kept and marked.

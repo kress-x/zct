@@ -291,6 +291,9 @@ pub const Core = struct {
     /// Allocates `nodes` and `evaluated`, whose old places an arena would
     /// keep each time they outgrow them (design D6). The arena if null.
     lists: ?Allocator = null,
+    /// The holes that the checker records without trying to prove them.
+    /// Provisional name.
+    left: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Holds what the arithmetic procedure allocates until it returns.
     scratch: ?*std.heap.ArenaAllocator = null,
 

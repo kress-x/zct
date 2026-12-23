@@ -50,7 +50,15 @@ pub const Names = struct {
     /// place's text, as `newest` gives it: a read of an older version
     /// prints with " (earlier)", so that two reads of one place differ.
     newest: ?*const std.StringHashMapUnmanaged(Number) = null,
+    /// The versions of memory that code reads now. When they are given, a
+    /// read of any other prints with " (earlier)", but for a value that has
+    /// a name of its own in `addresses`.
+    now: ?[]const Version = null,
 };
+
+/// A version of memory: a number, or the binder that stands for it.
+/// Provisional name.
+pub const Version = union(enum) { int: Number, level: u32 };
 
 /// A function that the body calls: its name as calls spell it, which starts
 /// with a `.` for a method, how many arguments come before those of its
@@ -341,6 +349,13 @@ const Printer = struct {
     /// of memory.
     fn read(p: *Printer, w: *Writer, v: *const Value, m: *const Value) (Writer.Error || Allocator.Error)!void {
         try p.place(w, v);
+        if (p.names.now) |now| if (!p.isNamed(v)) {
+            for (now) |version| switch (version) {
+                .int => |n| if (m.* == .int and m.int.* == n) return,
+                .level => |l| if (m.* == .neutral and m.neutral.spine == null and std.meta.eql(m.neutral.head, normalize.Head{ .level = l })) return,
+            };
+            return w.writeAll(" (earlier)");
+        };
         const version = p.stamp(m) orelse return;
         if (p.record == null and p.names.newest == null) return;
         var plain = p.*;
@@ -375,6 +390,16 @@ const Printer = struct {
     }
 
     /// The version that the memory `m` is or comes after, if known.
+    /// Whether the read `v` is of an address that `Names.addresses` names, or
+    /// of a field there. Provisional name.
+    fn isNamed(p: *const Printer, v: *const Value) bool {
+        var base = v;
+        while (base.* == .neutral and base.neutral.head == .field) base = base.neutral.head.field.record;
+        const a = args(base, .load, 3) orelse return false;
+        const r = args(a[1], .addr, 2) orelse return false;
+        return r[1].* == .int and p.names.addresses.contains(r[1].int.*);
+    }
+
     fn stamp(p: *const Printer, m: *const Value) ?Number {
         switch (m.*) {
             .int => |n| return n.*,

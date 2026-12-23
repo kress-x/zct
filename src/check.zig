@@ -422,6 +422,14 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 facts[ctx.depth - 1 - i] = cell.?.value;
                 cell = cell.?.next;
             }
+            if (c.left.contains(number)) return ctx.unfilled.?.append(c.arena, .{
+                .hole = number,
+                .goal = ty,
+                .depth = ctx.depth,
+                .scope = try c.arena.dupe(*const Value, facts),
+                .claims = try claims(c, ctx),
+                .why = .{ .facts = &.{}, .values = null },
+            });
             const why: ?arith.Unproven = if (arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) |verdict| switch (verdict) {
                 .proven => return,
                 .unproven => |why| why,
