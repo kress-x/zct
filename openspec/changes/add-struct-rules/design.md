@@ -41,6 +41,14 @@ While a value is open, another pointer may lead to the same value. zct therefore
 
 What `&s` points at is `s`, so before the call zct states that the fields of one are those of the other, as it already does for field writes. After the call, `s` is a new value, and the callee's `ensures` about `self.*` is taken as a fact about it. This is useful without struct rules, and struct rules are of little use without it.
 
+How it was built (task group 1):
+
+- A contract that reads through a pointer is translated at the call, as code of the callee. So it is enough that zct knows what the new address points at: the value of the local, or of the field on the way to it. zct notes that before the call and again after it, when the local has its new value.
+- The address of an element, as in `&xs[i]`, is not followed. After such a call zct notes an unknown value, since the memory of a local has no version of its own that the call could change. Before this change it kept the old value there. A precondition `n == 0` and an `ensures n == 1` then contradicted each other, and every error after that call was hidden. It took a first error at the call itself to get there, so no file passed that should not have.
+- For a function that may return an error, the paths part at the call rather than at the `try`. The promise is then about the local as the call left it, also when the code tests the result later.
+- The hand-written stack has `ensures self.len <= self.buf.len` on `pop() ?u8`, and its caller ignores the result. This only works if that line holds of a `null` too, so an `ensures` without a capture now does, and is claimed at `return null`. The `contracts` delta says so.
+- An `ensures` and a loop's `invariant` now know that the length of a slice in a field is at least 0, as a precondition did. `s.len <= s.buf.len` failed right after `s.len = 0` without it.
+
 ## Risks / Trade-offs
 
 - [The caller's side is harder than it looks] → Task 1.3 decides. If the stack written by hand does not pass after the first group, the rest is not built, and the plan comes back to Chris.

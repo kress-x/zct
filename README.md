@@ -56,7 +56,7 @@ This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test
 A function is checked when its file starts with `//@ check`, or when an annotation other than `trusted` comes before it. An annotation is a `//@` line before the function that starts with one of these words:
 
 - `//@ check`: check this function. As the first line of a file, it checks every function in the file.
-- `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. For a function that returns `E!T` or `?T`, `r` is the `T`, so `P` says nothing about an error or `null`. A function may have several `ensures` lines.
+- `//@ ensures |r| P`: the postcondition. `P` holds for the result `r` at every return. For a function that returns `E!T` or `?T`, `r` is the `T`, so `P` says nothing about an error or `null`. Without a capture, as in `//@ ensures self.len <= self.buf.len`, `P` holds for `null` too. A function may have several `ensures` lines.
 - `//@ trusted`: assume the contract without checking the body, for code zct cannot read yet, or an `extern fn`, which has no body. The summary line counts trusted functions.
 - `//@ decreases m`: the measure of a recursive function, an integer expression of its parameters. At each recursive call, including one through other functions that call back, `m` must be at least zero and the callee's measure must be smaller than `m`. A recursive function without one is still checked, but zct does not prove that it ends.
 - `//@ law`, `//@ lemma` and `//@ spec`: the function states or proves something about others. See [Laws](#laws).
@@ -301,7 +301,8 @@ What to write instead when zct cannot prove something true:
 
 - **A law about a loop** knows of the loop's result only what the function's `ensures` says, since zct does not look into a loop's iterations. State the fact as an `invariant` and an `ensures`, or write the function with recursion.
 - **A law about a function that writes memory** can call it only in its claims, not as a statement of its own, and no ghost code can call it.
-- **The `ensures` of a function that returns `?T` or `E!T`**, when it calls a function, is proven but not known to callers.
+- **An `ensures |r|` of a function that returns `E!?T`**, when it calls a function or reads through a pointer, is proven but not known to callers. It is for `?T` and `E!T`.
+- **After a call that takes `&x`**, zct knows of the local `x` its types and what the callee's `ensures` says, nothing else. Say in an `ensures` what the function leaves true, such as `self.len <= self.buf.len`. The same goes for `&p.field`, but not for `&xs[i]`.
 - **After a loop**, zct knows of a local that the loop assigns only its type's range, the loop's `invariant`s and that the loop's condition is false. An unsigned local that the loop only adds to is also at least what it was before. For anything more, write an `//@ invariant`.
 - **After a call of a standard library function**, zct knows only the result's type, unless its contract table, [`src/std_table.zig`](src/std_table.zig), has the function. The table holds `std.mem.eql`, `std.mem.indexOfScalar`, `std.math.maxInt`, `std.math.minInt`, and the usual methods of `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList`. It does not know that `append` makes a list longer. To say more, wrap the call in a `//@ trusted` function with an `ensures`.
 - **After a write to memory**, zct keeps what it knew only about values that the write cannot reach, as the paragraph above says. Copy a value into a `const` before the write to keep it.

@@ -4,10 +4,10 @@ Built after `fix-false-alarms`, whose field writes it needs.
 
 ## 1. What a caller knows about a local
 
-- [ ] 1.1 Prove a precondition about `self` from what is known of the local (design D4); verify with cases for the spec's first scenario and a buggy twin
-- [ ] 1.2 Take the callee's `ensures` about `self` as a fact after the call; verify with cases for the other scenarios, among them the path where the callee returned an error
-- [ ] 1.3 Check `evidence/stack_by_hand.zig.txt`; verify that it has no error and that the version with `self.len += 2` has one. If it still has errors, stop here and show Chris why
-- [ ] 1.4 Verify that `mise run ci` passes, that `zig build bench` stays within its budget, and that no error is added on zct's own source and in Zig's library
+- [x] 1.1 Prove a precondition about `self` from what is known of the local (design D4); verify with cases for the spec's first scenario and a buggy twin
+- [x] 1.2 Take the callee's `ensures` about `self` as a fact after the call; verify with cases for the other scenarios, among them the path where the callee returned an error
+- [x] 1.3 Check `evidence/stack_by_hand.zig.txt`; verify that it has no error and that the version with `self.len += 2` has one. If it still has errors, stop here and show Chris why
+- [x] 1.4 Verify that `mise run ci` passes, that `zig build bench` stays within its budget, and that no error is added on zct's own source and in Zig's library
 
 ## 2. Struct rules
 

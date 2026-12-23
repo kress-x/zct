@@ -2598,6 +2598,17 @@ fn pointsNowhere(tree: Ast, token: Ast.TokenIndex, owner: Owner) bool {
     };
 }
 
+/// Whether `node` is a name, or fields and `.*` after one, so that reading
+/// it again calls nothing and claims nothing.
+fn onlyNames(tree: Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .identifier => true,
+        .grouped_expression, .field_access => onlyNames(tree, tree.nodeData(node).node_and_token[0]),
+        .deref => onlyNames(tree, tree.nodeData(node).node),
+        else => false,
+    };
+}
+
 /// Whether `ty` is `std.mem.Allocator`.
 pub fn isAllocator(ty: Type) bool {
     return ty == .structure and std.mem.eql(u8, ty.structure.name, "std.mem.Allocator");
@@ -2632,11 +2643,22 @@ const MemoryPlace = union(enum) {
     }
 };
 
-/// A local whose address, or the address of a part of it, is an argument
-/// of a call: the number `k` of `addr(T, k)`, the local's address, the type
-/// of what the argument points at, and whether the callee may write through
-/// it.
-const Address = struct { local: usize, k: Number, child: Type, mutable: bool };
+/// An address that is an argument of a call: `child` is the type of what it
+/// points at, and `mutable` says whether the callee may write through it.
+const Address = struct {
+    /// The local that it is the address of, or of a part of, and the number
+    /// `k` of the local's own address, `addr(T, k)`. Null if it points at
+    /// memory that another pointer leads to, as `&self.stack` does.
+    local: ?struct { index: usize, k: Number },
+    child: Type,
+    mutable: bool,
+    /// Null if zct does not follow it, as for `&xs[i]`.
+    path: ?Path,
+
+    /// The fields to go through from the local, or from what the pointer
+    /// `root` points at, to what the address points at. Provisional name.
+    const Path = struct { root: ?Value, names: []const []const u8 };
+};
 
 /// A value the body computes: a literal, or the binder that holds it, by
 /// de Bruijn level, so that it can be named at any depth.
@@ -4879,26 +4901,27 @@ pub const Translation = struct {
         switch (e) {
             .err => return t.finished(e),
             .value, .ok => |r| {
-                const result = r.result orelse return t.promise(e, r.token, null, "");
+                const result = r.result orelse return t.promise(e, r.token, .nothing);
                 const shown = try operandText(t.file.arena, t.real.tree, result.node);
                 const optional = result.value.ty == .optional and t.contract.post.len + t.unstated_post.len > 0;
-                if (!optional) return t.promise(e, r.token, result.value, shown);
-                if (result.value.variant != null) return t.finished(e);
+                if (!optional) return t.promise(e, r.token, .{ .value = .{ .value = result.value, .text = shown } });
+                if (result.value.variant != null) return t.promise(e, r.token, .empty);
                 const child = result.value.ty.optional.child.*;
                 const held = switch (t.real.tree.nodeTag(result.node)) {
                     .@"if", .if_simple, .@"switch", .switch_comma => true,
                     else => if (try t.staticType(result.node)) |ty| ty == .optional else result.value.payload == null,
                 };
                 const payload_text = if (held) try std.fmt.allocPrint(t.file.arena, "{s}.?", .{shown}) else shown;
-                if (result.value.payload) |payload| return t.promise(e, r.token, .{ .operand = payload, .ty = child }, payload_text);
+                if (result.value.payload) |payload| return t.promise(e, r.token, .{ .value = .{ .value = .{ .operand = payload, .ty = child }, .text = payload_text } });
                 _ = try t.bind(.branch, .many, "_", undefined);
-                const none = try t.finished(e);
+                const bare = t.binders.items.len;
+                const none = try t.close(bare, try t.promise(e, r.token, .empty));
                 t.pop();
                 const level = try t.bind(.branch, .many, payload_text, undefined);
                 const inner = t.binders.items.len;
                 var payload = try t.unpack(try t.ref(.{ .level = level }), child);
                 if (result.value.promised) |p| payload = try t.assumeEnsures(p.post, p.scope, payload, p.at);
-                const some = try t.close(inner, try t.promise(e, r.token, payload, payload_text));
+                const some = try t.close(inner, try t.promise(e, r.token, .{ .value = .{ .value = payload, .text = payload_text } }));
                 t.pop();
                 const branches = try t.c.arena.dupe(core.Branch, &.{
                     .{ .name = "none", .binder = "_", .body = none },
@@ -4922,25 +4945,34 @@ pub const Translation = struct {
         }
     }
 
-    /// The path `e` at `token`, which leaves the function with `value`, that
-    /// `shown` spells, or the payload of what it returns: claims the
-    /// postcondition of it first.
-    fn promise(t: *Translation, e: Exit, token: Ast.TokenIndex, value: ?Value, shown: []const u8) Error!Term {
-        try t.postconditions(token, if (value) |v| .{ .value = v, .text = shown } else null);
+    /// What a capture of a postcondition names: a value, which `text`
+    /// spells; nothing, in a function that returns none; or the payload of
+    /// a `null`, of which a condition with a capture says nothing.
+    /// Provisional name.
+    const Result = union(enum) { value: struct { value: Value, text: []const u8 }, nothing, empty };
+
+    /// The path `e` at `token`, which leaves the function with `result`, or
+    /// with what holds it: claims the postcondition of it first.
+    fn promise(t: *Translation, e: Exit, token: Ast.TokenIndex, result: Result) Error!Term {
+        try t.postconditions(token, result);
         if (t.unstated_post.len == 0) return t.finished(e);
         const locals = try t.save();
-        const code = try t.c.arena.alloc(Statement, t.unstated_post.len);
-        for (t.unstated_post, code) |post, *s| {
+        var code: std.ArrayList(Statement) = .empty;
+        for (t.unstated_post) |post| {
             var claim = post.expr.text();
-            if (post.capture) |capture| if (value) |v| {
-                claim = try substitute(t.file.arena, post.expr, &.{capture}, &.{shown});
-                try t.locals.append(t.c.arena, .{ .name = capture, .value = v, .mutable = false, .ghost = true });
+            if (post.capture) |capture| switch (result) {
+                .value => |r| {
+                    claim = try substitute(t.file.arena, post.expr, &.{capture}, &.{r.text});
+                    try t.locals.append(t.c.arena, .{ .name = capture, .value = r.value, .mutable = false, .ghost = true });
+                },
+                .nothing => {},
+                .empty => continue,
             };
             const claimed_ = try t.c.arena.create(Claimed);
             claimed_.* = .{ .token = token, .claim = claim, .kind = "postcondition" };
-            s.* = .{ .node = post.expr.node, .source = try t.conditionSource(post.expr), .role = .{ .claims = claimed_ } };
+            try code.append(t.c.arena, .{ .node = post.expr.node, .source = try t.conditionSource(post.expr), .role = .{ .claims = claimed_ } });
         }
-        const term = try t.sequence(.{ .statements = code, .next = null, .then = try t.kPointer(.{ .left = e }) });
+        const term = try t.sequence(.{ .statements = code.items, .next = null, .then = try t.kPointer(.{ .left = e }) });
         try t.restore(locals);
         return term;
     }
@@ -4994,14 +5026,19 @@ pub const Translation = struct {
     /// `return` at `token`, which returns `result` if the function returns
     /// a value, or its payload if that is an optional: the claim has the
     /// result's source in place of the capture.
-    fn postconditions(t: *Translation, token: Ast.TokenIndex, result: ?struct { value: Value, text: []const u8 }) Error!void {
+    fn postconditions(t: *Translation, token: Ast.TokenIndex, result: Result) Error!void {
         for (t.contract.post) |e| {
             var scope = t.params;
             var claim = e.expr.text();
-            if (result) |r| {
-                scope = try t.withCapture(t.params, e.capture, r.value);
-                if (e.capture) |capture| claim = try substitute(t.file.arena, e.expr, &.{capture}, &.{r.text});
+            switch (result) {
+                .value => |r| {
+                    scope = try t.withCapture(t.params, e.capture, r.value);
+                    if (e.capture) |capture| claim = try substitute(t.file.arena, e.expr, &.{capture}, &.{r.text});
+                },
+                .nothing => {},
+                .empty => if (e.capture != null) continue,
             }
+            try t.fieldFacts(e.expr, scope, .let);
             const goal = try t.proposition(e.expr, scope, t.depth());
             const h = try t.holeAt(token, "{s}", .{claim}, "postcondition");
             _ = try t.bind(.let, .zero, "_", try t.c.ann(h, goal));
@@ -5981,6 +6018,7 @@ pub const Translation = struct {
         };
 
         try t.memoryIn(&vars, tree, first, last);
+        try t.invariantFacts(invariants.items);
 
         // The function's type, from its parameters, and its measure.
         const d = t.depth();
@@ -6019,6 +6057,7 @@ pub const Translation = struct {
         const self = try t.bind(.lambda, .many, name, loop_ty);
         const head_counter = try t.loopParams(vars.items, count, bounds, invariants.items, counter_text);
         const params_end = t.binders.items.len;
+        try t.invariantFacts(invariants.items);
         const end = t.offset(last);
         const l = try t.c.arena.create(Loop);
         const cont = try t.framePointer(.{
@@ -6531,6 +6570,11 @@ pub const Translation = struct {
         return n.level;
     }
 
+    /// `fieldFacts` for what each of `invariants` names now.
+    fn invariantFacts(t: *Translation, invariants: []const Invariant) Allocator.Error!void {
+        for (invariants) |inv| try t.fieldFacts(inv.expr, t.locals.items, .let);
+    }
+
     /// The arguments of a call of `l`'s function, on the path to the loop's
     /// head that `via` names: each local the loop assigns, with assumed
     /// proofs of its range, the counter `n`, with assumed proofs of its
@@ -6609,6 +6653,7 @@ pub const Translation = struct {
             const head = (try t.atom(m, l.head, t.depth())).term;
             _ = try t.bind(.let, .zero, "_", try t.c.ann(smaller, try t.call(.lt, &.{ new, head })));
         }
+        try t.invariantFacts(l.invariants);
         var term = try t.ref(.{ .level = l.self });
         for (try t.loopArgs(l, next, via)) |arg| term = try t.c.app(term, arg);
         return t.close(mark, term);
@@ -8017,6 +8062,8 @@ pub const Translation = struct {
     fn assumeEnsures(t: *Translation, post: []const Ensures, scope: []const Local, payload: Value, at: usize) Error!Value {
         if (payload.ty == .optional) {
             if (post.len == 0) return payload;
+            // Without a capture, a condition holds of a `null` too.
+            for (post) |ensures| if (ensures.capture == null) try t.fact(at, try t.proposition(ensures.expr, scope, t.depth()));
             const promised = try t.c.arena.create(Promised);
             promised.* = .{ .post = post, .scope = scope, .at = at };
             var kept = payload;
@@ -9286,7 +9333,7 @@ pub const Translation = struct {
         if (f.kind.proof()) return t.visit == null and s.source.ghost;
         if (!f.unfoldable or t.translated > max_unfolded) return false;
         // The body would write a local of the caller.
-        for (args.addressed) |a| if (a) |address| if (t.locals.items[address.local].mutable) return false;
+        for (args.addressed) |a| if (a) |address| if (address.local) |l| if (t.locals.items[l.index].mutable) return false;
         if (s.role != .own) return true;
         if (t.visit != null) return false;
         if (t.kind != .code) return true;
@@ -9320,6 +9367,7 @@ pub const Translation = struct {
     fn callPaths(t: *Translation, y: *const Yield) Error!Term {
         const args = y.of.call.?.*;
         const f = args.callee;
+        try t.pointAt(args);
         if (t.visit == null and f.unstated_pre.len > 0) {
             if (try t.visited(args, .{ .k = try t.kPointer(.{ .calling = y }) }, .{ .pre = y.of.node })) |term| return term;
             try t.unclaimed(y.of.node, f);
@@ -9342,17 +9390,73 @@ pub const Translation = struct {
         const call_ = try t.c.arena.create(Unfolding);
         call_.* = .{ .y = y, .args = args, .versions = versions, .whole = whole };
         if (t.unfolds(args)) {
-            // What a pointer to a `const` points at is known.
-            for (args.addressed, args.scope) |a, local| if (a) |address| if (local.value.ty == .pointer and address.child.same(t.locals.items[address.local].value.ty)) {
-                const child = local.value.ty.pointer.child.*;
-                _ = try t.notePart(local.value.operand, .{ .load = try t.versionOf(child, local.value.operand) }, t.locals.items[address.local].value);
-            };
             if (try t.visited(args, .{ .call = call_ }, .body)) |term| return term;
             if (f.kind.proof()) return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose claims zct cannot translate", .{f.name});
             f.unfoldable = false;
         }
         if (!t.freesOwn(args)) try t.called(f.params, args.addressed);
+        try t.pointAt(args);
         return t.resumed(call_, whole);
+    }
+
+    /// Notes what the addresses among the arguments `args` point at now: the
+    /// value of the local, or of the part of it or of memory, that each is
+    /// the address of. The callee's contract speaks of what its parameters
+    /// point at, so this is what a claim of its precondition can use, and
+    /// what its postcondition is about once the call is made. Provisional
+    /// name.
+    fn pointAt(t: *Translation, args: Arguments) Allocator.Error!void {
+        for (args.addressed, args.scope) |a, param| {
+            const address = a orelse continue;
+            if (param.value.ty != .pointer) continue;
+            const child = param.value.ty.pointer.child.*;
+            const version = try t.versionOf(child, param.value.operand);
+            const value = try t.pathValue(address) orelse unknown: {
+                // Memory has a new version after a write, but a local has
+                // none: what the call left there is not what was there.
+                if (address.local == null) continue;
+                break :unknown try t.unpack(try t.call(.load, &.{ try t.refined(child), try t.ref(param.value.operand), try t.c.int(t.newVersion()) }), child);
+            };
+            _ = try t.notePart(param.value.operand, .{ .load = version }, value);
+        }
+    }
+
+    /// The value now of what `address` points at, if zct follows it there.
+    /// Provisional name.
+    fn pathValue(t: *Translation, address: Address) Allocator.Error!?Value {
+        const path = address.path orelse return null;
+        var value = if (address.local) |l| t.locals.items[l.index].value else try t.pointee(path.root.?);
+        for (path.names) |name| {
+            if (value.ty != .structure) return null;
+            const m = memberNamed(try t.membersOf(value.ty), name) orelse return null;
+            value = try t.fieldOf(value, name, m.ty.*);
+        }
+        return if (value.ty.same(address.child)) value else null;
+    }
+
+    /// The path to `operand`, an operand of `&`, from a local or from the
+    /// last pointer it goes through. Provisional name.
+    fn pathTo(t: *Translation, operand: Node.Index) Error!?Address.Path {
+        const tree = t.source.tree;
+        var names: std.ArrayList([]const u8) = .empty;
+        var node = operand;
+        const root: ?Node.Index = while (true) switch (tree.nodeTag(node)) {
+            .identifier => break null,
+            .grouped_expression => node = tree.nodeData(node).node_and_token[0],
+            .deref => break tree.nodeData(node).node,
+            .field_access => {
+                const lhs, const field = tree.nodeData(node).node_and_token;
+                try names.append(t.c.arena, tree.tokenSlice(field));
+                if (try t.staticType(lhs)) |ty| if (ty == .pointer) break lhs;
+                node = lhs;
+            },
+            else => return null,
+        };
+        std.mem.reverse([]const u8, names.items);
+        // The code read this pointer just now, on the way to `operand`.
+        const pointer: ?Value = if (root) |r| if (onlyNames(tree, r)) try t.expression(r) else return null else null;
+        if (pointer) |p| if (p.ty != .pointer) return null;
+        return .{ .root = pointer, .names = names.items };
     }
 
     /// Whether the call `call_` is of the callee of `args`, on the same
@@ -9425,11 +9529,85 @@ pub const Translation = struct {
     fn resumed(t: *Translation, call_: *const Unfolding, value: Value) Error!Term {
         const f = call_.args.callee;
         try t.unfoldings.append(t.c.arena, .{ .call = call_, .value = value, .depth = t.binders.items.len });
-        if (t.visit == null and f.unstated_post.len > 0 and f.held and f.ret != .optional and f.ret != .error_union) {
-            const k = try t.kPointer(.{ .yield = .{ .value = value, .to = call_.y } });
-            if (try t.visited(call_.args, .{ .k = k }, .{ .post = value })) |term| return term;
+        if (t.visit != null or f.unstated_post.len == 0 or !f.held) return t.yielded(value, call_.y);
+        if (f.ret != .error_union) return t.ensured(call_, value, value);
+        const payload_ty = f.ret.error_union.payload.*;
+        if (value.variant) |variant| {
+            if (std.mem.eql(u8, variant, "err")) return t.yielded(value, call_.y);
+            return t.ensured(call_, value, .{ .operand = value.payload.?, .ty = payload_ty, .promised = value.promised });
         }
-        return t.yielded(value, call_.y);
+        // The postcondition says nothing of an error, so the paths part here
+        // rather than where the code tests the result.
+        const failed = failed: {
+            const locals = try t.save();
+            const level = try t.bind(.branch, .many, "_", undefined);
+            var err = value;
+            err.variant = "err";
+            err.payload = .{ .level = level };
+            const body = try t.yielded(err, call_.y);
+            t.pop();
+            try t.restore(locals);
+            break :failed body;
+        };
+        const level = try t.bind(.branch, .many, "_", undefined);
+        const inner = t.binders.items.len;
+        var payload = try t.unpack(try t.ref(.{ .level = level }), payload_ty);
+        if (value.promised) |p| payload = try t.assumeEnsures(p.post, p.scope, payload, p.at);
+        var ok = value;
+        ok.variant = "ok";
+        ok.payload = payload.operand;
+        const succeeded = try t.close(inner, try t.ensured(call_, ok, payload));
+        t.pop();
+        const branches = try t.c.arena.dupe(core.Branch, &.{
+            .{ .name = "err", .binder = "_", .body = failed },
+            .{ .name = "ok", .binder = "_", .body = succeeded },
+        });
+        return t.c.match(.many, try t.ref(value.operand), "_", t.return_motive, branches);
+    }
+
+    /// Goes on with the call `call_`, whose value `value` is no error and
+    /// holds `result`, a value of the callee's return type without its
+    /// errors: the conditions of its postcondition that are no propositions
+    /// hold. Those with a capture speak of what an optional holds, so where
+    /// `result` is the value itself, the paths part. Provisional name.
+    fn ensured(t: *Translation, call_: *const Unfolding, value: Value, result: Value) Error!Term {
+        const captures = for (call_.args.callee.unstated_post) |e| {
+            if (e.capture != null) break true;
+        } else false;
+        if (result.ty != .optional) return t.ensuredOf(call_, value, result);
+        const child = result.ty.optional.child.*;
+        if (result.payload) |payload| return t.ensuredOf(call_, value, .{ .operand = payload, .ty = child });
+        if (!captures or result.variant != null or value.ty != .optional) return t.ensuredOf(call_, value, null);
+        const none = none: {
+            const locals = try t.save();
+            _ = try t.bind(.branch, .many, "_", undefined);
+            var empty = value;
+            empty.variant = "none";
+            const body = try t.ensuredOf(call_, empty, null);
+            t.pop();
+            try t.restore(locals);
+            break :none body;
+        };
+        const level = try t.bind(.branch, .many, "_", undefined);
+        const inner = t.binders.items.len;
+        var payload = try t.unpack(try t.ref(.{ .level = level }), child);
+        if (value.promised) |p| payload = try t.assumeEnsures(p.post, p.scope, payload, p.at);
+        var some = value;
+        some.payload = payload.operand;
+        const held = try t.close(inner, try t.ensuredOf(call_, some, payload));
+        t.pop();
+        const branches = try t.c.arena.dupe(core.Branch, &.{
+            .{ .name = "none", .binder = "_", .body = none },
+            .{ .name = "some", .binder = "_", .body = held },
+        });
+        return t.c.match(.many, try t.ref(value.operand), "_", t.return_motive, branches);
+    }
+
+    /// `ensured`, where the captures name `named`, or those with one say
+    /// nothing. Provisional name.
+    fn ensuredOf(t: *Translation, call_: *const Unfolding, value: Value, named: ?Value) Error!Term {
+        const k = try t.kPointer(.{ .yield = .{ .value = value, .to = call_.y } });
+        return try t.visited(call_.args, .{ .k = k }, .{ .post = named }) orelse t.yielded(value, call_.y);
     }
 
     /// The hole of the path that denies the claim `claimed_`, whose
@@ -9448,7 +9626,7 @@ pub const Translation = struct {
     /// which the call `pre` claims or which hold of the result `post`. The
     /// caller then goes on as `to` says. Null, with nothing changed, if zct
     /// cannot translate the callee's code. Provisional name.
-    fn visited(t: *Translation, args: Arguments, to: @FieldType(Visit, "to"), what: union(enum) { body, pre: Node.Index, post: Value }) Error!?Term {
+    fn visited(t: *Translation, args: Arguments, to: @FieldType(Visit, "to"), what: union(enum) { body, pre: Node.Index, post: ?Value }) Error!?Term {
         const f = args.callee;
         const from = try t.c.arena.create(Context);
         from.* = .of(t);
@@ -9534,7 +9712,7 @@ pub const Translation = struct {
                 try code.append(t.c.arena, .{ .node = e.node, .source = try t.conditionSource(e), .role = .{ .claims = claimed_ } });
             },
             .post => |value| for (f.unstated_post) |e| {
-                if (e.capture) |capture| try t.locals.append(t.c.arena, .{ .name = capture, .value = value, .mutable = false, .ghost = true });
+                if (e.capture) |capture| try t.locals.append(t.c.arena, .{ .name = capture, .value = value orelse continue, .mutable = false, .ghost = true });
                 try code.append(t.c.arena, .{ .node = e.expr.node, .source = try t.conditionSource(e.expr), .role = .holds });
             },
         }
@@ -9586,12 +9764,14 @@ pub const Translation = struct {
         for (scope) |local| term = try t.c.app(term, try t.ref(local.value.operand));
         // The postcondition of a function that returns an optional or an
         // error union holds of the payload, where the result is unwrapped.
-        const promises = (f.ret == .optional or f.ret == .error_union) and f.contract.post.len > 0;
         t.called_at = t.depth();
-        var value = if (promises) try t.unpack(term, f.ret) else try t.unpackBy(term, f.ret, f.contract.post, scope);
-        if (promises) {
+        if (f.ret != .optional and f.ret != .error_union) return t.unpackBy(term, f.ret, f.contract.post, scope);
+        var value = try t.unpack(term, f.ret);
+        const at = t.offset(t.source.tree.firstToken(node));
+        if (f.ret == .optional) return t.assumeEnsures(f.contract.post, scope, value, at);
+        if (f.contract.post.len > 0) {
             const promised = try t.c.arena.create(Promised);
-            promised.* = .{ .post = f.contract.post, .scope = scope, .at = t.offset(t.source.tree.firstToken(node)) };
+            promised.* = .{ .post = f.contract.post, .scope = scope, .at = at };
             value.promised = promised;
         }
         return value;
@@ -9900,15 +10080,22 @@ pub const Translation = struct {
         const mutable = try t.mutablePlace(operand);
         const pointer = try t.pointerTo(child, mutable);
         const source = try collapsed(t.file.arena, t.text(operand));
+        const writes = if (ty) |to| to != .pointer or to.pointer.mutable else true;
         const value: Value = if (root) |index| value: {
             const whole = t.newVersion();
             try t.addresses.put(t.c.arena, whole, t.locals.items[index].name);
             const k = if (tree.nodeTag(operand) == .identifier) whole else t.newVersion();
             try t.addresses.put(t.c.arena, k, source);
-            address.* = .{ .local = index, .k = whole, .child = child, .mutable = if (ty) |to| to != .pointer or to.pointer.mutable else true };
+            address.* = .{ .local = .{ .index = index, .k = whole }, .child = child, .mutable = writes, .path = try t.pathTo(operand) };
             const p = try t.call(.addr, &.{ try t.refined(child), try t.c.int(k) });
             break :value .{ .operand = .{ .level = try t.bind(.let, .many, "_", p) }, .ty = pointer };
-        } else try t.anyValue(pointer, try std.fmt.allocPrint(t.file.arena, "&{s}", .{source}));
+        } else value: {
+            const path = try t.pathTo(operand);
+            if (path) |p| if (p.root != null) {
+                address.* = .{ .local = null, .child = child, .mutable = writes, .path = path };
+            };
+            break :value try t.anyValue(pointer, try std.fmt.allocPrint(t.file.arena, "&{s}", .{source}));
+        };
         return t.coerced(node, value, ty orelse return value, .plain);
     }
 
@@ -9972,10 +10159,11 @@ pub const Translation = struct {
     /// Notes that code may keep the address `a` of a local: a write to
     /// memory may now change it.
     fn escaped(t: *Translation, a: Address) Allocator.Error!void {
-        const local = &t.locals.items[a.local];
+        const l = a.local orelse return;
+        const local = &t.locals.items[l.index];
         if (!local.mutable) return;
-        if (local.address == null) local.address = a.k;
-        if (t.joining > 0) try t.escapes.append(t.c.arena, .{ .local = a.local, .name = local.name, .k = a.k });
+        if (local.address == null) local.address = l.k;
+        if (t.joining > 0) try t.escapes.append(t.c.arena, .{ .local = l.index, .name = local.name, .k = l.k });
     }
 
     /// The argument of the `@import` that zct cannot resolve, if `token`
@@ -10140,18 +10328,22 @@ pub const Translation = struct {
         var seen: std.ArrayList(Type) = .empty;
         var types: std.ArrayList(Type) = .empty;
         // What a pointer to a local points at is that local, not memory.
-        for (params, addressed) |ty, a| try t.writable(if (a) |address| address.child else ty, &seen, &types);
+        for (params, addressed) |ty, a| {
+            const local = if (a) |address| address.local != null else false;
+            try t.writable(if (local) a.?.child else ty, &seen, &types);
+        }
         for (types.items) |ty| try t.written(ty);
         for (addressed) |a| {
             const address = a orelse continue;
-            const local = &t.locals.items[address.local];
+            const l = address.local orelse continue;
+            const local = &t.locals.items[l.index];
             if (!local.mutable) continue;
             // A pointer that an earlier call kept may read what this one
             // writes.
-            if (address.mutable and local.address != null) try t.localWritten(address.local);
+            if (address.mutable and local.address != null) try t.localWritten(l.index);
             try t.escaped(address);
             if (!address.mutable) continue;
-            try t.forget(address.local, address.k);
+            try t.forget(l.index, l.k);
             if (t.joining > 0) t.writes += 1;
         }
     }
