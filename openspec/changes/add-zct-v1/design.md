@@ -438,6 +438,7 @@ What checking zct's own source and Zig's library asked for (Claude's calls, made
 - A function without a body has nothing to check, so `ensures` alone on it would be a promise that nobody checked. `//@ trusted` says that a person did.
 - C's integer types of the same width on every target with a 64-bit `usize` are read as integers: `c_short`, `c_int`, `c_longlong` and the unsigned ones. `c_long` is opaque.
 - `@divFloor` and `@mod` of signed integers by a positive literal use `floorDiv`, whose type bounds them. By anything else, and for `@divTrunc` and `@rem`, only the range of the type is known.
+- Changed in task 7.4: `@rem` and `@mod` of the minimum by -1 are an obligation too. The first version of the spec said that Zig makes them 0, which holds on the Mac's ARM processor. The tests on klap0-devuan stopped with an arithmetic exception there, in a debug build for x86-64.
 - A name stands for `std.debug.assert`, or for another part of the standard library, by any chain of up to 8 `const`s at the top of the file, `@import("std")` included.
 - Values in the core share their parts, so a value that 32 lines of Zig compute can be billions of parts long as a tree. Comparing, reading as a linear form and naming the shape of a value now happen once per shared part. A note prints a value of more than 64 parts down to 4 levels, with `...` for the rest.
 - A `switch` with 4 or more ranges tests each range once, as one condition. Two tests for each made the paths double per range.

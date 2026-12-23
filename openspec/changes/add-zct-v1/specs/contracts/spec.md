@@ -91,7 +91,7 @@ Each `+`, `-`, `*`, unary `-`, and compound assignment such as `+=` in checked c
 - **THEN** zct reports no obligation for it
 
 ### Requirement: Division and shift obligations
-`/`, `%`, `@divTrunc`, `@divFloor`, `@mod` and `@rem` SHALL create the obligation that the divisor is not 0, and `@divTrunc` and `@divFloor` on signed operands that the operation is not the minimum value divided by -1. `@rem` and `@mod` of the minimum by -1 are 0 in Zig and SHALL create no such obligation. `a << b` and `a >> b` SHALL create the obligation that `b` is less than the bit width of `a`'s type.
+`/`, `%`, `@divTrunc`, `@divFloor`, `@mod` and `@rem` SHALL create the obligation that the divisor is not 0, and on signed operands that the operation is not the minimum value divided by -1. That holds for `@rem` and `@mod` too: their result would be 0, but a debug build on x86-64 stops there. `a << b` and `a >> b` SHALL create the obligation that `b` is less than the bit width of `a`'s type.
 
 #### Scenario: Division by a parameter
 - **WHEN** a checked function divides by a parameter `d` that nothing bounds away from 0
@@ -103,7 +103,7 @@ Each `+`, `-`, `*`, unary `-`, and compound assignment such as `+=` in checked c
 
 #### Scenario: Signed remainder of the minimum
 - **WHEN** a checked function computes `@rem(a, b)` for `a: i32, b: i32` with only `b != 0` known
-- **THEN** zct reports no obligation for the minimum divided by -1
+- **THEN** zct reports that it cannot rule out `a == -2147483648` with `b == -1`
 
 ### Requirement: Cast obligations
 `@intCast(x)` SHALL create the obligation that `x` fits the target type.

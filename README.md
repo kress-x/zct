@@ -214,7 +214,7 @@ A passing run proves less than it seems in these cases:
 - zct does not see a read of `undefined` memory: such a value counts as any value of its type.
 - An operation on a value whose type zct cannot read, such as a field of an untagged union or arithmetic on a `c_long`, is assumed not to trap. The summary line counts these places as unchecked operations, and a note names each such type.
 - A leading `assert` that zct cannot state, such as one that calls a function zct does not check, is no condition that callers must prove. The summary line counts each call of such a function as an unchecked call, and a note names the function. The same holds for the asserts inside the standard library's functions.
-- zct assumes that `trusted` functions meet their contracts.
+- zct assumes that `trusted` functions meet their contracts, and that its contracts for standard library functions in [`src/std_table.zig`](src/std_table.zig) are right.
 - zct assumes that a function it does not check only borrows its arguments: it misses a double free when that function frees one. The summary line counts each such function that could free or keep a pointer as an ownership gap, and a note names it.
 - Of memory that a value reaches only through an element of a list, a slice or a map, zct does not know who owns it. Such memory is neither a leak nor a double free. The same holds for memory stored where zct has no name for the place.
 - Assigning a field behind a pointer, as in `self.buf = try gpa.alloc(u8, n);`, does not report what the field owned before as a leak.

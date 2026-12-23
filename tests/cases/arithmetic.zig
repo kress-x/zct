@@ -122,9 +122,16 @@ fn truncRatioSafe(a: i32, b: i32) i32 {
     return @divTrunc(a, b);
 }
 
-/// `@rem` and `@mod` of the minimum by -1 are 0.
+/// `@rem` and `@mod` of the minimum by -1 stop a debug build on x86-64, as
+/// the division would.
 fn signedRemainders(a: i32, b: i32) i32 {
+    // expect: 130:12: error: cannot prove a != -2147483648 or b != -1 (i32 overflow)
     if (b == 0) return 0;
+    return @rem(a, b) +% @mod(a, b);
+}
+
+fn signedRemaindersSafe(a: i32, b: i32) i32 {
+    if (b == 0 or b == -1) return 0;
     return @rem(a, b) +% @mod(a, b);
 }
 
@@ -135,8 +142,8 @@ fn clockHour(x: i32) u8 {
 
 /// `@rem` takes the sign of `x`.
 fn signedHour(x: i32) u8 {
-    // expect: 140:12: error: cannot prove @rem(x, 12) <= 255 (u8 cast)
-    // expect: 140:12: error: cannot prove @rem(x, 12) >= 0 (u8 cast)
+    // expect: 147:12: error: cannot prove @rem(x, 12) <= 255 (u8 cast)
+    // expect: 147:12: error: cannot prove @rem(x, 12) >= 0 (u8 cast)
     return @intCast(@rem(x, 12));
 }
 
@@ -146,7 +153,7 @@ fn unsignedBuiltins(a: u32, d: u32) u32 {
 }
 
 fn narrow(x: usize) u8 {
-    // expect: 150:12: error: cannot prove x <= 255 (u8 cast)
+    // expect: 157:12: error: cannot prove x <= 255 (u8 cast)
     return @intCast(x);
 }
 
@@ -156,7 +163,7 @@ fn narrowSmall(x: usize) u8 {
 }
 
 fn toUnsigned(x: i8) u8 {
-    // expect: 160:12: error: cannot prove x >= 0 (u8 cast)
+    // expect: 167:12: error: cannot prove x >= 0 (u8 cast)
     return @intCast(x);
 }
 
@@ -190,7 +197,8 @@ test "the checked functions run as plain Zig" {
     try std.testing.expectEqual(-4, floorRatio(-7, 2));
     try std.testing.expectEqual(-3, truncRatio(-7, 2));
     try std.testing.expectEqual(0, truncRatioSafe(-2147483648, -1));
-    try std.testing.expectEqual(0, signedRemainders(-2147483648, -1));
+    try std.testing.expectEqual(0, signedRemainders(7, -1));
+    try std.testing.expectEqual(0, signedRemaindersSafe(-2147483648, -1));
     try std.testing.expectEqual(11, clockHour(-1));
     try std.testing.expectEqual(1, signedHour(13));
     try std.testing.expectEqual(8, unsignedBuiltins(7, 2));
@@ -203,7 +211,7 @@ test "the checked functions run as plain Zig" {
 
 /// By a negative literal, zct knows only that `@mod` fits its type.
 fn negativeHour(x: i32) i32 {
-    // expect: 208:5: error: cannot prove h <= 0 (assert)
+    // expect: 216:5: error: cannot prove h <= 0 (assert)
     const h = @mod(x, -12);
     std.debug.assert(h <= 0);
     return h;

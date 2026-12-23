@@ -179,6 +179,8 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path(path),
                     .target = target,
                     .optimize = optimize,
+                    // A case declares C functions; macOS always has them.
+                    .link_libc = if (std.mem.eql(u8, entry.basename, "extern_functions.zig")) true else null,
                     .imports = &.{
                         .{ .name = "zct", .module = lib },
                         .{ .name = "readme", .module = readme },

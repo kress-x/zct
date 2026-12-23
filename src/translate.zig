@@ -9802,15 +9802,14 @@ pub const Translation = struct {
         const empty = try t.c.sumType(&.{});
         const zero = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(d.operand), try t.c.int(0) });
         try t.obligation(node, try t.c.pi(.many, "_", zero, empty), "{s} != 0", .{t.text(rhs)}, "division by zero");
-        // Zig defines `@rem` and `@mod` of the minimum by -1 as 0.
-        if (!remainder) {
-            const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
-            const both = try t.c.arena.dupe(core.Field, &.{
-                .{ .name = "x", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(x.operand), try t.c.int(int.min) }) },
-                .{ .name = "d", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(d.operand), try t.c.int(-1) }) },
-            });
-            try t.obligation(node, try t.c.pi(.many, "_", try t.c.recordType(both), empty), "{s} != {d} or {s} != -1", .{ t.text(lhs), int.min, t.text(rhs) }, kind);
-        }
+        // The remainder would be 0, but x86-64 computes it with the quotient,
+        // which does not fit, and a debug build stops there.
+        const kind = try std.fmt.allocPrint(t.file.arena, "{s} overflow", .{int.name});
+        const both = try t.c.arena.dupe(core.Field, &.{
+            .{ .name = "x", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(x.operand), try t.c.int(int.min) }) },
+            .{ .name = "d", .term = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(d.operand), try t.c.int(-1) }) },
+        });
+        try t.obligation(node, try t.c.pi(.many, "_", try t.c.recordType(both), empty), "{s} != {d} or {s} != -1", .{ t.text(lhs), int.min, t.text(rhs) }, kind);
         const floor = std.mem.eql(u8, name, "@divFloor") or std.mem.eql(u8, name, "@mod");
         if (floor and d.operand == .int and d.operand.int > 0) {
             const k = try t.quotient(.floorDiv, x.operand, d.operand, &.{try t.hole(node, "{s} > 0", .{t.text(rhs)}, "internal")});
