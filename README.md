@@ -274,6 +274,7 @@ What to write instead when zct cannot prove something true:
 - **In a long function**, past 200 statements counted once per path, zct merges the paths after an `if` or `switch`. Of a local that the paths assign, it then knows only the type. Move part of the function into another one, or assert what you need after the merge.
 - **Memory that one `if` frees and another does not**, as in `if (own) gpa.free(x);` under a flag, is an error either way: zct does not compare the conditions of two `if`s. Use an optional instead of the flag, as in `if (x) |buf| gpa.free(buf);`.
 - **`catch unreachable`** is always an error, since zct does not know when a callee fails. Errors have no identity: a `switch` on one takes every prong.
+- **A product of three variables**, such as `a * b * c`, is unproven unless a fact names two of them together: write `const ab = a * b;` and assert its bound first. zct does prove a claim about `a * b` from what it knows of `a` and of `b`, such as that `y * w + x` is below `w * h` when `x < w` and `y < h`.
 - **`xs.len + 1`** may overflow as far as zct knows, since a slice of zero-sized items can be that long. Write `i < xs.len` instead of `i + 1 < xs.len + 1`.
 - **`@divTrunc` and `@rem` of signed integers**, and `@divFloor` and `@mod` by anything but a positive literal, give any value of the type.
 - **A slice of a literal**, such as `"abc"`, has a known length, but its items are any bytes. A sentinel slice `[:0]const u8` counts as a plain slice, so `s[s.len]` is an error.
