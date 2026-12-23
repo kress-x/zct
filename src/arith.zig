@@ -87,19 +87,44 @@ pub const Error = Allocator.Error || error{
     GaveUp,
 };
 
+/// What a call of the procedure allocates until it returns: in the arena that
+/// the core keeps for that, or else in one of its own (design D1).
+/// Provisional name.
+const Scratch = struct {
+    kept: ?*std.heap.ArenaAllocator,
+    own: std.heap.ArenaAllocator,
+
+    /// Most proofs need far less, and the next one uses it again.
+    const max_kept = 8 << 20;
+
+    fn init(c: *Core, gpa: Allocator) Scratch {
+        return .{ .kept = c.scratch, .own = .init(gpa) };
+    }
+
+    fn allocator(s: *Scratch) Allocator {
+        return (s.kept orelse &s.own).allocator();
+    }
+
+    fn deinit(s: *Scratch) void {
+        if (s.kept) |arena| _ = arena.reset(.{ .retain_with_limit = max_kept });
+        s.own.deinit();
+    }
+};
+
 /// Whether `facts` prove `goal`, all of them well-typed types under `depth`
 /// binders.
-/// `gpa` holds the procedure's own data until it returns; what it returns
-/// is allocated from the core's arena.
+/// The procedure's own data is in `Core.scratch`, or from `gpa` without one,
+/// until it returns; what it returns is allocated from the core's arena.
 pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
     const outer = timing.enter(.arith);
     defer timing.leave(outer);
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+    var scratch: Scratch = .init(c, gpa);
+    defer scratch.deinit();
+    var p: Prover = .{ .c = c, .arena = scratch.allocator(), .depth = depth };
 
     const negated = try p.formula(goal, false);
     var graph = try p.connections(facts);
+    defer graph.unmark();
 
     // The negated goal comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
@@ -128,7 +153,8 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
 
     // A goal with no atoms, such as `Empty` on a path that must be
     // impossible, holds only when the facts contradict each other, and
-    // facts that share no atom cannot. Each group of facts connected
+    // facts that share no atom cannot. One that says nothing contradicts
+    // nothing, so it starts no group. Each group of facts connected
     // through their atoms is tried alone, after the negated goal alone.
     // Equal arguments may still bring in the facts of another group.
     var gave_up = false;
@@ -143,7 +169,7 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
             else => |other| return other,
         }
         for (tried, graph.taken) |*t, taken| t.* = t.* or taken;
-        while (seed < facts.len and tried[seed]) seed += 1;
+        while (seed < facts.len and (tried[seed] or vacuous(graph.facts[seed].formula))) seed += 1;
         if (seed == facts.len) break;
         graph.unmark();
         @memset(graph.taken, false);
@@ -164,9 +190,9 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
 pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value) Allocator.Error![]const *const Value {
     const outer = timing.enter(.arith);
     defer timing.leave(outer);
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+    var scratch: Scratch = .init(c, gpa);
+    defer scratch.deinit();
+    var p: Prover = .{ .c = c, .arena = scratch.allocator(), .depth = depth };
     const all = facts;
     const negated = p.formula(goal, false) catch |err| switch (err) {
         error.GaveUp => return all,
@@ -176,6 +202,7 @@ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const 
         error.GaveUp => return all,
         error.OutOfMemory => return error.OutOfMemory,
     };
+    defer graph.unmark();
     try graph.mark(negated);
     if (graph.related.items.len == 0) return all;
     try graph.markOperands();
@@ -197,13 +224,14 @@ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const 
 pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, claims: []const bool, floor: u32, limits: Limits) Allocator.Error!Unproven {
     const outer = timing.enter(.arith);
     defer timing.leave(outer);
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+    var scratch: Scratch = .init(c, gpa);
+    defer scratch.deinit();
+    var p: Prover = .{ .c = c, .arena = scratch.allocator(), .depth = depth };
     var graph = p.connections(facts) catch |err| switch (err) {
         error.GaveUp => return .{ .facts = facts[0..floor], .values = null },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    defer graph.unmark();
 
     // The denial comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
@@ -232,10 +260,9 @@ const Graph = struct {
     facts: []const *const Fact,
     /// The facts related to the goal.
     taken: []bool,
-    /// The atoms related to the goal, in the order they were met, and
-    /// whether each atom is one.
+    /// The atoms related to the goal, in the order they were met. The place
+    /// of each here is its entry in `Core.columns` until `unmark`.
     related: std.ArrayList(u32) = .empty,
-    marked: std.ArrayList(bool),
     /// How many of `related` have had their facts taken.
     followed: usize = 0,
     /// For each atom that had a number when the facts were read, the last
@@ -246,9 +273,9 @@ const Graph = struct {
     const Link = struct { fact: u32, next: ?u32 };
 
     fn markAtom(g: *Graph, atom: u32) Allocator.Error!void {
-        if (g.marked.items.len <= atom) try g.marked.appendNTimes(g.p.arena, false, g.p.c.atoms.items.len - g.marked.items.len);
-        if (g.marked.items[atom]) return;
-        g.marked.items[atom] = true;
+        const columns = try columnsOf(g.p.c);
+        if (columns[atom] != null) return;
+        columns[atom] = @intCast(g.related.items.len);
         try g.related.append(g.p.arena, atom);
     }
 
@@ -278,7 +305,7 @@ const Graph = struct {
     }
 
     fn unmark(g: *Graph) void {
-        for (g.related.items) |atom| g.marked.items[atom] = false;
+        for (g.related.items) |atom| g.p.c.columns.items[atom] = null;
         g.related.clearRetainingCapacity();
         g.followed = 0;
     }
@@ -309,6 +336,12 @@ const Graph = struct {
     }
 };
 
+/// `Core.columns` with an entry for each atom there is.
+fn columnsOf(c: *Core) Allocator.Error![]?u32 {
+    try c.columns.appendNTimes(c.arena, null, c.atoms.items.len - c.columns.items.len);
+    return c.columns.items;
+}
+
 /// What a fact says, and the atoms it mentions, each once.
 const Fact = struct { formula: Formula, atoms: []const u32 };
 
@@ -320,7 +353,8 @@ const Outcome = union(enum) {
     open: struct { values: ?[]const Assignment = null, model: ?Model = null },
 };
 
-/// A value for each atom with a column. Provisional name.
+/// A value for each atom with a column, while the graph that gave them out
+/// has marked no more. Provisional name.
 const Model = struct {
     column: []const ?u32,
     values: []const Number,
@@ -405,7 +439,7 @@ const Prover = struct {
         }
         const taken = try p.arena.alloc(bool, types.len);
         @memset(taken, false);
-        return .{ .p = p, .facts = facts, .taken = taken, .marked = .empty, .heads = heads, .links = links };
+        return .{ .p = p, .facts = facts, .taken = taken, .heads = heads, .links = links };
     }
 
     /// What type `ty` says, or its negation when `positive` is false.
@@ -424,7 +458,7 @@ const Prover = struct {
             .sum_type => |entries| return junction(try p.formulas(entries, positive), !positive),
             .record_type => |entries| return junction(try p.formulas(entries, positive), positive),
             .pi => |f| {
-                const codomain = try normalize.instantiate(p.c, f.codomain, try normalize.variable(p.c, p.depth));
+                const codomain = try normalize.instantiate(p.c, normalize.codomainOf(p.c, ty), try normalize.variable(p.c, p.depth));
                 if (codomain.* == .sum_type and codomain.sum_type.len == 0) return p.formula(f.domain, !positive);
             },
             else => {},
@@ -450,7 +484,7 @@ const Prover = struct {
     /// Adds `k` times the `Int` value `v` to `sum`.
     fn linear(p: *Prover, sum: *Linear, v: *const Value, k: Number) Error!void {
         if (v.* == .int) {
-            sum.constant = try add(sum.constant, try mul(k, v.int));
+            sum.constant = try add(sum.constant, try mul(k, v.int.*));
             return;
         }
         if (try p.form(v)) |f| {
@@ -512,7 +546,7 @@ const Prover = struct {
         const x = builtinArgs(a, .at, 6) orelse return null;
         const y = builtinArgs(b, .at, 6) orelse return null;
         if (slicing(x[1]) == null and slicing(y[1]) == null) return null;
-        if (!try check.convertible(p.c, p.depth, x[2], y[2])) return false;
+        if (!try p.equal(x[2], y[2])) return false;
         return try p.sameSpan(x[1], y[1], .{ x[3], y[3] });
     }
 
@@ -590,9 +624,7 @@ const Prover = struct {
     fn decide(p: *Prover, parts: []const Formula, related: []const u32, limits: Limits) Error!Outcome {
         // Constraints hold one column per related atom.
         const columns: u32 = @intCast(related.len);
-        const column = try p.arena.alloc(?u32, p.c.atoms.items.len);
-        @memset(column, null);
-        for (related, 0..) |atom, i| column[atom] = @intCast(i);
+        const column = try columnsOf(p.c);
         var search: Search = .{ .p = p, .column = column, .columns = columns, .limits = limits };
         var case: Case = .{};
         if (!try search.include(&case, .{ .all = parts })) return .refuted;
@@ -638,7 +670,7 @@ const Prover = struct {
         for ([_]bool{ true, false }) |both| for (graph.related.items) |a| {
             const like = p.c.alike.get(p.c.forms.items[a] orelse continue).?;
             for (like.items) |b| {
-                const near = b < graph.marked.items.len and graph.marked.items[b];
+                const near = b < p.c.columns.items.len and p.c.columns.items[b] != null;
                 if (near != both or near and (b >= a or model.of(a) == model.of(b))) continue;
                 // Only a fact not taken yet tells more about `a`.
                 if (!near and (b >= graph.heads.len or graph.heads[b] == null)) continue;
@@ -677,7 +709,7 @@ const Prover = struct {
     fn differ(p: *Prover, a: *const Value, b: *const Value, differences: *std.ArrayList(Linear), top: bool) Error!bool {
         if (!top) {
             if (try p.isInt(a) or try p.isInt(b)) return p.difference(differences, .{}, a, .{}, b);
-            if (try check.convertible(p.c, p.depth, a, b)) return true;
+            if (try p.equal(a, b)) return true;
         }
         if (a.* == .record and b.* == .record) return p.entriesDiffer(a.record, b.record, differences);
         if (a.* == .inject and b.* == .inject) return std.mem.eql(u8, a.inject.name, b.inject.name) and try p.differ(a.inject.payload, b.inject.payload, differences, false);
@@ -685,13 +717,13 @@ const Prover = struct {
         if (builtinArgs(a, .at, 6)) |x| if (builtinArgs(b, .at, 6)) |y| {
             const v: Span = try .of(p, x[1]);
             const w: Span = try .of(p, y[1]);
-            return try p.differ(v.base, w.base, differences, false) and try check.convertible(p.c, p.depth, x[2], y[2]) and
+            return try p.differ(v.base, w.base, differences, false) and try p.equal(x[2], y[2]) and
                 try p.difference(differences, v.start, x[3], w.start, y[3]);
         };
         // Two versions of memory are never compared: nothing tells that they
         // are the same.
         if (builtinArgs(a, .load, 3)) |x| if (builtinArgs(b, .load, 3)) |y| {
-            return try check.convertible(p.c, p.depth, x[2], y[2]) and try p.differ(x[1], y[1], differences, false);
+            return try p.equal(x[2], y[2]) and try p.differ(x[1], y[1], differences, false);
         };
         var skipped: usize = 0;
         switch (a.neutral.head) {
@@ -717,6 +749,13 @@ const Prover = struct {
         const y = b orelse return false;
         if (!try p.spinesDiffer(x.next, y.next, skipped -| 1, differences)) return false;
         return skipped > 0 or try p.differ(x.value, y.value, differences, false);
+    }
+
+    /// Whether `a` and `b` are convertible, by their shapes when those tell.
+    fn equal(p: *Prover, a: *const Value, b: *const Value) Allocator.Error!bool {
+        if (a == b) return true;
+        if (try shape(p.c, a) != try shape(p.c, b)) return false;
+        return check.convertible(p.c, p.depth, a, b);
     }
 
     fn entriesDiffer(p: *Prover, a: []const normalize.Entry, b: []const normalize.Entry, differences: *std.ArrayList(Linear)) Error!bool {
@@ -922,7 +961,7 @@ const Evaluation = struct {
     }
 
     fn term(e: *Evaluation, v: *const Value) Error!Number {
-        if (v.* == .int) return v.int;
+        if (v.* == .int) return v.int.*;
         if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
         if (builtinArgs(v, .mul, 2)) |a| return mul(try e.term(a[0]), try e.term(a[1]));
@@ -1011,8 +1050,8 @@ fn slicing(v: *const Value) ?[4]*const Value {
 /// The factors of `v`, if it is a product by a number.
 fn scaled(v: *const Value) ?struct { by: Number, of: *const Value } {
     const a = builtinArgs(v, .mul, 2) orelse return null;
-    if (a[0].* == .int) return .{ .by = a[0].int, .of = a[1] };
-    if (a[1].* == .int) return .{ .by = a[1].int, .of = a[0] };
+    if (a[0].* == .int) return .{ .by = a[0].int.*, .of = a[1] };
+    if (a[1].* == .int) return .{ .by = a[1].int.*, .of = a[0] };
     return null;
 }
 
@@ -1027,7 +1066,7 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 /// to write it has the same.
 fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
     switch (v.*) {
-        .int => |n| return literalShape(n),
+        .int => |n| return literalShape(n.*),
         .neutral, .inject, .record => {},
         // A definition and what it stands for are convertible, and only
         // types have names.
@@ -1127,7 +1166,7 @@ fn outlineOf(c: *Core, v: *const Value, top: bool) Allocator.Error!?u64 {
     if (builtinArgs(v, .load, 3)) |a| return builtinShape(.load, &.{ (try outlineOf(c, a[1], false)).?, try shape(c, a[2]) });
     if (builtinArgs(v, .atArray, 6)) |a| return builtinShape(.atArray, &.{(try outlineOf(c, a[2], false)).?});
     return switch (v.neutral.head) {
-        .level => |l| if (top and v.neutral.spine == null) null else (@as(u64, l) *% 31 +% check.spineLength(v.neutral.spine)) *% 0x9e3779b97f4a7c15,
+        .level => |l| if (top and v.neutral.spine == null) null else (@as(u64, l) *% 31 +% normalize.spineLength(v.neutral.spine)) *% 0x9e3779b97f4a7c15,
         .builtin => |b| builtinShape(b, &.{}),
         .field => |f| (try outlineOf(c, f.record, false)).? *% 31 +% std.hash.Wyhash.hash(0, f.name),
         .hole, .rec, .match => if (top) null else 0,
@@ -1160,6 +1199,19 @@ fn builtinArgs(v: *const Value, b: core.Builtin, comptime n: usize) ?[n]*const V
     return if (spine == null) out else null;
 }
 
+/// Whether `f` holds whatever its atoms are, so that it says nothing.
+fn vacuous(f: Formula) bool {
+    return switch (f) {
+        .leaf => false,
+        .all => |parts| for (parts) |part| {
+            if (!vacuous(part)) break false;
+        } else true,
+        .any => |parts| for (parts) |part| {
+            if (vacuous(part)) break true;
+        } else false,
+    };
+}
+
 /// Adds to `atoms` those that `f` mentions, each once.
 fn mentioned(arena: Allocator, atoms: *std.ArrayList(u32), f: Formula) Allocator.Error!void {
     switch (f) {
@@ -1176,7 +1228,12 @@ fn mentioned(arena: Allocator, atoms: *std.ArrayList(u32), f: Formula) Allocator
 /// solution.
 fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
     var g: u256 = 0;
-    for (row.coefs) |x| g = gcd(g, @abs(x));
+    for (row.coefs) |x| {
+        if (x == 0) continue;
+        g = gcd(g, @abs(x));
+        // Nothing divides more than 1 does.
+        if (g == 1) break;
+    }
     if (g == 0) return row.bound >= 0;
     var kept = row;
     if (g > 1) {
@@ -1207,6 +1264,17 @@ fn combine(arena: Allocator, up: Row, down: Row, j: usize) Error!Row {
 }
 
 fn gcd(a: u256, b: u256) u256 {
+    if (a == 1 or b == 1) return 1;
+    if (std.math.cast(u64, a)) |small_a| if (std.math.cast(u64, b)) |small_b| {
+        var x = small_a;
+        var y = small_b;
+        while (y != 0) {
+            const r = x % y;
+            x = y;
+            y = r;
+        }
+        return x;
+    };
     var x = a;
     var y = b;
     while (y != 0) {
@@ -1226,5 +1294,9 @@ fn sub(a: Number, b: Number) error{GaveUp}!Number {
 }
 
 fn mul(a: Number, b: Number) error{GaveUp}!Number {
+    // Most factors are 0, 1 or small, and 256 bits take many instructions.
+    if (a == 1) return b;
+    if (b == 1) return a;
+    if (std.math.cast(i64, a)) |x| if (std.math.cast(i64, b)) |y| return @as(i128, x) * y;
     return std.math.mul(Number, a, b) catch error.GaveUp;
 }

@@ -5,6 +5,7 @@ const zct = @import("zct");
 const core = zct.core;
 const Core = core.Core;
 const Term = core.Term;
+const Value = zct.normalize.Value;
 const expectSameFromNet = @import("normalize.zig").expectSameFromNet;
 
 /// Checks that `t` is accepted with the type printed as `expected`.
@@ -274,4 +275,59 @@ test "a type with a name of its own is itself and its definition, and no other n
     try expectRejected(&c, try c.ann(try c.lambda("n", p), try c.pi(.many, "n", node, twin)), error.TypeMismatch);
     try expectRejected(&c, try c.ann(try c.lambda("n", p), try c.pi(.many, "n", node, handle)), error.TypeMismatch);
     try expectRejected(&c, try c.ann(try c.lambda("h", try c.field(p, "next")), try c.pi(.many, "h", handle, pointer)), error.NoSuchField);
+}
+
+/// The types of the parameters of the built-in `b`, given `args`.
+fn domains(c: *Core, b: core.Builtin, args: []const *const Value) ![]const *const Value {
+    const out = try c.arena.alloc(*const Value, args.len);
+    var ty = try zct.normalize.eval(c, null, try zct.check.builtinType(c, b));
+    for (args, out) |arg, *domain| {
+        domain.* = ty.pi.domain;
+        ty = try zct.normalize.instantiate(c, zct.normalize.codomainOf(c, ty), arg);
+    }
+    return out;
+}
+
+fn call(c: *Core, b: core.Builtin, args: []const *const Value) !*const Value {
+    var v = try zct.normalize.constant(c, b);
+    for (args) |arg| v = try zct.normalize.apply(c, v, arg);
+    return v;
+}
+
+test "calls of a built-in are compared by the arguments that nothing else tells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: Core = .init(arena.allocator());
+    var found: usize = 0;
+    for (std.enums.values(core.Builtin)) |b| {
+        const implied = zct.check.implied(b);
+        if (implied.count == 0) continue;
+        found += 1;
+        errdefer std.debug.print("built-in {s}\n", .{@tagName(b)});
+        // It takes that many arguments in all.
+        var args: [16]*const Value = undefined;
+        for (&args, 0..) |*arg, i| arg.* = try zct.normalize.variable(&c, @intCast(i));
+        var ty = try zct.normalize.eval(&c, null, try zct.check.builtinType(&c, b));
+        var of: usize = 0;
+        while (ty.* == .pi) : (of += 1) ty = try zct.normalize.instantiate(&c, zct.normalize.codomainOf(&c, ty), args[of]);
+        try std.testing.expectEqual(of, implied.of);
+
+        const compared = of - zct.check.proofs(b).count;
+        const before = try domains(&c, b, args[0..of]);
+        for (0..of) |i| {
+            var other = args;
+            other[i] = try zct.normalize.variable(&c, 40);
+            const known = i < implied.count;
+            // Another argument makes another call, unless it is a proof or
+            // the type of a compared one tells it.
+            const same = try zct.check.convertible(&c, 50, try call(&c, b, args[0..of]), try call(&c, b, other[0..of]));
+            try std.testing.expectEqual(known or i >= compared, same);
+            if (!known) continue;
+            const after = try domains(&c, b, other[0..of]);
+            for (before[implied.count..compared], after[implied.count..compared]) |x, y| {
+                if (!try zct.check.convertible(&c, 50, x, y)) break;
+            } else return error.TestNotImplied;
+        }
+    }
+    try std.testing.expect(found > 0);
 }

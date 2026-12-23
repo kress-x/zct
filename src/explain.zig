@@ -150,7 +150,7 @@ const Printer = struct {
             .record_type => |entries| return p.junction(entries, positive, positive),
             .sum_type => |entries| return p.junction(entries, positive, !positive),
             .pi => |f| {
-                const codomain = try normalize.instantiate(p.c, f.codomain, try normalize.variable(p.c, p.depth));
+                const codomain = try normalize.instantiate(p.c, normalize.codomainOf(p.c, ty), try normalize.variable(p.c, p.depth));
                 if (codomain.* == .sum_type and codomain.sum_type.len == 0) return p.prop(f.domain, !positive);
             },
             else => {},
@@ -219,7 +219,7 @@ const Printer = struct {
     /// `a o b`, with a literal on the right, or whether it holds if both
     /// are literals.
     fn compare(p: *Printer, a: *const Value, o: Operator, b: *const Value) Allocator.Error!Prop {
-        if (a.* == .int and b.* == .int) return if (o.holds(a.int, b.int)) .{ .all = &.{} } else .{ .any = &.{} };
+        if (a.* == .int and b.* == .int) return if (o.holds(a.int.*, b.int.*)) .{ .all = &.{} } else .{ .any = &.{} };
         const left, const op, const right = if (a.* == .int and b.* != .int) .{ b, o.swapped(), a } else .{ a, o, b };
         var out: Writer.Allocating = .init(p.arena);
         const w = &out.writer;
@@ -258,7 +258,7 @@ const Printer = struct {
         p.depth_left -= 1;
         defer p.depth_left += 1;
         switch (v.*) {
-            .int => |n| return w.print("{d}", .{n}),
+            .int => |n| return w.print("{d}", .{n.*}),
             .inject => |i| return if (std.mem.eql(u8, i.name, "true") or std.mem.eql(u8, i.name, "false"))
                 w.writeAll(i.name)
             else
@@ -296,7 +296,7 @@ const Printer = struct {
                 }
                 if (memoryRead(v)) |m| return p.read(w, v, m);
                 if (args(v, .addr, 2)) |a| {
-                    const name = if (a[1].* == .int) p.names.addresses.get(a[1].int) else null;
+                    const name = if (a[1].* == .int) p.names.addresses.get(a[1].int.*) else null;
                     return w.print("&{s}", .{name orelse "?"});
                 }
                 if (args(v, .atArray, 6)) |a| return p.index(w, a[2], a[3]);
@@ -355,7 +355,7 @@ const Printer = struct {
         }
         if (args(v, .at, 6)) |a| return p.index(w, a[1], a[3]);
         const a = args(v, .load, 3).?;
-        if (args(a[1], .addr, 2)) |r| if (r[1].* == .int) if (p.names.addresses.get(r[1].int)) |name|
+        if (args(a[1], .addr, 2)) |r| if (r[1].* == .int) if (p.names.addresses.get(r[1].int.*)) |name|
             return w.writeAll(name);
         try p.expr(w, a[1], .primary);
         return w.writeAll(".*");
@@ -364,7 +364,7 @@ const Printer = struct {
     /// The version that the memory `m` is or comes after, if known.
     fn stamp(p: *const Printer, m: *const Value) ?Number {
         switch (m.*) {
-            .int => |n| return n,
+            .int => |n| return n.*,
             .neutral => |n| switch (n.head) {
                 .level => |level| return if (n.spine == null and level < p.names.stamps.len) p.names.stamps[level] else null,
                 else => return null,
@@ -428,7 +428,7 @@ const Printer = struct {
         const values = try p.arguments(spine);
         if (values.len <= 3) return false;
         const k = (args(values[1], .addr, 2) orelse return false)[1];
-        const f = (if (k.* == .int) p.names.functions.get(k.int) else null) orelse return false;
+        const f = (if (k.* == .int) p.names.functions.get(k.int.*) else null) orelse return false;
         const first = 3 + f.leading;
         var params = values[@min(first, values.len)..@min(first + f.params, values.len)];
         // A method's call starts with its receiver, which Zig may pass by

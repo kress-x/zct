@@ -1,0 +1,23 @@
+evaluated not cleared -> killed: a case file or a crash
+nodes not cleared -> SURVIVED
+cache ignores env -> killed: builtins.test.a prong sees any other payload as unknown; builtins.test.a subset value needs a proof of its property; test.a switch with a dependent motive proves a fact about each variant; ns.test.an equality rewrites a type, and refl proves only equal values; ls of a bu
+mul wraps at 64 -> killed: est.coefficients are exact at the limits of 64 bits and just past them
+mul cast truncates -> killed: arith.test.the procedure gives up when a number outgrows `Number`
+gcd truncates a -> killed: a case file or a crash
+gcd truncates b -> killed: ommon factor of up to 64 bits, and of more, leaves no integer solution; arith.test.the procedure gives up when a number outgrows `Number`
+implied never -> killed: a case file or a crash
+implied too early -> killed: ls of a built-in are compared by the arguments that nothing else tells
+columns not unmarked -> killed: a case file or a crash
+leaf ints collide -> killed: hat is not a whole number is rounded toward the values the facts allow; ommon factor of up to 64 bits, and of more, leaves no integer solution; h.test.a fact is split only where the values found without it break it; al left open with no integer values for the facts comes
+take too many args -> killed: a case file or a crash
+small int off -> killed: arith.test.a < b is read as a + 1 <= b; hat is not a whole number is rounded toward the values the facts allow; ommon factor of up to 64 bits, and of more, leaves no integer solution; al left open with no integer values for the facts comes without values; f two non-literals
+implied .len +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied .fst, .snd, .value, .proof +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied .load +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied .at +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied .slice +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied .atArray +1 -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied addr -> killed: ls of a built-in are compared by the arguments that nothing else tells
+implied cons -> killed: ls of a built-in are compared by the arguments that nothing else tells
+vacuous any part of all -> killed: arith, facts that contradict each other are found among facts that say nothing
+vacuous all of any -> killed: arith, facts that contradict each other are found among facts that say nothing

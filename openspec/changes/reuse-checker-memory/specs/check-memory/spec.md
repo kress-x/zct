@@ -24,7 +24,7 @@ On klap1-mac, the same run SHALL take at most 85% of the instructions that zct t
 The messages, their order, the summary line, the laws digest and the exit status of a run SHALL NOT depend on which results zct kept from earlier work in the same run.
 
 #### Scenario: Same files before and after
-- **WHEN** zct at commit `7ef2fdc` and zct after this change check the same files
+- **WHEN** zct at commit `84b9a84`, the last one before this change, and zct after it check the same files
 - **THEN** both print the same bytes and exit with the same status
 
 #### Scenario: One file alone and among others

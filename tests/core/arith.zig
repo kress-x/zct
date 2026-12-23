@@ -36,7 +36,7 @@ fn proveIn(c: *Core, gpa: std.mem.Allocator, source: []const u8, limits: Limits)
     var depth: u32 = 0;
     while (ty.* == .pi) : (depth += 1) {
         try facts.append(c.arena, ty.pi.domain);
-        ty = try zct.normalize.instantiate(c, ty.pi.codomain, try zct.normalize.variable(c, depth));
+        ty = try zct.normalize.instantiate(c, zct.normalize.codomainOf(c, ty), try zct.normalize.variable(c, depth));
     }
     return zct.arith.prove(c, gpa, depth, facts.items, ty, limits);
 }
@@ -158,6 +158,44 @@ test "two functions in memory give two results" {
     try expectProven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, p, m)(j))");
     try expectUnproven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, q, m)(j))");
     try expectUnproven(two ++ "Eq(Int, load(Int -> Int, p, m)(i), load(Int -> Int, q, m)(i))");
+}
+
+test "facts that contradict each other are found among facts that say nothing" {
+    try expectProven("(i: Int) -> (p: Bool) -> (q: Bool) -> Eq(Bool, p, q) -> lt(i, 0) -> Eq(Bool, q, p) -> lt(0, i) -> Empty");
+    try expectProven("(p: Bool) -> (i: Int) -> struct { nothing: Eq(Bool, p, p), low: lt(i, 0), high: lt(0, i) } -> Empty");
+    try expectProven("(p: Bool) -> (i: Int) -> Eq(Bool, p, p) -> union(enum) { a: lt(i, i), b: Empty } -> Empty");
+    try expectProven("(p: Bool) -> Eq(Bool, p, p) -> Empty -> Empty");
+    try expectUnproven("(i: Int) -> (p: Bool) -> union(enum) { a: Eq(Bool, p, p), b: lt(i, i) } -> Empty");
+}
+
+test "coefficients are exact at the limits of 64 bits and just past them" {
+    // Each fact and goal is `x >= 1` times the coefficient.
+    for ([_][]const u8{ "9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615", "18446744073709551616", "18446744073709551617" }) |n| {
+        var buffer: [512]u8 = undefined;
+        inline for (.{ "", "-" }) |sign| {
+            try expectProven(try std.fmt.bufPrint(&buffer, "(x: Int) -> (y: Int) -> le(1, x) -> le(mul({s}{s}, x), y) -> le(y, mul({s}{s}, x)) -> Eq(Int, y, mul({s}{s}, x))", .{ sign, n, sign, n, sign, n }));
+            try expectUnproven(try std.fmt.bufPrint(&buffer, "(x: Int) -> (y: Int) -> le(1, x) -> le(mul({s}{s}, x), y) -> le(add(mul({s}{s}, x), 1), y)", .{ sign, n, sign, n }));
+        }
+        // Two eliminations multiply the coefficients.
+        try expectProven(try std.fmt.bufPrint(&buffer, "(x: Int) -> (y: Int) -> (z: Int) -> le(mul({s}, x), y) -> le(mul({s}, y), z) -> le(mul({s}, mul({s}, x)), z)", .{ n, n, n, n }));
+    }
+}
+
+test "a common factor of up to 64 bits, and of more, leaves no integer solution" {
+    // k * x + k * y = c, where k does not divide c.
+    for ([_][2][]const u8{
+        .{ "9223372036854775808", "9223372036854775809" },
+        .{ "18446744073709551615", "18446744073709551616" },
+        .{ "18446744073709551616", "18446744073709551617" },
+        .{ "36893488147419103232", "18446744073709551616" },
+    }) |k| {
+        var buffer: [512]u8 = undefined;
+        try expectProven(try std.fmt.bufPrint(&buffer, "(x: Int) -> (y: Int) -> Eq(Int, add(mul({s}, x), mul({s}, y)), {s}) -> Empty", .{ k[0], k[0], k[1] }));
+        try expectUnproven(try std.fmt.bufPrint(&buffer, "(x: Int) -> (y: Int) -> Eq(Int, add(mul({s}, x), mul({s}, y)), {s}) -> Empty", .{ k[0], k[0], k[0] }));
+    }
+    // One coefficient of more than 64 bits, and one of fewer.
+    try expectProven("(x: Int) -> (y: Int) -> Eq(Int, add(mul(18446744073709551616, x), mul(6, y)), 7) -> Empty");
+    try expectUnproven("(x: Int) -> (y: Int) -> Eq(Int, add(mul(18446744073709551616, x), mul(7, y)), 1) -> Empty");
 }
 
 test "an equality at a type other than Int tells nothing" {

@@ -203,7 +203,7 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
     defer timing.leave(outer);
     switch (c.get(t)) {
         .sort => |s| return switch (s) {
-            .type0 => make(c, .{ .sort = .type1 }),
+            .type0 => normalize.sortValue(.type1),
             .type1 => error.Type1HasNoType,
         },
         .variable => |i| {
@@ -221,14 +221,14 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             const inner = try ctx.assume(c, try eval(c, ctx.env, n.domain));
             const codomain_sort = try sortOf(c, inner, n.codomain);
             const larger: core.Sort = if (domain_sort == .type1 or codomain_sort == .type1) .type1 else .type0;
-            return make(c, .{ .sort = larger });
+            return normalize.sortValue(larger);
         },
         .app => |n| {
             const func_ty = try infer(c, ctx, n.func);
             if (func_ty.* != .pi) return error.NotAFunction;
             const pi = func_ty.pi;
-            try check(c, ctx.scaled(pi.multiplicity), n.arg, pi.domain);
-            return instantiate(c, pi.codomain, try eval(c, ctx.env, n.arg));
+            try check(c, ctx.scaled(c.get(pi.term).pi.multiplicity), n.arg, pi.domain);
+            return instantiate(c, normalize.codomainOf(c, func_ty), try eval(c, ctx.env, n.arg));
         },
         .let => |n| {
             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
@@ -257,8 +257,8 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             try check(c, try ctx.scaled(.many).assume(c, ty), n.body, ty);
             return ty;
         },
-        .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
-        .named => return make(c, .{ .sort = .type0 }),
+        .int => return normalize.constant(c, .Int),
+        .named => return normalize.sortValue(.type0),
         .builtin => |b| return eval(c, null, try builtinType(c, b)),
         // A record or sum type lives in the largest sort of its members.
         .record_type, .sum_type => |fields| {
@@ -266,7 +266,7 @@ pub fn infer(c: *Core, ctx: Context, t: Term) Error!*const Value {
             for (fields) |f| {
                 if (try sortOf(c, ctx, f.term) == .type1) larger = .type1;
             }
-            return make(c, .{ .sort = larger });
+            return normalize.sortValue(larger);
         },
         .field => |n| {
             const ty = try expose(c, try infer(c, ctx.scaled(.many), n.record));
@@ -401,9 +401,9 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             if (ty.* != .pi) return error.TypeMismatch;
             const pi = ty.pi;
             const inner = try ctx.assume(c, pi.domain);
-            const codomain = try instantiate(c, pi.codomain, try variable(c, ctx.depth));
+            const codomain = try instantiate(c, normalize.codomainOf(c, ty), try variable(c, ctx.depth));
             try check(c, inner, n.body, codomain);
-            return release(c, ctx, pi.multiplicity);
+            return release(c, ctx, c.get(pi.term).pi.multiplicity);
         },
         .let => |n| {
             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
@@ -494,17 +494,17 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             return definition.* != .named and try convertible(c, depth, definition, b);
         },
         .sort => |s| return b.* == .sort and b.sort == s,
-        .int => |n| return if (b.* == .int) b.int == n else try arith.sameSums(c, depth, a, b) orelse false,
+        .int => |n| return if (b.* == .int) b.int.* == n.* else try arith.sameSums(c, depth, a, b) orelse false,
         .pi => |p| {
-            if (b.* != .pi or b.pi.multiplicity != p.multiplicity) return false;
+            if (b.* != .pi or c.get(b.pi.term).pi.multiplicity != c.get(p.term).pi.multiplicity) return false;
             if (!try convertible(c, depth, p.domain, b.pi.domain)) return false;
             const v = try variable(c, depth);
-            return convertible(c, depth + 1, try instantiate(c, p.codomain, v), try instantiate(c, b.pi.codomain, v));
+            return convertible(c, depth + 1, try instantiate(c, normalize.codomainOf(c, a), v), try instantiate(c, normalize.codomainOf(c, b), v));
         },
         .lambda => |l| {
             if (b.* != .lambda) return false;
             const v = try variable(c, depth);
-            return convertible(c, depth + 1, try instantiate(c, l.body, v), try instantiate(c, b.lambda.body, v));
+            return convertible(c, depth + 1, try instantiate(c, normalize.bodyOf(c, l), v), try instantiate(c, normalize.bodyOf(c, b.lambda), v));
         },
         // The checker rejects recursive definitions for now, so these only
         // match the very same closure.
@@ -520,11 +520,11 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             const same_head = switch (n.head) {
                 .level => |l| b.neutral.head == .level and b.neutral.head.level == l,
                 .hole => |h| b.neutral.head == .hole and b.neutral.head.hole == h,
-                .rec => |r| b.neutral.head == .rec and sameClosure(r, b.neutral.head.rec),
+                .rec => |r| b.neutral.head == .rec and sameClosure(r.*, b.neutral.head.rec.*),
                 .builtin => |x| b.neutral.head == .builtin and untagged(b.neutral.head.builtin) == untagged(x),
                 .field => |f| b.neutral.head == .field and std.mem.eql(u8, f.name, b.neutral.head.field.name) and
                     try convertible(c, depth, f.record, b.neutral.head.field.record),
-                .match => |m| b.neutral.head == .match and try sameMatch(c, depth, m, b.neutral.head.match),
+                .match => |m| b.neutral.head == .match and try sameMatch(c, depth, m.*, b.neutral.head.match.*),
             };
             if (!same_head) return false;
             var x = n.spine;
@@ -534,20 +534,44 @@ pub fn convertible(c: *Core, depth: u32, a: *const Value, b: *const Value) Alloc
             // spine lists the last argument first.
             if (n.head == .builtin) {
                 const p = proofs(n.head.builtin);
-                if (p.count > 0 and spineLength(x) == p.of and spineLength(y) == p.of) for (0..p.count) |_| {
+                if (p.count > 0 and normalize.spineLength(x) == p.of and normalize.spineLength(y) == p.of) for (0..p.count) |_| {
                     x = x.?.next;
                     y = y.?.next;
                 };
             }
+            // The first arguments of some built-ins follow from the others.
+            var left: usize = std.math.maxInt(usize);
+            if (n.head == .builtin) {
+                const i = implied(n.head.builtin);
+                if (i.count > 0 and normalize.spineLength(n.spine) == i.of and normalize.spineLength(b.neutral.spine) == i.of) left = normalize.spineLength(x) - i.count;
+            }
             while (x != null and y != null) : ({
                 x = x.?.next;
                 y = y.?.next;
+                left -= 1;
             }) {
+                if (left == 0) return true;
                 if (!try convertible(c, depth, x.?.value, y.?.value)) return false;
             }
             return x == null and y == null;
         },
     }
+}
+
+/// How many of the first arguments of the built-in `b` follow from the type
+/// of a later one, so that well-typed calls with the same later arguments
+/// have the same first ones, and how many arguments it takes in all, as Kind
+/// erases them (design D7). Provisional name.
+pub fn implied(b: core.Builtin) struct { count: usize, of: usize } {
+    return switch (b) {
+        .len => .{ .count = 1, .of = 2 },
+        .fst, .snd, .value, .proof => .{ .count = 2, .of = 3 },
+        .load => .{ .count = 1, .of = 3 },
+        .at => .{ .count = 1, .of = 6 },
+        .slice => .{ .count = 1, .of = 7 },
+        .atArray => .{ .count = 2, .of = 6 },
+        else => .{ .count = 0, .of = 0 },
+    };
 }
 
 /// How many of the arguments of the built-in `b` are proofs, which come
@@ -560,13 +584,6 @@ pub fn proofs(b: core.Builtin) struct { count: usize, of: usize } {
         .floorDiv => .{ .count = 1, .of = 3 },
         else => .{ .count = 0, .of = 0 },
     };
-}
-
-pub fn spineLength(spine: normalize.Spine) usize {
-    var n: usize = 0;
-    var s = spine;
-    while (s) |cell| : (s = cell.next) n += 1;
-    return n;
 }
 
 /// Whether two lists of entries have the same names, in order, with

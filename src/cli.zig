@@ -501,6 +501,65 @@ fn expectFiles(sources: []const [2][]const u8, expected: Status, args: []const [
     try testing.expectEqual(expected, status);
 }
 
+/// What zct prints before the summary for `sources`, checked in their order.
+fn messagesOf(arena: Allocator, sources: []const [2][:0]const u8) ![]const u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var args: std.ArrayList([:0]const u8) = .empty;
+    try args.append(arena, "check");
+    for (sources) |s| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = s[0], .data = s[1] });
+        try args.append(arena, s[0]);
+    }
+    var stdout: Io.Writer.Allocating = .init(arena);
+    var stderr: Io.Writer.Allocating = .init(arena);
+    _ = try run(testing.allocator, testing.io, tmp.dir, args.items, &stdout.writer, &stderr.writer);
+    return stderr.written()[0..std.mem.lastIndexOf(u8, stderr.written(), "zct: ").?];
+}
+
+fn repeated(arena: Allocator, text: []const u8, n: usize) ![]const u8 {
+    const out = try arena.alloc([]const u8, n);
+    @memset(out, text);
+    return std.mem.concat(arena, u8, out);
+}
+
+test "a function's messages are the same alone and after larger functions and files" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const small =
+        \\//@ check
+        \\fn get(xs: []const u8, i: usize) u8 {
+        \\    return xs[i];
+        \\}
+        \\//@ check
+        \\fn next(n: u32) u32 {
+        \\    if (n > 7) return n;
+        \\    return n + 1;
+        \\}
+        \\//@ check
+        \\fn sum(a: u8, b: u8) u8 {
+        \\    if (a > 100) return 0;
+        \\    return a + b;
+        \\}
+        \\
+    ;
+    // These have no error.
+    const large = try std.mem.concatWithSentinel(arena.allocator(), u8, &.{
+        "//@ check\nfn large(xs: []u8, n: u32) u32 {\n    var x = n;\n",
+        try repeated(arena.allocator(), "    if (x < xs.len) xs[x] = 1;\n    x = x / 3 +% n;\n", 20),
+        "    return x;\n}\n//@ check\nfn other(n: u8) u32 {\n    var x: u32 = n;\n",
+        try repeated(arena.allocator(), "    x = @min(x + 1, 300);\n", 20),
+        "    return x;\n}\n",
+    }, 0);
+    const above = try repeated(arena.allocator(), "\n", std.mem.count(u8, large, "\n"));
+
+    const alone = try messagesOf(arena.allocator(), &.{.{ "small.zig", small }});
+    try testing.expectEqual(2, std.mem.count(u8, alone, ": error: "));
+    try testing.expectEqualStrings(alone, try messagesOf(arena.allocator(), &.{ .{ "large.zig", large }, .{ "small.zig", small } }));
+    const lower = try messagesOf(arena.allocator(), &.{.{ "small.zig", try std.mem.concatWithSentinel(arena.allocator(), u8, &.{ above, small }, 0) }});
+    try testing.expectEqualStrings(lower, try messagesOf(arena.allocator(), &.{.{ "small.zig", try std.mem.concatWithSentinel(arena.allocator(), u8, &.{ large, small }, 0) }}));
+}
+
 /// A file with a checked function whose precondition is `a < 10`, and an
 /// unchecked one.
 const util_zig: [2][]const u8 = .{

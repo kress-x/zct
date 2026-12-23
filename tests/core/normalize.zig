@@ -58,6 +58,19 @@ test "substituting under a binder does not capture its variable" {
     try expectNormal(&c, try c.lambda("y", try c.app(konst, try c.variable(0))), "|y| |y'| y");
 }
 
+test "one term has a value for each environment, back to an earlier one too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: core.Core = .init(arena.allocator());
+    const next = try zct.syntax.parse(&c, "|x| add(x, 1)");
+    const f = try zct.normalize.eval(&c, null, next);
+    for ([_]core.Number{ 1, 5, 1 }) |n| {
+        const x = try zct.normalize.eval(&c, null, try c.int(n));
+        const y = try zct.normalize.apply(&c, f, x);
+        try std.testing.expectEqual(n + 1, y.int.*);
+    }
+}
+
 test "a let is replaced by its value, and annotations are dropped" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

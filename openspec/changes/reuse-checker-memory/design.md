@@ -23,6 +23,8 @@ What the unchanged zct does there:
 - An interaction-net runtime. HVM1 and HVM2 were measured on zct's terms and lost to this evaluator.
 - Faster translation and ownership checks. They are now the largest parts, and no HVM trick applies to them.
 
+The prototype was measured against `7ef2fdc`. While its code was cleaned up, comparing the two on small test programs showed a soundness bug in v1, fixed in `84b9a84` (task 9.1 of `add-zct-v1`). That fix changes output on purpose, so the output of this change is compared with `84b9a84`, and its memory and work still with `7ef2fdc`.
+
 ## Decisions
 
 The prototype took these steps one after the other. Each printed the same bytes as before.
@@ -40,6 +42,16 @@ The prototype took these steps one after the other. Each printed the same bytes 
 | D8 small numbers | 55.9 G | 1.02 GB |
 
 Together: 18% fewer instructions, and a median processor time of about 4.3 s instead of 5.8 s over 10 runs of each in turn on a busy machine. The benchmark stays far below its budget; it is too short to show a difference on that machine. All choices are Claude's call.
+
+The finished code, five runs of each in turn on 2026-12-23, medians, on the same source:
+
+| Version | Instructions | Peak memory | Processor time, busy machine |
+|---|---|---|---|
+| `7ef2fdc` | 68.0 G | 6.65 GB | 4.27 s |
+| `84b9a84`, the bug fix alone | 68.2 G | 6.38 GB | 4.84 s |
+| This change | 55.8 G | 1.05 GB | 3.84 s |
+
+That is 82% of the instructions and 16% of the memory. Its output is that of `84b9a84`, byte for byte and with the same exit status, in 231 runs: zct's own source, 18 library files together and one by one, and `check` and `laws` on each file of `tests/cases/`, `examples/` and `bench/`.
 
 ### D1. The prover's memory ends with the proof
 
@@ -67,9 +79,11 @@ The arrays with an entry for each term use the general allocator, and the next f
 
 ### D7. Implied arguments are not compared
 
-In `value(A, P, s)`, the type of `s` fixes `A` and `P`, so two calls with the same `s` are the same value. `convertible` then skips the first arguments of `len`, `fst`, `snd`, `value`, `proof`, `load`, `at`, `slice` and `atArray`. This is what Kind does with erased arguments. The arithmetic procedure may only skip them when the later arguments are exactly the same. When it also skipped them for arguments that may be equal, it related lengths of slices of different types, and counterexamples got worse.
+In `value(A, P, s)`, the type of `s` fixes `A` and `P`, so two calls with the same `s` are the same value. `convertible` then skips the first arguments of `len`, `fst`, `snd`, `value`, `proof`, `load`, `at`, `slice` and `atArray`. This is what Kind does with erased arguments.
 
-That this is sound rests on both calls being well typed, which the checker makes sure of before it compares ⚠️. Task 2.4 tests it for each built-in.
+The arithmetic procedure compares calls in its own way, from the first argument on, and skips nothing. The prototype skipped there too. When it did so for later arguments that only may be equal, it related lengths of slices of different types, and counterexamples got worse.
+
+This is sound because both calls are well typed, which the checker makes sure of before it compares, and because the compared argument has the type `Slice`, `Ptr`, `Array`, `Pair` or a subset. A value of one of those is stuck, and then its head and arguments fix its type, or it is built by `slice`, `addr`, `pair` or `refine`, which are compared with their own type arguments. A variant or a record, which names no type, never has one of these types. The test for each built-in checks that its type indeed names the skipped argument in the type of a compared one.
 
 ### D8. Small numbers take a short path
 

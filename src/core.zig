@@ -191,6 +191,30 @@ pub const Node = union(enum) {
     match: struct { multiplicity: Multiplicity, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch },
 };
 
+/// The one term of each leaf that is met often: every sort and built-in, and
+/// the first variables and natural numbers. Provisional name.
+const Leaves = struct {
+    sorts: std.EnumArray(Sort, ?Term) = .initFill(null),
+    builtins: std.EnumArray(Builtin, ?Term) = .initFill(null),
+    variables: [4096]?Term = @splat(null),
+    ints: [257]?Term = @splat(null),
+
+    /// Where the term of `node` is or goes, if it is such a leaf.
+    fn place(l: *Leaves, node: Node) ?*?Term {
+        return switch (node) {
+            .sort => |s| l.sorts.getPtr(s),
+            .builtin => |b| l.builtins.getPtr(b),
+            .variable => |i| if (i < l.variables.len) &l.variables[i] else null,
+            .int => |n| if (n >= 0 and n < l.ints.len) &l.ints[@intCast(n)] else null,
+            else => null,
+        };
+    }
+};
+
+/// The last value of a term, and the environment it was evaluated in. The
+/// value is null before the first. Provisional name.
+pub const Evaluated = struct { env: ?*const anyopaque = null, value: ?*const anyopaque = null };
+
 pub const Core = struct {
     /// Allocates the nodes; names are kept as given, not copied.
     arena: Allocator,
@@ -230,6 +254,22 @@ pub const Core = struct {
     facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
     /// Only for `zig build compare`.
     recorded: recording.Known = if (recording.enabled) .empty else {},
+    /// The place of each atom among those related to the goal at hand, which
+    /// is its column in the constraints, or null (design D2).
+    columns: std.ArrayList(?u32) = .empty,
+    /// What each term evaluated to last, where that takes work: the same
+    /// environment gives the same value again (design D3).
+    evaluated: std.ArrayList(Evaluated) = .empty,
+    /// The one value of each built-in without a definition, and of the
+    /// variable at each level. Provisional names.
+    constants: std.EnumArray(Builtin, ?*const anyopaque) = .initFill(null),
+    levels: std.ArrayList(*const anyopaque) = .empty,
+    leaves: Leaves = .{},
+    /// Allocates `nodes` and `evaluated`, whose old places an arena would
+    /// keep each time they outgrow them (design D6). The arena if null.
+    lists: ?Allocator = null,
+    /// Holds what the arithmetic procedure allocates until it returns.
+    scratch: ?*std.heap.ArenaAllocator = null,
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };
@@ -240,8 +280,11 @@ pub const Core = struct {
     }
 
     pub fn add(c: *Core, node: Node) Allocator.Error!Term {
+        const leaf = c.leaves.place(node);
+        if (leaf) |place| if (place.*) |t| return t;
         const t: Term = @fromBackingInt(@intCast(c.nodes.items.len));
-        try c.nodes.append(c.arena, node);
+        try c.nodes.append(c.lists orelse c.arena, node);
+        if (leaf) |place| place.* = t;
         return t;
     }
 

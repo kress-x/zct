@@ -214,17 +214,67 @@ pub fn containersOf(arena: Allocator, tree: Ast) Allocator.Error![]const Contain
 /// it resolves to, if zct has it. Provisional name.
 pub const Import = totality.Import;
 
+/// Memory that the checks of a file's functions use one after another, so
+/// that each writes where the one before did instead of in new pages (design
+/// D5 and D6). Provisional name.
+const Warm = struct {
+    gpa: Allocator,
+    function: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    nodes: std.ArrayList(core.Node) = .empty,
+    evaluated: std.ArrayList(core.Evaluated) = .empty,
+
+    /// How much of the function's arena the next one gets.
+    const max_kept = 256 << 20;
+
+    fn init(gpa: Allocator) Warm {
+        return .{ .gpa = gpa, .function = .init(gpa), .scratch = .init(gpa) };
+    }
+
+    fn deinit(w: *Warm) void {
+        w.function.deinit();
+        w.scratch.deinit();
+        w.nodes.deinit(w.gpa);
+        w.evaluated.deinit(w.gpa);
+    }
+
+    /// An empty core in this memory, for one function until `take`.
+    fn lend(w: *Warm) Core {
+        var c: Core = .init(w.function.allocator());
+        c.scratch = &w.scratch;
+        c.lists = w.gpa;
+        c.nodes = w.nodes;
+        c.evaluated = w.evaluated;
+        w.nodes = .empty;
+        w.evaluated = .empty;
+        return c;
+    }
+
+    /// Takes the memory of `c` back. What `c` holds is no longer valid: its
+    /// values would be wrong for the terms of the next function.
+    fn take(w: *Warm, c: *Core) void {
+        w.nodes = c.nodes;
+        w.nodes.clearRetainingCapacity();
+        w.evaluated = c.evaluated;
+        w.evaluated.clearRetainingCapacity();
+        _ = w.function.reset(.{ .retain_with_limit = max_kept });
+    }
+};
+
 /// Checks the functions of the unit `index` of `units` that its annotation
 /// blocks select, and appends to `messages` an error for each claim zct
 /// cannot prove and each construct it cannot translate. A call through an
 /// `@import` of another unit takes the callee's signature and contract
-/// from that unit. `gpa` backs an arena for each function, freed when its
-/// check ends; the messages are allocated from `arena`.
+/// from that unit. `gpa` backs what the functions need, which is freed at
+/// the end; the messages are allocated from `arena`.
 pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!void {
     var file_arena = std.heap.ArenaAllocator.init(gpa);
     defer file_arena.deinit();
     const classification = &(try units.classify())[index];
-    const file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
+    var warm: Warm = .init(gpa);
+    defer warm.deinit();
+    var file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
+    file.warm = &warm;
     const instances = file.instances;
     const notes = summary.notes.items.len;
     for (classification.endless) |call| try file.unmeasured(call.offset, call.unmeasured);
@@ -737,6 +787,8 @@ pub const Table = struct {
 
 const File = struct {
     gpa: Allocator,
+    /// The memory for the functions that this checks, if it checks any.
+    warm: ?*Warm = null,
     arena: Allocator,
     /// The run's files, and the index of this one among them.
     units: *Units,
@@ -1175,9 +1227,9 @@ const File = struct {
         } else if (count) f.summary.checked += 1;
         const messages = f.messages.items.len;
         var buffer: [1]Node.Index = undefined;
-        var function_arena = std.heap.ArenaAllocator.init(f.gpa);
-        defer function_arena.deinit();
-        var c: Core = .init(function_arena.allocator());
+        const warm = f.warm.?;
+        var c = warm.lend();
+        defer warm.take(&c);
         var t: Translation = .{ .file = f, .c = &c, .index = index, .root = f.index, .kind = f.functions[index].kind, .node = node, .container = f.functions[index].container, .start = start, .end = end };
         try t.bindings.appendSlice(c.arena, bindings);
         var supported = true;

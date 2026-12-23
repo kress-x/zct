@@ -125,10 +125,13 @@ fn known(c: *Core, v: *const Value) anyerror!Term {
     if (c.recorded.get(v)) |t| return t;
     const t = switch (v.*) {
         .sort => |s| try add(.{ .sort = s }),
-        .int => |n| try add(.{ .int = n }),
+        .int => |n| try add(.{ .int = n.* }),
         .named => |k| try add(.{ .named = k }),
-        .pi => |p| try add(.{ .pi = .{ .multiplicity = p.multiplicity, .name = p.name, .domain = try known(c, p.domain), .codomain = try substituted(c, p.codomain, 1) } }),
-        .lambda => |l| try add(.{ .lambda = .{ .name = l.name, .body = try substituted(c, l.body, 1) } }),
+        .pi => |p| t: {
+            const node = c.get(p.term).pi;
+            break :t try add(.{ .pi = .{ .multiplicity = node.multiplicity, .name = node.name, .domain = try known(c, p.domain), .codomain = try substituted(c, normalize.codomainOf(c, v), 1) } });
+        },
+        .lambda => |l| try add(.{ .lambda = .{ .name = c.get(l.term).lambda.name, .body = try substituted(c, normalize.bodyOf(c, l), 1) } }),
         .rec => |r| try substituted(c, r, 0),
         .neutral => |n| try stuck(c, n.head, n.spine),
         inline .record_type, .record, .sum_type => |entries, tag| t: {
@@ -150,7 +153,7 @@ fn stuck(c: *Core, head: normalize.Head, spine: normalize.Spine) anyerror!Term {
     return switch (head) {
         .level => |l| add(.{ .variable = context + l }),
         .hole => |t| add(c.get(t)),
-        .rec => |r| substituted(c, r, 0),
+        .rec => |r| substituted(c, r.*, 0),
         .builtin => |b| add(.{ .builtin = b }),
         .field => |f| add(.{ .field = .{ .record = try known(c, f.record), .name = f.name } }),
         .match => |m| {
