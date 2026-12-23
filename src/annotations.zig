@@ -1,7 +1,7 @@
 //! `//@` annotations: finding their blocks in a file, parsing each block's
 //! word and Zig text, and attaching it to the token it annotates.
 //!
-//! A `//@` line that starts with one of the eight words is a block of its
+//! A `//@` line that starts with one of the nine words is a block of its
 //! own. Other `//@` lines are ghost code, and ghost lines on consecutive
 //! lines form one block. A block applies to the first token after it that is
 //! not a doc comment.
@@ -21,7 +21,10 @@ const source = @import("source.zig");
 const Message = source.Message;
 
 /// The words a block may start with.
-pub const Word = enum { check, trusted, ensures, invariant, decreases, law, lemma, spec };
+pub const Word = enum { check, trusted, ensures, invariant, decreases, law, lemma, spec, ignore };
+
+/// The rules an `ignore` may name (design D8).
+pub const Rule = enum { borrow };
 
 pub const Block = struct {
     /// The word the block starts with, or null for ghost code.
@@ -41,7 +44,41 @@ pub const Block = struct {
     /// token but `//!` comments, so every function in the file is checked,
     /// even when a function follows it directly. Provisional name.
     file_wide: bool = false,
+    /// What an `ignore` says. Null for the other words.
+    ignore: ?Ignore = null,
 };
+
+/// An `ignore` comment. Provisional name.
+pub const Ignore = struct {
+    rule: Rule,
+    /// Why, as the string between its quotes is written.
+    reason: []const u8,
+    /// The last token of what it covers, which starts at the block's token:
+    /// the statement there, up to the first block in it. Null if it covers
+    /// nothing, as at the end of a block.
+    last: ?Ast.TokenIndex,
+};
+
+/// Whether `block`, of `tree`, is an `ignore` of `rule` that covers byte
+/// `offset` of the file.
+pub fn ignores(tree: Ast, block: Block, rule: Rule, offset: usize) bool {
+    const ignore = block.ignore orelse return false;
+    const last = ignore.last orelse return false;
+    return ignore.rule == rule and offset >= tree.tokenStart(block.token) and offset < tree.tokenStart(last) + tree.tokenSlice(last).len;
+}
+
+/// The innermost function of `tree` with a body that `token` is in.
+pub fn functionAround(tree: Ast, token: Ast.TokenIndex) ?Ast.Node.Index {
+    var found: ?Ast.Node.Index = null;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) != .fn_decl) continue;
+        if (token < tree.firstToken(node) or token > tree.lastToken(node)) continue;
+        if (found) |outer| if (tree.firstToken(node) < tree.firstToken(outer)) continue;
+        found = node;
+    }
+    return found;
+}
 
 /// Zig text from a block: an expression after a word, or ghost code as a
 /// block expression whose statements are the ghost lines.
@@ -123,9 +160,10 @@ const Scanner = struct {
     ghost: std.ArrayList(Line) = .empty,
     /// Whether every token before the current gap is a `//!` comment.
     at_top: bool = true,
-    /// The first token of every statement in a block, and every block's
-    /// closing brace: the places ghost code may go. Found when first needed.
-    statements: ?std.AutoHashMapUnmanaged(Ast.TokenIndex, void) = null,
+    /// The first token of every statement in a block, with the statement,
+    /// and every block's closing brace: the places ghost code may go. Found
+    /// when first needed.
+    statements: ?std.AutoHashMapUnmanaged(Ast.TokenIndex, Ast.Node.OptionalIndex) = null,
 
     /// Scans the bytes from `start` to `end`, which come before token `next`.
     fn gap(s: *Scanner, start: usize, end: usize, next: Ast.TokenIndex) Allocator.Error!void {
@@ -201,18 +239,83 @@ const Scanner = struct {
                     block.malformed = true;
                 }
             },
+            .ignore => block.ignore = try s.ignore(line, word_start, pos, target) orelse return,
         }
-        if (!s.placed(word, target, s.at_top)) {
+        if (!try s.placed(word, target, s.at_top)) {
             if (block.malformed) return;
             return switch (word) {
                 .check => s.fail(word_start, "'check' must be at the top of a file or before a function", .{}),
                 .trusted, .ensures, .law, .lemma, .spec => s.fail(word_start, "'{t}' must come before a function", .{word}),
                 .decreases => s.fail(word_start, "'decreases' must come before a function or a loop", .{}),
                 .invariant => s.fail(word_start, "'invariant' must come before a loop", .{}),
+                .ignore => s.fail(word_start, "'ignore' must come before a statement", .{}),
             };
         }
         block.file_wide = word == .check and s.at_top;
         try s.blocks.append(s.arena, block);
+    }
+
+    /// Reads the rule and the reason after the `ignore` at `word_start`, from
+    /// `pos` on. Reports an error and returns null if zct cannot use them.
+    fn ignore(s: *Scanner, line: Line, word_start: usize, pos: usize, target: Ast.TokenIndex) Allocator.Error!?Ignore {
+        const text = s.tree.source;
+        const base = line.comment;
+        const buffer = try blank(s.arena, text, base, line.end, &.{.{ .comment = pos, .text = pos, .end = line.end }}, "");
+        var tokenizer: std.zig.Tokenizer = .init(buffer);
+        tokenizer.index = pos - base;
+        const example = "as in '//@ ignore borrow \"why it is safe\"'";
+        const name = tokenizer.next();
+        if (name.tag != .identifier) {
+            try s.fail(word_start, "'ignore' needs a rule and a reason, " ++ example, .{});
+            return null;
+        }
+        const name_text = buffer[name.loc.start..name.loc.end];
+        const rule = std.meta.stringToEnum(Rule, name_text) orelse {
+            try s.fail(base + name.loc.start, "cannot ignore '{s}': 'borrow' is the only rule that can be ignored", .{name_text});
+            return null;
+        };
+        const reason = tokenizer.next();
+        const quoted = buffer[reason.loc.start..reason.loc.end];
+        if (reason.tag == .invalid) {
+            try s.fail(base + reason.loc.start, "the reason must be a Zig string, " ++ example, .{});
+            return null;
+        }
+        const value = if (reason.tag == .string_literal) std.zig.string_literal.parseAlloc(s.arena, quoted) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => {
+                try s.fail(base + reason.loc.start, "the reason must be a Zig string, " ++ example, .{});
+                return null;
+            },
+        } else "";
+        if (std.mem.trim(u8, value, &std.ascii.whitespace).len == 0) {
+            try s.fail(word_start, "'ignore {t}' needs a reason, " ++ example, .{rule});
+            return null;
+        }
+        const after = tokenizer.next();
+        if (after.tag != .eof) {
+            try s.fail(base + after.loc.start, "'ignore' takes nothing after the reason", .{});
+            return null;
+        }
+        return .{ .rule = rule, .reason = quoted[1 .. quoted.len - 1], .last = try s.covered(target) };
+    }
+
+    /// The last token that an `ignore` before `target` covers.
+    fn covered(s: *Scanner, target: Ast.TokenIndex) Allocator.Error!?Ast.TokenIndex {
+        const tree = s.tree;
+        if (!try s.isStatement(target)) return null;
+        const statement = s.statements.?.get(target).?.unwrap() orelse return null;
+        // A `switch` counts as a block, as its prongs are code of their own.
+        var end = tree.lastToken(statement) + 1;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            const start = switch (tree.nodeTag(node)) {
+                .block_two, .block_two_semicolon, .block, .block_semicolon => tree.firstToken(node),
+                .@"switch", .switch_comma => tree.lastToken(tree.fullSwitch(node).?.ast.condition) + 2,
+                else => continue,
+            };
+            if (start >= target) end = @min(end, start);
+        }
+        return if (end == target) null else end - 1;
     }
 
     /// Makes the pending ghost lines, which come before `target`, a block.
@@ -253,12 +356,13 @@ const Scanner = struct {
         return null;
     }
 
-    fn placed(s: *Scanner, word: Word, target: Ast.TokenIndex, at_top: bool) bool {
+    fn placed(s: *Scanner, word: Word, target: Ast.TokenIndex, at_top: bool) Allocator.Error!bool {
         return switch (word) {
             .check => at_top or s.isFunction(target),
             .trusted, .ensures, .law, .lemma, .spec => s.isFunction(target),
             .decreases => s.isFunction(target) or s.isLoop(target),
             .invariant => s.isLoop(target),
+            .ignore => s.isStatement(target),
         };
     }
 
@@ -280,13 +384,13 @@ const Scanner = struct {
 
     fn isStatement(s: *Scanner, token: Ast.TokenIndex) Allocator.Error!bool {
         if (s.statements == null) {
-            var set: std.AutoHashMapUnmanaged(Ast.TokenIndex, void) = .empty;
+            var set: std.AutoHashMapUnmanaged(Ast.TokenIndex, Ast.Node.OptionalIndex) = .empty;
             var buffer: [2]Ast.Node.Index = undefined;
             for (0..s.tree.nodes.len) |i| {
                 const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
                 const statements = s.tree.blockStatements(&buffer, node) orelse continue;
-                for (statements) |statement| try set.put(s.arena, s.tree.firstToken(statement), {});
-                try set.put(s.arena, s.tree.lastToken(node), {});
+                for (statements) |statement| try set.put(s.arena, s.tree.firstToken(statement), statement.toOptional());
+                try set.put(s.arena, s.tree.lastToken(node), .none);
             }
             s.statements = set;
         }

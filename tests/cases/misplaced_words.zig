@@ -35,7 +35,15 @@ fn five() void {}
 //@ assert(two < three;
 const six = 6;
 
-// expect: 39:5: error: 'spec' must come before a function
+fn seven(ok: bool) u8 {
+    if (ok)
+        // expect: 41:13: error: 'ignore' must come before a statement
+        //@ ignore borrow "the comment would have to come before the 'if'"
+        return 1;
+    return 0;
+}
+
+// expect: 47:5: error: 'spec' must come before a function
 //@ spec
 test "ghost code and words in misplaced annotations change nothing Zig builds" {
     try std.testing.expectEqual(1, one());

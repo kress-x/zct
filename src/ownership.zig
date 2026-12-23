@@ -19,6 +19,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+const annotations = @import("annotations.zig");
 const Message = @import("source.zig").Message;
 const timing = @import("timing.zig");
 
@@ -364,9 +366,20 @@ pub fn gaps(arena: Allocator, flows: []const Flow) Allocator.Error![]const Messa
     return out.items;
 }
 
-/// Appends to the list of each unit in `messages` the errors in `flows`,
-/// which are those of the whole run. `gpa` backs what the analysis needs.
-pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, messages: []const *std.ArrayList(Message)) Allocator.Error!void {
+/// A file of the run, and the list its messages go to. Provisional name.
+pub const File = struct { tree: Ast, blocks: []const annotations.Block, messages: *std.ArrayList(Message) };
+
+/// How serious a borrow conflict is.
+pub const Level = enum { @"error", warning };
+
+/// The borrow conflicts that comments hid: how many, and a note for each
+/// comment that hid one. Provisional name.
+pub const Ignored = struct { conflicts: u32 = 0, notes: []const Message = &.{} };
+
+/// Appends to the messages of each file the errors in `flows`, which are
+/// those of the whole run, with borrow conflicts at the level `borrows`.
+/// `files` has the file of each unit. `gpa` backs what the analysis needs.
+pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const File, borrows: Level) Allocator.Error!Ignored {
     const outer = timing.enter(.ownership);
     defer timing.leave(outer);
     var states = std.heap.ArenaAllocator.init(gpa);
@@ -419,16 +432,66 @@ pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, messages: []const 
             for (callers[i].items) |caller| due[caller] = true;
         }
     }
+    var hider: Hider = .{ .arena = solver.state_arena, .files = files };
     for (flows, said) |flow, added| {
-        const list = messages[flow.key.unit];
-        for (added.items, 0..) |m, j| {
-            // The note about an instance ends each of its errors.
-            if (m.kind == .@"error" and j > 0) if (flow.instance) |instance| try list.append(arena, instance);
+        const list = files[flow.key.unit].messages;
+        var shown = false;
+        for (added.items) |m| {
+            if (m.kind == .@"error") {
+                // The note about an instance ends each of its errors.
+                if (shown) if (flow.instance) |instance| try list.append(arena, instance);
+                shown = !m.conflict or !try hider.hides(flow.key.unit, m);
+            }
+            if (!shown) continue;
             try list.append(arena, m);
+            if (m.conflict and borrows == .warning) list.items[list.items.len - 1].kind = .warning;
         }
-        if (added.items.len > 0) if (flow.instance) |instance| try list.append(arena, instance);
+        if (shown) if (flow.instance) |instance| try list.append(arena, instance);
     }
+    return .{ .conflicts = hider.hidden.count(), .notes = try hider.tell(arena, &solver) };
 }
+
+/// Hides the borrow conflicts that `ignore` comments cover. Provisional
+/// name.
+const Hider = struct {
+    arena: Allocator,
+    files: []const File,
+    /// The comments that hid something, by file and index in its blocks.
+    used: std.AutoHashMapUnmanaged([2]usize, void) = .empty,
+    /// What was hidden, by file, place and text: the instances of a generic
+    /// function have the same conflict.
+    hidden: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Whether a comment covers the conflict `m` in the file `unit`.
+    fn hides(h: *Hider, unit: u32, m: Message) Allocator.Error!bool {
+        const file = h.files[unit];
+        for (file.blocks, 0..) |block, i| {
+            if (!annotations.ignores(file.tree, block, .borrow, m.offset)) continue;
+            try h.used.put(h.arena, .{ unit, i }, {});
+            try h.hidden.put(h.arena, try std.fmt.allocPrint(h.arena, "{d}:{d}:{s}", .{ unit, m.offset, m.text }), {});
+            return true;
+        }
+        return false;
+    }
+
+    /// Returns a note for each comment that hid something, and warns about
+    /// each other one in a function that `solver` analyzed.
+    fn tell(h: *Hider, arena: Allocator, solver: *Solver) Allocator.Error![]const Message {
+        var notes: std.ArrayList(Message) = .empty;
+        for (h.files, 0..) |file, unit| for (file.blocks, 0..) |block, i| {
+            const ignore = block.ignore orelse continue;
+            if (h.used.contains(.{ unit, i })) {
+                const text = try std.fmt.allocPrint(arena, "ignored borrow conflict: {s}", .{ignore.reason});
+                try notes.append(arena, .{ .kind = .note, .offset = block.start, .text = text, .unit = @intCast(unit) });
+                continue;
+            }
+            const function = annotations.functionAround(file.tree, block.token) orelse continue;
+            if (!solver.by_key.contains(.{ .unit = @intCast(unit), .node = @backingInt(function) })) continue;
+            try file.messages.append(arena, .{ .kind = .warning, .offset = block.start, .text = "this 'ignore' hides no borrow conflict: remove it" });
+        };
+        return notes.items;
+    }
+};
 
 /// The numbers of the flows whose callees `callees` lists, each after its
 /// callees, but for those that call it in turn.
@@ -1283,7 +1346,9 @@ const Analysis = struct {
                 else
                     try a.report("'{s}' changes through '{s}' while '{s}' still borrows from it", .{ owner, a.info(by).name, a.info(c).name });
                 try a.conflicts.put(a.arena, .{ a.at, l }, {});
-                if (reported) try a.noteLoan(loan, c, later);
+                if (!reported) continue;
+                if (how == null) a.messages.?.items[a.messages.?.items.len - 1].conflict = true;
+                try a.noteLoan(loan, c, later);
             }
         }
     }

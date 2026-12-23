@@ -63,6 +63,8 @@ A function is checked when its file starts with `//@ check`, or when an annotati
 
 Before a `while` or `for` loop, `//@ invariant P` states what holds at the start of each iteration, and `//@ decreases m` gives the loop's measure. A `while` loop needs a `decreases` for zct to prove that it ends, and so does a `for` over an open range such as `0..`.
 
+Before a statement, `//@ ignore borrow "why"` hides a borrow conflict in it. See [Memory](#memory).
+
 In a checked function:
 
 - The `assert` calls at the start of the body are the precondition. The body may rely on them, and every checked caller must prove them.
@@ -112,7 +114,8 @@ An agent that cannot prove a law could weaken it instead. The laws digest is a h
 
 - each `//@ check` line, and each `trusted` function with its contract,
 - each law, without its ghost code, and each spec function,
-- the signature, leading asserts and `ensures` lines of each `pub` or `export` function that zct checks.
+- the signature, leading asserts and `ensures` lines of each `pub` or `export` function that zct checks,
+- each `//@ ignore` comment, with its reason and the code it covers.
 
 Lemmas, proof steps, function bodies and private contracts are left out, so writing a proof or changing an implementation keeps the digest. Comments and formatting do not change it either.
 
@@ -156,7 +159,23 @@ fn withTotal(gpa: Allocator, counts: []const u8) !std.ArrayList(u64) {
 
 [`examples/bugs/`](examples/bugs/) has a buggy and a fixed version of each kind of bug, and [`tests/cases/ownership.zig`](tests/cases/ownership.zig) and [`borrows.zig`](tests/cases/borrows.zig) show most of the messages.
 
-The borrow rule also rejects code that happens to be right, above all where one mutable pointer such as `self` goes everywhere: a slice of `self.names` may not live across `self.add(...)`, even if `add` leaves the names alone in practice. Copy what you need first, or take the slice again after the call.
+The borrow rule also rejects code that happens to be right, above all where one mutable pointer such as `self` goes everywhere: a slice of `self.names` may not live across `self.add(...)`, even if `add` leaves the names alone in practice. Copy what you need first, or take the slice again after the call. When neither will do, ignore the conflict and say why, right before the statement that has it:
+
+```zig
+    fn first(self: *Table, gpa: Allocator) ![]const []const u8 {
+        const names = self.names.items;
+        //@ ignore borrow "hit() only adds a name for a count over 1000"
+        try self.hit(gpa, 1);
+        return names;
+    }
+```
+
+- The reason is required, and zct prints it in a note on every run. The summary line counts the conflicts ignored, and the laws digest covers the comment and its statement.
+- The comment covers one statement. Before an `if`, a loop or a `switch`, it covers only what comes before the first block. One that hides nothing is a warning, so that it gets removed.
+- It hides only conflicts, which say that something `changes while` or `changes through` something else. Freeing or moving what is still borrowed is always an error.
+- `zct check --borrows warning src` reports every conflict as a warning, for a project that is not ready to fix them. It hides none.
+
+[`examples/borrows/ignored.zig`](examples/borrows/ignored.zig) is the whole example.
 
 ## Running zct
 
@@ -174,7 +193,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, the calls that zct warns about, and the ownership gaps, and ends with the start of the [laws digest](#the-laws-digest).
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say, an `ignore` comment that hides nothing, or a borrow conflict under `--borrows warning`. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, the calls that zct warns about, and the ownership gaps, and ends with the start of the [laws digest](#the-laws-digest).
 
 ## Checking a project
 

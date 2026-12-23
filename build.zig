@@ -31,7 +31,8 @@ pub fn build(b: *std.Build) void {
 
     // Each case in tests/cases/ must make zct print what its comments expect,
     // and so must each file in examples/bugs/: a buggy file its error at the
-    // seeded line, and its fixed twin nothing.
+    // seeded line, and its fixed twin nothing. So must each in
+    // examples/borrows/.
     const run_cases = b.addExecutable(.{
         .name = "run_cases",
         .root_module = b.createModule(.{
@@ -39,7 +40,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
-    for ([_][]const u8{ "tests/cases", "examples/bugs" }) |cases| {
+    for ([_][]const u8{ "tests/cases", "examples/bugs", "examples/borrows" }) |cases| {
         const run = b.addRunArtifact(run_cases);
         run.addArtifactArg(exe);
         run.addDirectoryArg(b.path(cases));
@@ -80,7 +81,7 @@ pub fn build(b: *std.Build) void {
     report.step.dependOn(&run_compare.step);
     b.step("compare", "Compare the normalizer with the interaction-net evaluator, and write docs/comparison.md").dependOn(&report.step);
     const record: RecordStep = .{ .clean = &clean.step, .compare = &run_compare.step };
-    for ([_][]const u8{ "tests/cases", "examples/bugs" }) |cases| {
+    for ([_][]const u8{ "tests/cases", "examples/bugs", "examples/borrows" }) |cases| {
         const run = b.addRunArtifact(run_cases);
         run.addArtifactArg(recorded_tests.exe);
         run.addDirectoryArg(b.path(cases));

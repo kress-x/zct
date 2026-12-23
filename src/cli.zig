@@ -23,7 +23,7 @@ pub const Status = enum(u8) {
 };
 
 const usage =
-    \\usage: zct check [--expect-digest <file>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
+    \\usage: zct check [--borrows error|warning] [--expect-digest <file>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
     \\       zct laws [--module <name>=<path>]... <paths...>
     \\
 ;
@@ -70,6 +70,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
     // where its build builds zct.
     var zig_lib_dir: []const u8 = build_options.zig_lib_dir;
     var digest_path: ?[]const u8 = null;
+    var borrows: ownership.Level = .@"error";
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg: []const u8 = args[i];
@@ -89,6 +90,14 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
                 return .cannot_run;
             }
             digest_path = args[i];
+            continue;
+        }
+        if (command == .check and std.mem.eql(u8, arg, "--borrows")) {
+            i += 1;
+            borrows = std.meta.stringToEnum(ownership.Level, if (i < args.len) args[i] else "") orelse {
+                try stderr.writeAll("zct: error: '--borrows' takes 'error' or 'warning'\n" ++ usage);
+                return .cannot_run;
+            };
             continue;
         }
         const value = if (std.mem.eql(u8, arg, "--module")) value: {
@@ -274,9 +283,11 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         }
     }
     // What a function does with what it is given shows only in the whole run.
-    const lists = try arena.alloc(*std.ArrayList(source.Message), unit_files.items.len);
-    for (unit_files.items, lists) |index, *list| list.* = &loader.loaded.items[index].messages;
-    try ownership.solve(gpa, arena, units.flows.items, lists);
+    const analyzed = try arena.alloc(ownership.File, unit_files.items.len);
+    for (unit_files.items, units.list.items[0..analyzed.len], analyzed) |index, unit, *to| {
+        to.* = .{ .tree = unit.tree, .blocks = unit.blocks, .messages = &loader.loaded.items[index].messages };
+    }
+    const ignored = try ownership.solve(gpa, arena, units.flows.items, analyzed, borrows);
     for (loader.loaded.items) |loaded| {
         try source.sortByLocation(arena, loaded.messages.items);
         for (loaded.messages.items) |message| {
@@ -291,6 +302,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         gaps += 1;
         try notes.append(arena, .{ .file = in, .message = message });
     }
+    for (ignored.notes) |message| try notes.append(arena, .{ .file = unit_files.items[message.unit.?], .message = message });
     for (notes.items) |note| {
         const in = loader.loaded.items[note.file];
         try source.write(stderr, in.path, in.text, note.message);
@@ -312,6 +324,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         if (calls_from_unchecked == 1) "" else "s",
     });
     if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
+    if (ignored.conflicts > 0) try stderr.print(", {d} ignored borrow conflict{s}", .{ ignored.conflicts, if (ignored.conflicts == 1) "" else "s" });
     try stderr.print(", {d} ownership gap{s}, " ++ digest.label ++ "{s}\n", .{ gaps, if (gaps == 1) "" else "s", computed[0..8] });
     return status;
 }
@@ -824,6 +837,114 @@ const covered_zig =
     \\}
     \\
 ;
+
+/// A function with a borrow conflict, and one that frees what is borrowed.
+const conflict_zig =
+    \\const std = @import("std");
+    \\
+    \\//@ check
+    \\fn f(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) !usize {
+    \\    const old = list.items;
+    \\    try list.append(gpa, 1);
+    \\    return old.len;
+    \\}
+    \\
+;
+const freed_zig =
+    \\const std = @import("std");
+    \\
+    \\//@ check
+    \\fn f(gpa: std.mem.Allocator) !u8 {
+    \\    const buf = try gpa.alloc(u8, 4);
+    \\    const part = buf[0..2];
+    \\    gpa.free(buf);
+    \\    return part[0];
+    \\}
+    \\
+;
+
+test "a borrow conflict is an error unless '--borrows warning' makes it a warning, and a free stays an error" {
+    const summary = "zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps\n";
+    const notes = "a.zig:5:17: note: borrowed here\na.zig:7:12: note: 'old' is used later here\n" ++ summary;
+    const failed = "a.zig:6:9: error: 'list' changes while 'old' still borrows from it\n" ++ notes;
+    const sources: []const [2][]const u8 = &.{.{ "a.zig", conflict_zig }};
+    try expectFiles(sources, .errors, &.{ "check", "a.zig" }, failed);
+    try expectFiles(sources, .errors, &.{ "check", "--borrows", "error", "a.zig" }, failed);
+    try expectFiles(sources, .ok, &.{ "check", "--borrows", "warning", "a.zig" }, "a.zig:6:9: warning: 'list' changes while 'old' still borrows from it\n" ++ notes);
+    try expectFiles(&.{.{ "a.zig", freed_zig }}, .errors, &.{ "check", "--borrows", "warning", "a.zig" },
+        \\a.zig:7:5: error: 'buf' is freed while 'part' still borrows from it
+        \\a.zig:6:18: note: borrowed here
+        \\a.zig:8:12: note: 'part' is used later here
+        \\
+    ++ summary);
+}
+
+test "a level of '--borrows' that zct does not know exits 2 and names those it does" {
+    const failed = "zct: error: '--borrows' takes 'error' or 'warning'\n" ++ usage;
+    try expectRun(.cannot_run, &.{ "check", "--borrows", "off", "src" }, true, failed);
+    try expectRun(.cannot_run, &.{ "check", "src", "--borrows" }, true, failed);
+    try expectRun(.cannot_run, &.{ "laws", "--borrows", "warning", "src" }, false, "'--borrows'");
+}
+
+/// `ignore` comments in a method, before a loop and at the end of a block.
+const ignored_zig =
+    \\const List = struct {
+    \\    fn grow(self: *List) void {
+    \\        //@ ignore borrow "add() keeps the names"
+    \\        self.add(1, 2);
+    \\        self.done();
+    \\    }
+    \\};
+    \\
+    \\fn loop(list: *List) void {
+    \\    //@ ignore borrow "more() only reads"
+    \\    while (list.more()) {
+    \\        list.add(3, 4);
+    \\    }
+    \\    //@ ignore borrow "the end"
+    \\}
+    \\
+;
+
+test "zct laws prints each ignore comment with the code it covers, and the digest changes with both" {
+    const before = try lawsOf(&.{.{ "a.zig", ignored_zig }}, &.{ "laws", "a.zig" },
+        \\// a.zig
+        \\
+        \\// in List.grow
+        \\//@ ignore borrow "add() keeps the names"
+        \\self.add(1, 2)
+        \\
+        \\// in loop
+        \\//@ ignore borrow "more() only reads"
+        \\while (list.more())
+        \\
+        \\// in loop
+        \\//@ ignore borrow "the end"
+        \\
+        \\
+    );
+    const Case = struct { old: []const u8, new: []const u8, changes: bool };
+    for ([_]Case{
+        .{ .old = "        self.done();\n", .new = "        //@ ignore borrow \"done() too\"\n        self.done();\n", .changes = true },
+        .{ .old = "        //@ ignore borrow \"add() keeps the names\"\n", .new = "", .changes = true },
+        .{ .old = "keeps the names", .new = "keeps most names", .changes = true },
+        .{ .old = "self.add(1, 2);", .new = "self.add(1, 3);", .changes = true },
+        .{ .old = "list.more()", .new = "list.most()", .changes = true },
+        .{ .old = "fn grow", .new = "fn widen", .changes = true },
+        // The code it does not cover, and layout.
+        .{ .old = "self.done();", .new = "self.finish();", .changes = false },
+        .{ .old = "list.add(3, 4);", .new = "list.add(3, 5);", .changes = false },
+        .{ .old = "        //@ ignore borrow \"add", .new = "    //@   ignore  borrow   \"add", .changes = false },
+        .{ .old = "self.add(1, 2);", .new = "self.add(\n            1,\n            2,\n        );", .changes = false },
+    }) |case| {
+        errdefer std.debug.print("for '{s}' instead of '{s}'\n", .{ case.new, case.old });
+        try testing.expectEqual(1, std.mem.count(u8, ignored_zig, case.old));
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, ignored_zig, case.old, case.new);
+        defer testing.allocator.free(changed);
+        const after = try lawsOf(&.{.{ "a.zig", changed }}, &.{ "laws", "a.zig" }, null);
+        try testing.expectEqual(case.changes, !std.mem.eql(u8, &before, &after));
+    }
+}
 
 test "zct laws prints each check, law, spec function, public contract and trusted function, and nothing else" {
     _ = try lawsOf(&.{ .{ "src/a.zig", covered_zig }, .{ "src/b.zig", "fn f() void {}\n" } }, &.{ "laws", "src" },

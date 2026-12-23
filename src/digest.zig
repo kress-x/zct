@@ -4,8 +4,8 @@
 //! Provisional name.
 //!
 //! It covers each `//@ check`, each law and spec function, the contract of
-//! each `pub` or `export` function that zct checks, and that of each
-//! `trusted` one. The hash is of the tokens, so neither `zig fmt` nor a
+//! each `pub` or `export` function that zct checks, that of each `trusted`
+//! one, and each `//@ ignore` with the code it covers. The hash is of the tokens, so neither `zig fmt` nor a
 //! comment changes it, and `zct laws` prints the source of the same tokens.
 //! A constant or a function that a covered item names is not covered.
 
@@ -82,7 +82,34 @@ const Writer = struct {
             try w.item("");
             try w.word("//@ check");
         }
-        for (stated) |s| try w.function(s, file_wide);
+        // Both are in source order.
+        var next: usize = 0;
+        for (stated) |s| {
+            next = try w.ignores(next, w.tree.firstToken(s.node));
+            try w.function(s, file_wide);
+        }
+        _ = try w.ignores(next, @intCast(w.tree.tokens.len));
+    }
+
+    /// Writes each `ignore` comment before the token `end`, from the block
+    /// `start` on, and returns the block to go on from.
+    fn ignores(w: *Writer, start: usize, end: Ast.TokenIndex) Allocator.Error!usize {
+        for (w.unit.blocks[start..], start..) |block, i| {
+            if (block.token >= end) return i;
+            const ignore = block.ignore orelse continue;
+            var container = try w.around(block.token);
+            if (annotations.functionAround(w.tree, block.token)) |node| {
+                var buffer: [1]Node.Index = undefined;
+                const name = if (w.tree.fullFnProto(&buffer, node).?.name_token) |token| w.tree.tokenSlice(token) else "_";
+                const outer = try w.around(w.tree.firstToken(node));
+                container = if (outer.len > 0) try std.fmt.allocPrint(w.arena, "{s}.{s}", .{ outer, name }) else name;
+            }
+            try w.item(container);
+            try w.word(try std.fmt.allocPrint(w.arena, "//@ ignore {t} \"{s}\"", .{ ignore.rule, ignore.reason }));
+            w.margin = w.indent(block.token);
+            if (ignore.last) |last| try w.tokens("", w.tree, block.token, last, "\n");
+        }
+        return w.unit.blocks.len;
     }
 
     fn function(w: *Writer, s: translate.Stated, file_wide: bool) Allocator.Error!void {

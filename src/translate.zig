@@ -5180,6 +5180,7 @@ pub const Translation = struct {
         for (t.file.blocks) |block| {
             if (block.token != first or block.start < t.start or block.start >= t.end) continue;
             const word = block.word orelse continue;
+            if (word == .ignore) continue;
             const at = wordOffset(t.file.tree.source, block.start);
             // A malformed block keeps the function from being translated.
             const e = block.text orelse continue;
@@ -10782,6 +10783,7 @@ pub const Translation = struct {
         for (t.file.blocks) |block| {
             if (block.token != token or block.start < t.start or block.start >= t.end) continue;
             const word = block.word orelse continue;
+            if (word == .ignore) continue;
             try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: '{t}'", .{word});
             return error.Unsupported;
         }
