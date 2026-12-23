@@ -10,8 +10,8 @@
 ## 2. Impossible paths
 
 - [x] 2.1 Look for a contradiction after a failed goal (design D3); verify with cases for each scenario of the spec, among them an error after an unproven index
-- [ ] 2.2 List each path that zct calls impossible on its own source and in Zig's library, and read a sample of 30; verify that each is, and write the result into design.md
-- [ ] 2.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 2.2 List each path that zct calls impossible on its own source and in Zig's library, and read a sample of 30; verify that each is, and write the result into design.md
+- [x] 2.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 3. Field writes
 
@@ -21,6 +21,6 @@
 
 ## 4. Integration
 
-- [ ] 4.1 Compare the errors on zct's own source and on each file of Zig's library before and after; verify that none is added, and read each kind of error that is gone, products aside
+- [x] 4.1 Compare the errors on zct's own source and on each file of Zig's library before and after; verify that none is added, and read each kind of error that is gone, products aside
 - [ ] 4.2 Measure time on zct's own source, five runs each; verify that it is at most 5% more than before, and that no file of Zig's library takes 1.5 times as long
-- [ ] 4.3 Say in the README which claims about products zct proves; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
+- [x] 4.3 Say in the README which claims about products zct proves; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan

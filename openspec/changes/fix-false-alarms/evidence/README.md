@@ -45,3 +45,37 @@ The two columns for zct's own source with fixes come from two sessions, each wit
 
 - The first check for impossible paths ran inside the solver over all facts: 15% slower on zct's own source, and it broke a test that says unrelated facts play no role.
 - A first comparison over the library ran six processes into one pipe, which mixed their lines and showed 1,823 errors gone. With a file for each, it is 109.
+
+# The finished change, 2026-12-23
+
+`27ef589` against `74ccf32`, on klap1-mac.
+
+| Code | Errors before | After | Added |
+|---|---|---|---|
+| zct's own source | 1,222 | 1,219 | 0 |
+| Zig 0.17.1's `std`, 563 files | 9,466 | 9,363 | 0 |
+| TigerBeetle `aea893f`, 131 files with every function checked | 2,856 | 2,824 | 0 |
+
+- All 36 errors gone from `std` that are not about a product were read, and the one from zct's own source: each was a false alarm.
+- The impossible path check accounts for one of them (design D3).
+- Brute force: about 2 million random sets of facts over all versions, no false proof and no wrong counterexample in the last one. It found an old bug: values shown for a claim about a product could break a fact about its factors.
+- `zig build test` passes on klap0-devuan at `74ccf32`: 376 of 376 tests.
+
+## TigerBeetle
+
+TigerBeetle is written for Zig 0.16. 265 of its 282 files parse with 0.17.1. Every function in 131 of them was checked, with `--module stdx=src/stdx/stdx.zig` and no annotation of its own.
+
+| Kind of error | Left |
+|---|---|
+| `assert` | 606 |
+| precondition of a callee | 423 |
+| overflow | 397 |
+| index out of bounds | 227 |
+| null unwrap | 172 |
+| `unreachable` | 117 |
+| cast | 53 |
+| division by zero | 21 |
+
+The errors that are gone are mostly optionals and enums that zct now remembers across a write to another field. 295 of the errors left name `self.`: they need rules about a struct's fields, which `add-struct-rules` adds.
+
+None of the 2,824 was judged to be a real bug or a false alarm: they are what zct says of code that nobody wrote rules for.
