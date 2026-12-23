@@ -94,7 +94,7 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 - [x] 6.2 Translate core terms to nets and read results back, encoding built-in types as λ-terms; verify round trips match the normalizer on the M1 core tests
   - Every term that the helpers in `tests/core/` normalize or type-check goes through both evaluators.
 - [x] 6.3 Record every core term the normalizer sees while running `tests/` and `bench/`; verify the recorded count equals the normalizer's call count
-  - Recorded are the files in `tests/` except `tests/inet/`, whose terms test the other evaluator, the cases in `examples/bugs/`, and the benchmark. Unit tests inside `src/` are left out. The recordings held 1,206,134 calls, as many as the normalizer counted, and a separate counter from before the recorder existed gave the same numbers for the cases and the generated file.
+  - Recorded are the files in `tests/` except `tests/inet/`, whose terms test the other evaluator, the cases in `examples/bugs/`, and the benchmark. Unit tests inside `src/` are left out. The recordings held as many calls as the normalizer counted, 1,206,134 in the first run, and a separate counter from before the recorder existed gave the same numbers for the cases and the generated file.
 - [x] 6.4 Add the comparison runner with a per-term time limit, recording matches, differences, failures, timeouts and times; verify on a term that copies a copy of itself that the run records the failure or timeout and continues
   - The report counts 406 terms whose normal form neither evaluator finishes in 100 ms, all from tests of functions with many paths. The checker never asks for these normal forms.
 - [x] 6.5 Generate `docs/comparison.md` with the differences, total times, ten slowest terms per evaluator and the conclusion; verify regenerating it from the same run gives the same file
@@ -103,12 +103,14 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 
 ## 7. v1 integration checks
 
-- [ ] 7.1 Run zct on every file in `examples/bugs/`; verify each buggy file fails at its seeded line and each fixed twin passes
-- [ ] 7.2 Verify the consumer project fails `zig build check` and plain `zig build` on a seeded bug and passes both without it
-- [ ] 7.3 Verify `zig build bench` takes under one second on klap1-mac with every phase timed
-- [ ] 7.4 Verify `zig build test` passes on klap1-mac and klap0-devuan
-- [ ] 7.5 Verify the README lists every soundness gap the zig-subset spec names, and `docs/comparison.md` comes from a run on the final tests and bench
-- [ ] 7.6 Verify `mise run ci` passes, `openspec validate --all --strict` included
+- [x] 7.1 Run zct on every file in `examples/bugs/`; verify each buggy file fails at its seeded line and each fixed twin passes
+- [x] 7.2 Verify the consumer project fails `zig build check` and plain `zig build` on a seeded bug and passes both without it
+- [x] 7.3 Verify `zig build bench` takes under one second on klap1-mac with every phase timed
+  - 0.04s on 2026-12-23, with a line for each phase.
+- [x] 7.4 Verify `zig build test` passes on klap1-mac and klap0-devuan
+  - klap0-devuan found two problems, both fixed: a debug build for x86-64 stops at `@rem` and `@mod` of the minimum by -1, which the contracts spec had taken for 0, and the case that declares C functions needs libc on Linux.
+- [x] 7.5 Verify the README lists every soundness gap the zig-subset spec names, and `docs/comparison.md` comes from a run on the final tests and bench
+- [x] 7.6 Verify `mise run ci` passes, `openspec validate --all --strict` included
 
 ## Workflow follow-up
 

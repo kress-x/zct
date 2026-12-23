@@ -523,6 +523,7 @@ As built in tasks 5.8 to 5.15 (Claude's calls):
 - `borrows` lines may repeat, for a result that comes from one of several parameters. Only a pointer or slice result with several sources needs one.
 - Unique memory (task 5.10) is a second memory version for what a `const x = try a.alloc(...)`, `create` or `dupe` made. It ends at the first statement that may alias it, and a loop or `defer` counts as one statement. It is off in a file that names `FixedBufferAllocator`, whose buffer the caller can reach.
 - A store is checked for cycles by following what the stored value leads to (task 5.15).
+- Seeded bugs in code that has none (2026-12-22): one line that frees something is deleted or written twice, and zct should report it. In the case files it reported 120 of 160 deletions and 145 of 160 doublings. In 22 small files of Zig's own library, 58 such lines came up. 23 are in a `deinit`, where a missing line makes its field a borrow by the convention. 12 are in functions with a construct zct cannot read, which get that error and no ownership check, and 11 in generic functions nothing calls. Of the 11 lines left, zct reported 5 deletions and 9 doublings. The misses are memory in a field of an unchecked function's result, memory reached through a list's elements, and a field behind a pointer: the gaps the README names.
 
 ### D9. Laws digest
 
@@ -591,7 +592,8 @@ As built (Claude's calls):
 - **What is recorded**, in `src/inet/record.zig`: each call of `eval`, `apply` and `quote` from outside the normalizer, as a term. Recording is a build option that only `zig build compare` sets, so zct itself carries no code for it. A value is recorded as the term it stands for, not in normal form: the checker never asks for the normal form of a function with many paths, and one in `tests/cases/long_code.zig` took over 4 GB before the first recorder was stopped.
 - **What is compared**: distinct terms, with their number of calls. A value used more than once becomes a `let`, as the checker's scopes share it. Without that, finding the heads took the normalizer about 2,000 times as long, and the net 350 times. The time limit is 100 ms.
 - **Two times per term**: for the normal form, and for its head alone, which is nearer to what the checker asks for.
-- **Result**: no term gets a different normal form. On the benchmark's terms the interaction net takes about 3 times as long for a normal form and 6 times as long for the head, so the checker keeps its normalizer. The heads take 55 ms, of which building the nets takes 54: a call on the benchmark needs half a rewrite on average, since laws and calls unfold one level at a time, so there is next to nothing for optimal sharing to save.
+- **Result**: no term gets a different normal form. On the benchmark's terms the interaction net takes about 3 times as long for a normal form and 6 to 9 times as long for the head, from run to run, so the checker keeps its normalizer. The heads take 55 ms, of which building the nets takes 54: a call on the benchmark needs half a rewrite on average, since laws and calls unfold one level at a time, so there is next to nothing for optimal sharing to save.
+- With 2 seconds for a term instead of 100 ms, 75 more terms finished in both, also with equal results.
 - Terms that copy a copy of themselves do come out wrong, as D6 says, and a test shows it on `(|x| x(x))(2)` with a Church numeral. No term from the tests or the benchmark is one.
 
 ## Risks / Trade-offs
