@@ -1,0 +1,287 @@
+diff --git a/src/arith.zig b/src/arith.zig
+index e43ad78..d6533c2 100644
+--- a/src/arith.zig
++++ b/src/arith.zig
+@@ -143,6 +143,14 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
+             .refuted => return .proven,
+             .open => |open| open.values,
+         };
++        if (values == null) {
++            if (p.hasProduct(&graph)) if (p.nonlinear(&graph, &parts, limits)) |yes| {
++                if (yes) return .proven;
++            } else |err| switch (err) {
++                error.GaveUp => {},
++                else => |o| return o,
++            };
++        }
+         // The verdict also lists the facts about the operands of a product
+         // in the goal, which the decision does not need, since it treats
+         // the product as an atom of its own.
+@@ -164,6 +172,12 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
+     while (true) {
+         if (p.settle(&graph, &parts, limits)) |outcome| {
+             if (outcome == .refuted) return .proven;
++            if (outcome.open.values == null and p.hasProduct(&graph)) if (p.nonlinear(&graph, &parts, limits)) |yes| {
++                if (yes) return .proven;
++            } else |err| switch (err) {
++                error.GaveUp => {},
++                else => |o| return o,
++            };
+         } else |err| switch (err) {
+             error.GaveUp => gave_up = true,
+             else => |other| return other,
+@@ -182,6 +196,38 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
+     return unproven(c, facts, tried, null);
+ }
+ 
++/// Whether the facts of `facts` that are not `claims` contradict each other,
++/// so that no run reaches this place.
++pub fn contradictory(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, claims: []const bool, limits: Limits) Allocator.Error!bool {
++    var scratch: Scratch = .init(c, gpa);
++    defer scratch.deinit();
++    var p: Prover = .{ .c = c, .arena = scratch.allocator(), .depth = depth };
++    var graph = p.connections(facts) catch |err| switch (err) {
++        error.GaveUp => return false,
++        error.OutOfMemory => return error.OutOfMemory,
++    };
++    defer graph.unmark();
++    const tried = try p.arena.alloc(bool, facts.len);
++    @memcpy(tried, claims);
++    var parts: std.ArrayList(Formula) = .empty;
++    for (c.fact_index.consistent..facts.len) |seed| {
++        if (tried[seed] or vacuous(graph.facts[seed].formula)) continue;
++        graph.unmark();
++        @memcpy(graph.taken, claims);
++        parts.clearRetainingCapacity();
++        try graph.take(seed, &parts);
++        try graph.connect(&parts);
++        for (tried, graph.taken) |*t, k| t.* = t.* or k;
++        const outcome = p.decide(parts.items, graph.related.items, limits) catch |err| switch (err) {
++            error.GaveUp => continue,
++            error.OutOfMemory => return error.OutOfMemory,
++        };
++        if (outcome == .refuted) return true;
++    }
++    c.fact_index.consistent = facts.len;
++    return false;
++}
++
+ /// The facts of `facts` that share an atom with `goal`, or with the
+ /// operands of a product, quotient or shift in it, directly or through
+ /// other facts, in the order given: those `prove` would have listed, for a
+@@ -398,6 +444,10 @@ const Row = struct { coefs: []Number, bound: Number };
+ /// One elimination step: the rows before it, and the column it eliminated.
+ const Step = struct { rows: []const Row, column: usize };
+ 
++const max_monomials = 16;
++const max_products = 24;
++const product_rounds = 4;
++
+ const Prover = struct {
+     c: *Core,
+     arena: Allocator,
+@@ -439,6 +489,7 @@ const Prover = struct {
+                 }
+             }
+         }
++        m.consistent = @min(m.consistent, shared);
+         m.types.shrinkRetainingCapacity(shared);
+         m.facts.shrinkRetainingCapacity(shared);
+         for (types[shared..], shared..) |ty, i| {
+@@ -549,6 +600,8 @@ const Prover = struct {
+             try kept.linear(&sum, a[1], -1);
+         } else if (scaled(v)) |a| {
+             try kept.linear(&sum, a.of, a.by);
++        } else if (builtinArgs(v, .mul, 2)) |a| {
++            if (!try kept.product(&sum, a[0], a[1])) return null;
+         } else if (builtinArgs(v, .len, 2)) |a| {
+             const s = slicing(a[1]) orelse return null;
+             try kept.linear(&sum, s[3], 1);
+@@ -597,6 +650,96 @@ const Prover = struct {
+         return p.sameLinear(&x.end.?, y.end.?);
+     }
+ 
++    /// Adds `a * b`, multiplied out, to `sum`. False if it is an atom as it is.
++    fn product(p: *Prover, sum: *Linear, a: *const Value, b: *const Value) Error!bool {
++        var x: Linear = .{};
++        var y: Linear = .{};
++        try p.linear(&x, a, 1);
++        try p.linear(&y, b, 1);
++        const single = x.coefs.items.len == 1 and y.coefs.items.len == 1 and x.constant == 0 and y.constant == 0 and x.coefs.items[0].value == 1 and y.coefs.items[0].value == 1;
++        if (single and x.coefs.items[0].atom <= y.coefs.items[0].atom) return false;
++        if (x.coefs.items.len * y.coefs.items.len > max_monomials) return false;
++        try p.multiply(sum, x, y, 1);
++        return true;
++    }
++
++    /// Adds `k * x * y` to `sum`.
++    fn multiply(p: *Prover, sum: *Linear, x: Linear, y: Linear, k: Number) Error!void {
++        sum.constant = try add(sum.constant, try mul(k, try mul(x.constant, y.constant)));
++        for (x.coefs.items) |cx| {
++            if (y.constant != 0) try p.term(sum, cx.atom, try mul(k, try mul(cx.value, y.constant)));
++            for (y.coefs.items) |cy| try p.term(sum, try p.monomial(cx.atom, cy.atom), try mul(k, try mul(cx.value, cy.value)));
++        }
++        if (x.constant != 0) for (y.coefs.items) |cy| try p.term(sum, cy.atom, try mul(k, try mul(cy.value, x.constant)));
++    }
++
++    /// The atom that is the product of the atoms `a` and `b`.
++    fn monomial(p: *Prover, a: u32, b: u32) Error!u32 {
++        const times = try normalize.eval(p.c, null, try p.c.builtin(.mul));
++        return p.number(try normalize.apply(p.c, try normalize.apply(p.c, times, p.value(@min(a, b))), p.value(@max(a, b))));
++    }
++
++    /// Adds to `parts` products of two constraints that hold, each at least 0, that `model` breaks. False if none.
++    fn products(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), model: ?Model) Error!bool {
++        var factors: std.ArrayList(u32) = .empty;
++        for (graph.related.items) |a| {
++            const m = builtinArgs(p.value(a), .mul, 2) orelse continue;
++            for (m) |v| {
++                const n = try p.number(v);
++                if (std.mem.indexOfScalar(u32, factors.items, n) == null) try factors.append(p.arena, n);
++            }
++        }
++        if (factors.items.len == 0) return false;
++        var bounds: std.ArrayList(Leaf) = .empty;
++        for (parts.items) |f| try p.bounding(&bounds, factors.items, f);
++        var added: usize = 0;
++        for (bounds.items, 0..) |x, i| for (bounds.items[0 .. i + 1]) |y| {
++            // Each says that `bound - coefs` is at least 0.
++            const lx = try p.slack(x);
++            const ly = try p.slack(y);
++            var sum: Linear = .{};
++            try p.multiply(&sum, lx, ly, -1);
++            const leaf: Leaf = .{ .coefs = sum.coefs.items, .bound = sum.constant * -1 };
++            if (model) |m| {
++                // Values of atoms with no column yet are those of their factors.
++                var total: Number = 0;
++                for (leaf.coefs) |cf| {
++                    const cols = try columnsOf(p.c);
++                    const v = if (cols[cf.atom] != null) m.of(cf.atom) else blk: {
++                        const ab = builtinArgs(p.value(cf.atom), .mul, 2) orelse break :blk m.of(cf.atom);
++                        break :blk try mul(m.of(try p.number(ab[0])), m.of(try p.number(ab[1])));
++                    };
++                    total = try add(total, try mul(cf.value, v));
++                }
++                if (total <= leaf.bound) continue;
++            }
++            const f: Formula = .{ .leaf = leaf };
++            try graph.mark(f);
++            try parts.append(p.arena, f);
++            added += 1;
++            if (added == max_products) return true;
++        };
++        return added > 0;
++    }
++
++    fn slack(p: *Prover, l: Leaf) Error!Linear {
++        var out: Linear = .{ .constant = l.bound };
++        for (l.coefs) |cf| try out.coefs.append(p.arena, .{ .atom = cf.atom, .value = try sub(0, cf.value) });
++        return out;
++    }
++
++    fn bounding(p: *Prover, out: *std.ArrayList(Leaf), factors: []const u32, f: Formula) Error!void {
++        switch (f) {
++            .leaf => |l| {
++                if (l.coefs.len == 0 or l.coefs.len > 3) return;
++                for (l.coefs) |cf| if (cf.value != 0 and std.mem.indexOfScalar(u32, factors, cf.atom) == null) return;
++                try out.append(p.arena, l);
++            },
++            .all => |inner| for (inner) |i| try p.bounding(out, factors, i),
++            .any => {},
++        }
++    }
++
+     fn isSum(p: *Prover, sum: *Linear, v: *const Value) Error!bool {
+         try p.linear(sum, v, -1);
+         return p.sameLinear(sum, .{});
+@@ -664,6 +807,23 @@ const Prover = struct {
+         return .{ .open = .{ .values = out, .model = model } };
+     }
+ 
++    fn hasProduct(p: *Prover, graph: *const Graph) bool {
++        for (graph.related.items) |a| if (builtinArgs(p.value(a), .mul, 2) != null) return true;
++        return false;
++    }
++
++    fn nonlinear(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), limits: Limits) Error!bool {
++        try graph.markOperands();
++        try graph.connect(parts);
++        for (0..product_rounds) |_| {
++            const outcome = try p.decide(parts.items, graph.related.items, limits);
++            if (outcome == .refuted) return true;
++            if (outcome.open.values != null) return false;
++            if (!try p.products(graph, parts, outcome.open.model)) return false;
++        }
++        return try p.decide(parts.items, graph.related.items, limits) == .refuted;
++    }
++
+     /// `decide` on the facts related to the goal so far, which are `parts`,
+     /// with equal arguments giving equal results.
+     fn settle(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), limits: Limits) Error!Outcome {
+@@ -1111,6 +1271,8 @@ fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
+     return n;
+ }
+ 
++const literal_inverse: u64 = 14982988110149298331;
++
+ fn literalShape(n: Number) u64 {
+     return @as(u64, @truncate(@as(u256, @bitCast(n)))) *% 0xd6e8feb86659fd93;
+ }
+@@ -1140,6 +1302,7 @@ fn builtinShape(b: core.Builtin, args: []const u64) u64 {
+ }
+ 
+ fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
++    if (scaled(v) == null) if (builtinArgs(v, .mul, 2)) |a| return try shape(c, a[0]) *% try shape(c, a[1]) *% literal_inverse;
+     if (builtinArgs(v, .add, 2)) |a| return try shape(c, a[0]) +% try shape(c, a[1]);
+     if (builtinArgs(v, .sub, 2)) |a| return try shape(c, a[0]) -% try shape(c, a[1]);
+     if (scaled(v)) |a| return @as(u64, @truncate(@as(u256, @bitCast(a.by)))) *% try shape(c, a.of);
+diff --git a/src/check.zig b/src/check.zig
+index 230ae06..43b9dc2 100644
+--- a/src/check.zig
++++ b/src/check.zig
+@@ -435,8 +435,10 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
+                 .proven => return,
+                 .unproven => |why| why,
+             };
++            const holes = try claims(c, ctx);
++            if (try arith.contradictory(c, c.arena, ctx.depth, facts, holes, .{})) return;
+             const out = ctx.unfilled orelse return error.UnfilledHole;
+-            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = try c.arena.dupe(*const Value, facts), .claims = try claims(c, ctx), .why = why });
++            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = try c.arena.dupe(*const Value, facts), .claims = holes, .why = why });
+         },
+         .record => |fields| {
+             const record = try expose(c, ty);
+diff --git a/src/core.zig b/src/core.zig
+index e855276..eb4d36a 100644
+--- a/src/core.zig
++++ b/src/core.zig
+@@ -222,6 +222,8 @@ pub const FactIndex = struct {
+     /// The type of each fact and what it says, as `Core.facts` has it.
+     types: std.ArrayList(*const anyopaque) = .empty,
+     facts: std.ArrayList(*const anyopaque) = .empty,
++    /// How many of the first facts were found not to contradict each other.
++    consistent: usize = 0,
+     /// The first and last link of each atom's list, in the order of the
+     /// facts. An atom past the end has none.
+     lists: std.ArrayList(?struct { first: u32, last: u32 }) = .empty,
+diff --git a/src/translate.zig b/src/translate.zig
+index 456ca8f..fdaa5e3 100644
+--- a/src/translate.zig
++++ b/src/translate.zig
+@@ -10614,9 +10614,13 @@ pub const Translation = struct {
+         var after = try t.unpack(try t.placeRead(place, at), root_ty);
+         for (names.items, structs, 0..) |name, st, k| {
+             for (try t.membersOf(.{ .structure = st })) |f| {
+-                if (std.mem.eql(u8, f.name, name) or f.ty.* != .int) continue;
+-                const a = try t.unpack(try t.c.field(try t.ref(after.operand), f.name), f.ty.*);
+-                const b = try t.unpack(try t.c.field(try t.ref(before.operand), f.name), f.ty.*);
++                if (std.mem.eql(u8, f.name, name) or (f.ty.* != .int and f.ty.* != .slice)) continue;
++                var a = try t.unpack(try t.c.field(try t.ref(after.operand), f.name), f.ty.*);
++                var b = try t.unpack(try t.c.field(try t.ref(before.operand), f.name), f.ty.*);
++                if (f.ty.* == .slice) {
++                    a = (try t.length(a)) orelse continue;
++                    b = (try t.length(b)) orelse continue;
++                }
+                 try t.fact(at, try t.intEq(try t.ref(a.operand), try t.ref(b.operand)));
+             }
+             const next = memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*;

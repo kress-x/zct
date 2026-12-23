@@ -1,0 +1,46 @@
+//@ check
+const std = @import("std");
+const assert = std.debug.assert;
+const Stack = struct {
+    buf: []u8,
+    len: usize,
+    //@ ensures |r| r.len <= r.buf.len
+    fn init(buf: []u8) Stack {
+        return .{ .buf = buf, .len = 0 };
+    }
+    //@ ensures |_| self.len <= self.buf.len
+    fn push(self: *Stack, x: u8) error{Full}!void {
+        assert(self.len <= self.buf.len);
+        if (self.len == self.buf.len) return error.Full;
+        self.buf[self.len] = x;
+        self.len += 1;
+    }
+    //@ ensures self.len <= self.buf.len
+    fn pop(self: *Stack) ?u8 {
+        assert(self.len <= self.buf.len);
+        if (self.len == 0) return null;
+        self.len -= 1;
+        return self.buf[self.len];
+    }
+    fn items(self: *const Stack) []const u8 {
+        assert(self.len <= self.buf.len);
+        return self.buf[0..self.len];
+    }
+};
+const Parser = struct {
+    stack: Stack,
+    depth: u32,
+    //@ ensures self.stack.len <= self.stack.buf.len
+    fn open(self: *Parser) !void {
+        assert(self.stack.len <= self.stack.buf.len);
+        try self.stack.push('(');
+        self.depth +|= 1;
+    }
+};
+fn use(buf: []u8) !usize {
+    var s: Stack = .init(buf);
+    try s.push(1);
+    _ = s.pop();
+    try s.push(2);
+    return s.items().len;
+}

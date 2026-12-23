@@ -1,0 +1,64 @@
+//@ check
+const assert = @import("std").debug.assert;
+fn area(a: u16, b: u16) u32 {
+    return @as(u32, a) * b;
+}
+fn small(a: u8, b: u8) u16 {
+    return @as(u16, a) * @as(u16, b);
+}
+fn bounded(a: u32, b: u32) u32 {
+    assert(a <= 1000 and b <= 1000);
+    return a * b;
+}
+fn product(a: u16, b: u16) void {
+    assert(a <= 100 and b <= 100);
+    const y = @as(u32, a) * b;
+    assert(y <= 10000);
+}
+fn signed(a: i16, b: i16) i32 {
+    return @as(i32, a) * b;
+}
+fn squareMono(a: u32, b: u32) void {
+    assert(a <= b and b <= 1000);
+    const y: u64 = @as(u64, a) * a;
+    assert(y <= @as(u64, b) * b);
+}
+fn pixel(px: []const u8, w: usize, h: usize, x: usize, y: usize) u8 {
+    assert(w <= 4096 and h <= 4096);
+    assert(px.len == w * h);
+    assert(x < w and y < h);
+    return px[y * w + x];
+}
+fn swapped(px: []const u8, w: usize, h: usize, x: usize, y: usize) u8 {
+    assert(w <= 4096 and h <= 4096);
+    assert(px.len == h * w);
+    assert(x < w and y < h);
+    return px[w * y + x];
+}
+fn rowSlice(px: []const u8, w: usize, h: usize, y: usize) []const u8 {
+    assert(w <= 4096 and h <= 4096);
+    assert(px.len == w * h);
+    assert(y < h);
+    return px[y * w ..][0..w];
+}
+fn fill(px: []u8, w: usize, h: usize) void {
+    assert(w <= 4096 and h <= 4096);
+    assert(px.len == w * h);
+    for (0..h) |y| {
+        for (0..w) |x| px[y * w + x] = 0;
+    }
+}
+fn rgba(w: u16, h: u16) usize {
+    return @as(usize, w) * h * 4;
+}
+fn dead(a: usize, b: u8) u8 {
+    if (a > 3) if (a < 2) return b + 1;
+    return b;
+}
+fn deadSwitch(a: usize, b: u8) u8 {
+    if (a < 4) switch (a) {
+        0...3 => return b,
+        else => return b + 1,
+    };
+    return b;
+}
