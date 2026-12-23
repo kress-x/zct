@@ -124,18 +124,22 @@ An allocation from an arena allocator SHALL need no free and SHALL borrow from t
 - **THEN** zct reports a use after free at the read
 
 ### Requirement: Structs that hold borrows
-A field of a type with a `deinit` method SHALL own its value when that `deinit` uses the field up. Every other pointer or slice field SHALL hold a borrow, and a struct value SHALL borrow from the owners of those fields while it is alive. A struct whose fields borrow from more than one owner SHALL be an error outside `trusted` functions.
+A field of a type with a `deinit` method SHALL own its value when that `deinit` uses the field up. Every other pointer or slice field SHALL hold a borrow, and a struct value SHALL borrow from the owner of each of those fields while code may still use that field. The fields of one struct MAY borrow from different owners.
 
 #### Scenario: Tokenizer over its source
 - **WHEN** checked code builds a `Tokenizer` whose `source: []const u8` field holds a slice of `text`, then frees `text` while the tokenizer is still used
 - **THEN** zct reports an error at the free
+
+#### Scenario: Two owners
+- **WHEN** checked code builds a struct whose two slice fields borrow from `a` and from `b`, frees `b`, and then uses only the field that borrows from `a`
+- **THEN** zct reports no error, and reports one at the free of `b` if the other field is used later
 
 #### Scenario: Owned buffer field
 - **WHEN** a type's `deinit` frees its `data: []u8` field, and checked code stores a fresh allocation in `data`
 - **THEN** zct treats `data` as owned by the struct, and frees through `deinit` count as using it up
 
 ### Requirement: Shapes outside the discipline
-Cyclic structures, intrusive lists, parent pointers, `@ptrCast` and many-item pointers `[*]T` SHALL be rejected in checked functions and accepted only inside `trusted` functions.
+Storing a pointer where what it points at leads back to it, as parent pointers, cycles and intrusive lists do, `@ptrCast`, and an index into or the address of a many-item pointer `[*]T` SHALL be rejected in checked functions and accepted only inside `trusted` functions.
 
 #### Scenario: Parent pointer
 - **WHEN** a checked function stores a pointer to a node into one of that node's children

@@ -165,4 +165,4 @@ test "calls in a test block are exempt" {
     _ = early;
 }
 
-// expect: zct: 6 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 9 calls from unchecked code
+// expect: zct: 6 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 9 calls from unchecked code, 0 ownership gaps

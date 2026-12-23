@@ -23,6 +23,10 @@ pub const Phase = enum {
     normalize,
     /// The arithmetic procedure, `arith.zig`.
     arith,
+    /// What each function does with memory, `flow.zig`.
+    flow,
+    /// The ownership checks on that, `ownership.zig`.
+    ownership,
 };
 
 /// The nanoseconds spent in each phase since `start`.

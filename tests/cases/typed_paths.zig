@@ -175,4 +175,4 @@ test "each function runs on values that do not trap" {
 }
 // expect: 138:1: note: 'isSmall' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 156:9: note: 'digit' has a precondition that zct cannot state, so it does not check it where checked code calls it
-// expect: zct: 15 functions checked, 0 laws proven, 0 trusted, 3 unchecked calls, 0 calls from unchecked code
+// expect: zct: 15 functions checked, 0 laws proven, 0 trusted, 3 unchecked calls, 0 calls from unchecked code, 0 ownership gaps

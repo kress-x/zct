@@ -72,6 +72,8 @@ fn label(phase: timing.Phase) []const u8 {
         .check => "type checking",
         .normalize => "normalization",
         .arith => "arithmetic",
+        .flow => "memory flow",
+        .ownership => "ownership",
         .other => "other",
     };
 }

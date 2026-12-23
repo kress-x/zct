@@ -688,4 +688,126 @@ const templates = [_]Template{
     \\    return xs[i + 1 ..];
     \\}
     , .args = roundByte },
+    .{ .text =
+    \\/// A law by induction, over a function that a claim unfolds.
+    \\//@ ensures |n| n <= xs.len
+    \\//@ decreases xs.len
+    \\fn occurs$0(xs: []const u8, v: u8) usize {
+    \\    if (xs.len == 0) return 0;
+    \\    const rest = occurs$0(xs[1..], v);
+    \\    return if (xs[0] == v) rest + 1 else rest;
+    \\}
+    \\
+    \\//@ law
+    \\//@ decreases xs.len
+    \\fn occursTwo$0(xs: []const u8, v: u8, w: u8) void {
+    \\    assert(v != w);
+    \\    //@ if (xs.len > 0) occursTwo$0(xs[1..], v, w);
+    \\    assert(occurs$0(xs, v) + occurs$0(xs, w) <= xs.len);
+    \\}
+    \\
+    \\/// A spec function in a postcondition, and a law that a body uses.
+    \\//@ spec
+    \\fn within$0(x: u8, limit: u8) bool {
+    \\    return x <= limit;
+    \\}
+    \\
+    \\//@ ensures |r| within$0(r, $1)
+    \\fn capped$0(x: u8) u8 {
+    \\    return if (x > $1) $1 else x;
+    \\}
+    \\
+    \\fn both$0(xs: []const u8) usize {
+    \\    //@ occursTwo$0(xs, 0, 1);
+    \\    return occurs$0(xs, 0) + occurs$0(xs, 1);
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\/// A type that owns memory: `init` gives it up only when it succeeds, and
+    \\/// `deinit` frees it.
+    \\const Buffer$0 = struct {
+    \\    data: []u8,
+    \\    marks: []u8,
+    \\
+    \\    fn init(gpa: Allocator, n: usize) !Buffer$0 {
+    \\        const data = try gpa.alloc(u8, n);
+    \\        errdefer gpa.free(data);
+    \\        const marks = try gpa.alloc(u8, $1);
+    \\        if (data.len > 0) data[0] = 1;
+    \\        return .{ .data = data, .marks = marks };
+    \\    }
+    \\
+    \\    fn deinit(b: *Buffer$0, gpa: Allocator) void {
+    \\        gpa.free(b.data);
+    \\        gpa.free(b.marks);
+    \\    }
+    \\
+    \\    fn resize(b: *Buffer$0, gpa: Allocator, n: usize) !void {
+    \\        const data = try gpa.alloc(u8, n);
+    \\        gpa.free(b.data);
+    \\        b.data = data;
+    \\    }
+    \\};
+    \\
+    \\fn useBuffer$0(gpa: Allocator, n: usize) !usize {
+    \\    var b: Buffer$0 = try .init(gpa, n);
+    \\    defer b.deinit(gpa);
+    \\    for (0..3) |i| try b.resize(gpa, i);
+    \\    return b.data.len;
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\/// A struct that borrows its source, which outlives it.
+    \\const Reader$0 = struct {
+    \\    source: []const u8,
+    \\    at: usize = 0,
+    \\
+    \\    fn next(r: *Reader$0) ?u8 {
+    \\        if (r.at >= r.source.len) return null;
+    \\        const c = r.source[r.at];
+    \\        r.at += 1;
+    \\        return c;
+    \\    }
+    \\};
+    \\
+    \\fn readAll$0(gpa: Allocator, text: []const u8) !usize {
+    \\    const copy = try gpa.dupe(u8, text);
+    \\    defer gpa.free(copy);
+    \\    var r: Reader$0 = .{ .source = copy };
+    \\    while (r.next()) |c| {
+    \\        if (c == $1) break;
+    \\    }
+    \\    return r.at;
+    \\}
+    \\
+    \\/// The result borrows from `a`, so `b` may end first.
+    \\//@ ensures |r| borrows(r, a)
+    \\fn trimmed$0(a: []const u8, b: []const u8) []const u8 {
+    \\    if (b.len > a.len) return a;
+    \\    return a[b.len..];
+    \\}
+    \\
+    \\fn trimmedUse$0(gpa: Allocator, a: []const u8) !usize {
+    \\    const b = try gpa.dupe(u8, "x");
+    \\    const r = trimmed$0(a, b);
+    \\    gpa.free(b);
+    \\    return r.len;
+    \\}
+    , .args = roundByte },
+    .{ .text =
+    \\/// An arena frees what it made, and a write through a new allocation keeps
+    \\/// what is known about other memory.
+    \\fn inArena$0(gpa: Allocator, xs: []const u8) !u8 {
+    \\    if (xs.len == 0 or xs[0] != $1) return 0;
+    \\    var state: std.heap.ArenaAllocator = .init(gpa);
+    \\    defer state.deinit();
+    \\    const buf = try state.allocator().alloc(u8, 2);
+    \\    buf[0] = 1;
+    \\    buf[1] = xs[0];
+    \\    assert(xs[0] == $1);
+    \\    var list: std.ArrayList([]const u8) = .empty;
+    \\    try list.append(state.allocator(), buf);
+    \\    return buf[0];
+    \\}
+    , .args = roundByte },
 };

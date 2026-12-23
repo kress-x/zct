@@ -202,7 +202,7 @@ fn payload(xs: []const u8, x: u8) u8 {
 }
 // expect: 68:5: note: 'std.sort.pdq' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 68:30: note: 'std.sort.asc' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: zct: 26 functions checked, 0 laws proven, 0 trusted, 2 unchecked calls, 0 calls from unchecked code
+// expect: zct: 26 functions checked, 0 laws proven, 0 trusted, 2 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
 
 test "each function runs on values that do not trap" {
     var xs = [_]u8{ 3, 0, 1 };

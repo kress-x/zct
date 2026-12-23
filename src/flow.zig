@@ -1,0 +1,1321 @@
+//! Makes the `Flow` of a checked function, which the ownership passes
+//! analyze (`ownership.zig`; design D8), from its syntax tree and what its
+//! translation found: the type of each expression and the callee of each
+//! call. Provisional name.
+//!
+//! A flow keeps only values that may hold a pointer. Code that the
+//! translation did not reach has no types and so no events.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+const Node = Ast.Node;
+const ownership = @import("ownership.zig");
+const timing = @import("timing.zig");
+const translate = @import("translate.zig");
+const Cell = ownership.Cell;
+const Place = ownership.Place;
+const Type = translate.Type;
+const Translation = translate.Translation;
+
+/// The flow of the function that `t` translated, allocated from `arena`.
+pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
+    const outer = timing.enter(.flow);
+    defer timing.leave(outer);
+    const tree = t.file.tree;
+    var b: Builder = .{ .arena = arena, .t = t, .tree = tree };
+    _ = try b.newBlock();
+    var params: std.ArrayList(?Cell) = .empty;
+    for (t.params) |param| {
+        const cell: ?Cell = if (try b.holds(param.value.ty)) try b.newCell(.{ .name = param.name, .param = @intCast(params.items.len) }) else null;
+        try params.append(arena, cell);
+        try b.names.append(arena, .{ .name = param.name, .cell = cell, .ty = param.value.ty });
+    }
+    const body = tree.nodeData(t.node).node_and_node[1];
+    try b.open(.{});
+    try b.block(body);
+    try b.close(tree.lastToken(body));
+    try b.emit(tree.lastToken(body), .{ .leave = .{ .value = null } });
+    var names: std.ArrayList([]const u8) = .empty;
+    for (t.params) |param| try names.append(arena, param.name);
+    var borrows: std.ArrayList(ownership.Borrows) = .empty;
+    for (t.contract.borrows) |line| {
+        const at = line.expr.offset(line.expr.tree.firstToken(line.expr.node));
+        if (translate.borrowed(line, names.items)) |param|
+            try borrows.append(arena, .{ .param = param, .at = at })
+        else
+            try t.file.fail(at, "'borrows' takes the name after 'ensures' and a parameter, as in '//@ ensures |r| borrows(r, p)'", .{});
+    }
+    var ret = t.return_type;
+    while (ret == .optional or ret == .error_union) ret = payload(ret);
+    return .{
+        .borrows = borrows.items,
+        .points = ret == .pointer or ret == .slice,
+        .key = .{ .unit = t.file.index, .node = @backingInt(t.node) },
+        .name = tree.tokenSlice(t.fn_token + 1),
+        .at = tree.tokenStart(t.fn_token + 1),
+        .params = params.items,
+        .cells = b.cells,
+        .blocks = b.blocks.items,
+    };
+}
+
+/// What an optional or an error union of type `ty` wraps.
+fn payload(ty: Type) Type {
+    return switch (ty) {
+        .optional => |o| o.child.*,
+        .error_union => |e| e.payload.*,
+        else => ty,
+    };
+}
+
+/// How long the text of an expression in a message may be.
+const max_text = 60;
+
+/// The type of what a `catch` or an `else` captures.
+const caught: Type = .{ .error_set = .{ .name = "error" } };
+
+/// The value of an expression: the cell that holds it, if it may hold a
+/// pointer.
+const Value = struct {
+    cell: ?Cell = null,
+    ty: Type,
+    /// The variable, or the part of one, that it was read from.
+    origin: ?Cell = null,
+};
+
+const Located = struct { place: ?Place, ty: Type };
+
+const Named = struct { name: []const u8, cell: ?Cell, ty: Type };
+
+const Scope = struct {
+    cells: std.ArrayList(Cell) = .empty,
+    /// The `defer` and `errdefer` statements so far.
+    deferred: std.ArrayList(Node.Index) = .empty,
+    label: ?[]const u8 = null,
+    loop: bool = false,
+    /// Where `break` and `continue` go, and the cell for its value.
+    after: ?u32 = null,
+    again: ?u32 = null,
+    result: ?Cell = null,
+};
+
+const Builder = struct {
+    arena: Allocator,
+    t: *Translation,
+    tree: Ast,
+    cells: std.ArrayList(ownership.CellInfo) = .empty,
+    blocks: std.ArrayList(ownership.Block) = .empty,
+    /// The block that events go to, or null after a jump.
+    here: ?u32 = 0,
+    scopes: std.ArrayList(Scope) = .empty,
+    names: std.ArrayList(Named) = .empty,
+
+    fn newBlock(b: *Builder) Allocator.Error!u32 {
+        try b.blocks.append(b.arena, .{});
+        return @intCast(b.blocks.items.len - 1);
+    }
+
+    fn newCell(b: *Builder, info: ownership.CellInfo) Allocator.Error!Cell {
+        try b.cells.append(b.arena, info);
+        return @intCast(b.cells.items.len - 1);
+    }
+
+    /// A cell for a value that no name holds, until its statement ends.
+    fn temporary(b: *Builder, name: []const u8) Allocator.Error!Cell {
+        const cell = try b.newCell(.{ .name = name, .temporary = true });
+        try b.scopes.items[b.scopes.items.len - 1].cells.append(b.arena, cell);
+        return cell;
+    }
+
+    fn child(b: *Builder, parent: Cell, part: []const u8, deinit: ?ownership.Key) Allocator.Error!Cell {
+        for (b.cells.items, 0..) |info, i| {
+            if (info.parent == parent and std.mem.eql(u8, info.part, part)) return @intCast(i);
+        }
+        const name = b.cells.items[parent].name;
+        return b.newCell(.{
+            .name = if (std.mem.eql(u8, part, "*")) name else try std.fmt.allocPrint(b.arena, "{s}.{s}", .{ name, part }),
+            .parent = parent,
+            .part = part,
+            .deinit = deinit,
+        });
+    }
+
+    fn emit(b: *Builder, token: Ast.TokenIndex, op: ownership.Op) Allocator.Error!void {
+        const block_ = b.here orelse return;
+        try b.blocks.items[block_].events.append(b.arena, .{ .at = b.tree.tokenStart(token), .op = op });
+    }
+
+    fn jump(b: *Builder, to: u32) Allocator.Error!void {
+        if (b.here) |from| try b.blocks.items[from].next.append(b.arena, to);
+        b.here = null;
+    }
+
+    /// Starts a new block that follows this one, and returns it.
+    fn fork(b: *Builder) Allocator.Error!u32 {
+        const to = try b.newBlock();
+        if (b.here) |from| try b.blocks.items[from].next.append(b.arena, to);
+        return to;
+    }
+
+    // Scopes.
+
+    fn open(b: *Builder, scope: Scope) Allocator.Error!void {
+        try b.scopes.append(b.arena, scope);
+    }
+
+    /// Ends the innermost scope, where control reaches `token`.
+    fn close(b: *Builder, token: Ast.TokenIndex) Allocator.Error!void {
+        try b.unwind(b.scopes.items.len - 1, .scope, token);
+        _ = b.scopes.pop();
+    }
+
+    /// Runs what is deferred and ends the variables of the scopes from the
+    /// innermost out to `depth`, which stay open for the code after a jump.
+    fn unwind(b: *Builder, depth: usize, exit: ownership.Exit, token: Ast.TokenIndex) Allocator.Error!void {
+        if (b.here == null) return;
+        const saved = try b.arena.dupe(Scope, b.scopes.items);
+        const names = b.names.items.len;
+        while (b.scopes.items.len > depth) {
+            const last = b.scopes.items.len - 1;
+            const deferred = b.scopes.items[last].deferred.items;
+            for (0..deferred.len) |n| {
+                const node = deferred[deferred.len - 1 - n];
+                if (b.tree.nodeTag(node) == .@"defer" or exit == .failure) try b.statement(b.tree.nodeData(node).node);
+            }
+            var i = b.scopes.items[last].cells.items.len;
+            while (i > 0) {
+                i -= 1;
+                try b.emit(token, .{ .end = .{ .cell = b.scopes.items[last].cells.items[i], .exit = exit } });
+            }
+            _ = b.scopes.pop();
+        }
+        b.scopes.clearRetainingCapacity();
+        try b.scopes.appendSlice(b.arena, saved);
+        b.names.shrinkRetainingCapacity(names);
+    }
+
+    /// Leaves the function with an error, from `token`.
+    fn fail(b: *Builder, token: Ast.TokenIndex) Allocator.Error!void {
+        try b.unwind(0, .failure, token);
+        try b.emit(token, .{ .leave = .{ .value = null, .failure = true } });
+        b.here = null;
+    }
+
+    fn named(b: *Builder, name: []const u8) ?Named {
+        var i = b.names.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, b.names.items[i].name, name)) return b.names.items[i];
+        }
+        return null;
+    }
+
+    /// Declares the variable `name` in the innermost scope.
+    fn declare(b: *Builder, name: []const u8, ty: Type) Allocator.Error!?Cell {
+        const cell = try b.newCell(.{ .name = name });
+        try b.scopes.items[b.scopes.items.len - 1].cells.append(b.arena, cell);
+        try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty });
+        return cell;
+    }
+
+    // Types.
+
+    /// Whether a value of type `ty` may hold a pointer or need a `deinit`.
+    fn holds(b: *Builder, ty: Type) Allocator.Error!bool {
+        return switch (ty) {
+            .int, .comptime_int, .bool, .float, .void, .enumeration, .error_set => false,
+            .slice, .pointer => true,
+            .array => |a| b.holds(a.elem.*),
+            .optional => |o| b.holds(o.child.*),
+            .error_union => |e| b.holds(e.payload.*),
+            .unknown => |u| !translate.never(ty) and !b.flat(u),
+            .structure, .tagged_union => |c| {
+                if (c.table()) return true;
+                if (try b.deinitOf(ty) != null) return true;
+                for (try b.t.membersOf(ty)) |m| if (try b.holds(m.ty.*)) return true;
+                return false;
+            },
+        };
+    }
+
+    /// Whether the type `u`, which zct cannot read, is a packed struct or an
+    /// enum, so that its values hold no pointer that code can use.
+    fn flat(b: *Builder, u: Type.Unknown) bool {
+        if (u.unit == translate.Table.std_unit) return false;
+        const tree = b.t.file.unitAt(u.unit).tree;
+        const decl = tree.fullVarDecl(u.node orelse return false) orelse return false;
+        var buffer: [2]Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, decl.ast.init_node.unwrap() orelse return false) orelse return false;
+        if (tree.tokenTag(container.ast.main_token) == .keyword_enum) return true;
+        return if (container.layout_token) |token| tree.tokenTag(token) == .keyword_packed else false;
+    }
+
+    /// What declares the `deinit` of the type `ty`, or of what it wraps.
+    const Deinit = struct { key: ?ownership.Key, library: bool };
+
+    fn deinitOf(b: *Builder, ty: Type) Allocator.Error!?Deinit {
+        const c = switch (ty) {
+            .structure, .tagged_union => |c| c,
+            .optional => |o| return b.deinitOf(o.child.*),
+            .error_union => |e| return b.deinitOf(e.payload.*),
+            .unknown => |u| try b.t.unreadContainer(u) orelse return null,
+            else => return null,
+        };
+        const at = try b.t.followed(try b.t.memberOf(c, "deinit") orelse return null) orelse return null;
+        const f = switch (at) {
+            .std => return .{ .key = null, .library = true },
+            .declared => |d| d,
+        };
+        const library = f.unit == translate.Table.std_unit or b.t.file.libraryFile(f.unit) != null;
+        return .{ .key = if (library) null else .{ .unit = f.unit, .node = @backingInt(f.decl) }, .library = library };
+    }
+
+    fn typeOf(b: *Builder, node: Node.Index) Type {
+        return b.t.types.get(node) orelse .void;
+    }
+
+    fn text(b: *Builder, node: Node.Index) Allocator.Error![]const u8 {
+        const all = try translate.collapsed(b.arena, translate.nodeText(b.tree, node));
+        if (all.len <= max_text) return all;
+        var end: usize = max_text - 3;
+        while (all[end] & 0xc0 == 0x80) end -= 1;
+        return std.fmt.allocPrint(b.arena, "{s}...", .{all[0..end]});
+    }
+
+    // Places.
+
+    /// The place that `node` names, evaluating what leads to it. It has no
+    /// place if it is no part of what a cell holds.
+    fn located(b: *Builder, node: Node.Index) Allocator.Error!Located {
+        const tree = b.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => if (b.named(tree.tokenSlice(tree.nodeMainToken(node)))) |x| {
+                return .{ .place = if (x.cell) |c| .{ .cell = c } else null, .ty = x.ty };
+            } else return .{ .place = null, .ty = b.typeOf(node) },
+            .grouped_expression => return b.located(tree.nodeData(node).node_and_token[0]),
+            .unwrap_optional => {
+                const x = try b.located(tree.nodeData(node).node_and_token[0]);
+                if (x.place) |p| if (!p.deref and p.path.len == 0) try b.emit(tree.nodeMainToken(node), .{ .present = p.cell });
+                return .{ .place = x.place, .ty = payload(x.ty) };
+            },
+            .deref => {
+                const x = try b.located(tree.nodeData(node).node);
+                const ty = if (x.ty == .pointer) x.ty.pointer.child.* else b.typeOf(node);
+                return .{ .place = try b.behind(x.place orelse return .{ .place = null, .ty = ty }, ty), .ty = ty };
+            },
+            .field_access => {
+                const lhs, const token = tree.nodeData(node).node_and_token;
+                var x = try b.located(lhs);
+                const name = tree.tokenSlice(token);
+                var ty = b.typeOf(node);
+                if (x.place == null) return .{ .place = null, .ty = ty };
+                if (x.ty == .pointer) {
+                    const inner = x.ty.pointer.child.*;
+                    // `p.len` of a pointer to an array is no read.
+                    x = .{ .place = try b.behind(x.place.?, inner), .ty = inner };
+                }
+                const p = x.place.?;
+                if (x.ty == .slice) return .{ .place = p, .ty = ty };
+                // The translation records no type for the left side of `=`.
+                if (b.t.types.get(node) == null and x.ty == .structure and !x.ty.structure.table()) {
+                    for (try b.t.membersOf(x.ty)) |m| if (std.mem.eql(u8, m.name, name)) {
+                        ty = m.ty.*;
+                    };
+                }
+                if (!p.deref and p.path.len == 0 and try b.holds(ty)) {
+                    const owner = try b.deinitOf(x.ty);
+                    return .{ .place = .{ .cell = try b.child(p.cell, name, if (owner) |o| o.key else null) }, .ty = ty };
+                }
+                return .{ .place = .{ .cell = p.cell, .deref = p.deref, .far = p.far, .path = try std.mem.concat(b.arena, []const u8, &.{ p.path, &.{name} }) }, .ty = ty };
+            },
+            .array_access => {
+                const lhs, const index = tree.nodeData(node).node_and_node;
+                const x = try b.located(lhs);
+                _ = try b.value(index);
+                const ty = b.t.types.get(node) orelse switch (x.ty) {
+                    .slice => |s| s.elem.*,
+                    .array => |a| a.elem.*,
+                    else => .void,
+                };
+                const p = x.place orelse return .{ .place = null, .ty = ty };
+                if (x.ty == .array) return .{ .place = .{ .cell = p.cell, .deref = p.deref, .far = p.far, .path = try std.mem.concat(b.arena, []const u8, &.{ p.path, &.{"[]"} }) }, .ty = ty };
+                return .{ .place = if (p.deref or p.path.len > 0) deeper(p) else .{ .cell = p.cell, .deref = true }, .ty = ty };
+            },
+            .@"orelse", .@"catch" => if (leaves(tree, tree.nodeData(node).node_and_node[1])) {
+                // The payload stays where it is.
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const x = try b.located(lhs);
+                const cell = b.exact(x.place);
+                const ok = try b.newBlock();
+                const bad = try b.newBlock();
+                try b.found(tree.firstToken(node), cell, ok, bad);
+                b.here = bad;
+                const names = b.names.items.len;
+                const main = tree.nodeMainToken(node);
+                if (tree.nodeTag(node) == .@"catch" and tree.tokenTag(main + 1) == .pipe) {
+                    try b.names.append(b.arena, .{ .name = tree.tokenSlice(main + 2), .cell = null, .ty = caught });
+                }
+                _ = try b.value(rhs);
+                b.names.shrinkRetainingCapacity(names);
+                b.here = ok;
+                return .{ .place = x.place, .ty = payload(x.ty) };
+            },
+            else => {},
+        }
+        const v = try b.value(node);
+        return .{ .place = if (v.cell) |c| .{ .cell = c } else null, .ty = v.ty };
+    }
+
+    /// Whether control leaves the expression that `node` is a part of there.
+    fn leaves(tree: Ast, node: Node.Index) bool {
+        return switch (tree.nodeTag(node)) {
+            .@"return", .@"break", .@"continue", .unreachable_literal => true,
+            .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@panic"),
+            else => false,
+        };
+    }
+
+    /// The cell that `place` is, and not only something in it.
+    fn exact(b: *Builder, place: ?Place) ?Cell {
+        _ = b;
+        const p = place orelse return null;
+        return if (p.deref or p.path.len > 0) null else p.cell;
+    }
+
+    /// What the pointer at `p` points at, of type `ty`.
+    fn behind(b: *Builder, p: Place, ty: Type) Allocator.Error!Place {
+        if (p.deref or p.path.len > 0) return deeper(p);
+        if (try b.holds(ty)) return .{ .cell = try b.child(p.cell, "*", null) };
+        return .{ .cell = p.cell, .deref = true };
+    }
+
+    /// What a pointer inside what `p` is points at.
+    fn deeper(p: Place) Place {
+        return .{ .cell = p.cell, .deref = true, .far = true };
+    }
+
+    /// The value at the place that `node` names.
+    fn loaded(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const x = try b.located(node);
+        const p = x.place orelse return .{ .ty = x.ty };
+        return b.load(b.tree.firstToken(node), p, x.ty, try b.text(node));
+    }
+
+    fn load(b: *Builder, token: Ast.TokenIndex, p: Place, ty: Type, name: []const u8) Allocator.Error!Value {
+        if (!try b.holds(ty)) {
+            try b.emit(token, .{ .read = p });
+            return .{ .ty = ty };
+        }
+        // A value that no name holds yet needs no second cell.
+        if (b.exact(p) != null and b.cells.items[p.cell].temporary) return .{ .cell = p.cell, .ty = ty };
+        const to = try b.temporary(name);
+        try b.emit(token, .{ .load = .{ .to = to, .from = p } });
+        return .{ .cell = to, .ty = ty, .origin = b.exact(p) };
+    }
+
+    // Expressions.
+
+    fn plain(ty: Type) Value {
+        return .{ .ty = ty };
+    }
+
+    /// Where `x` is used after a branch: `to` gets it.
+    fn give(b: *Builder, token: Ast.TokenIndex, to: ?Cell, x: Value) Allocator.Error!void {
+        const cell = to orelse return;
+        const from = x.cell orelse return b.emit(token, .{ .plain = cell });
+        const moves = x.origin != null and try b.deinitOf(x.ty) != null;
+        try b.emit(token, .{ .assign = .{ .to = cell, .from = from, .origin = if (moves) x.origin else null } });
+    }
+
+    fn value(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        const main = tree.nodeMainToken(node);
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const name = tree.tokenSlice(main);
+                if (b.named(name) != null) return b.loaded(node);
+                return b.constant(node);
+            },
+            .field_access => {
+                var root = node;
+                while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+                if (tree.nodeTag(root) == .identifier and b.named(tree.tokenSlice(tree.nodeMainToken(root))) == null) return b.constant(node);
+                return b.loaded(node);
+            },
+            .enum_literal => return b.constant(node),
+            .array_access, .deref, .unwrap_optional => return b.loaded(node),
+            .grouped_expression => return b.value(tree.nodeData(node).node_and_token[0]),
+            .address_of => return b.address(node),
+            .slice_open, .slice, .slice_sentinel => return b.slice(node),
+            .@"try" => {
+                const x = try b.value(tree.nodeData(node).node);
+                if (x.ty != .error_union) return x;
+                const ok = try b.fork();
+                const bad = try b.fork();
+                b.here = bad;
+                if (x.cell) |c| try b.emit(token, .{ .absent = c });
+                try b.fail(token);
+                b.here = ok;
+                if (x.cell) |c| try b.emit(token, .{ .present = c });
+                return .{ .cell = x.cell, .ty = payload(x.ty), .origin = x.origin };
+            },
+            .@"catch", .@"orelse" => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const x = try b.value(lhs);
+                const ty = payload(x.ty);
+                const to: ?Cell = if (x.cell != null) try b.temporary(try b.text(node)) else null;
+                const ok = try b.fork();
+                const bad = try b.fork();
+                const after = try b.newBlock();
+                b.here = bad;
+                if (x.cell) |c| try b.emit(token, .{ .absent = c });
+                const names = b.names.items.len;
+                if (tree.nodeTag(node) == .@"catch" and tree.tokenTag(main + 1) == .pipe) {
+                    try b.names.append(b.arena, .{ .name = tree.tokenSlice(main + 2), .cell = null, .ty = caught });
+                }
+                const y = try b.value(rhs);
+                b.names.shrinkRetainingCapacity(names);
+                if (b.here != null) try b.give(main, to, y);
+                try b.jump(after);
+                b.here = ok;
+                if (x.cell) |c| try b.emit(token, .{ .present = c });
+                try b.give(main, to, .{ .cell = x.cell, .ty = ty, .origin = x.origin });
+                try b.jump(after);
+                b.here = after;
+                return .{ .cell = to, .ty = ty };
+            },
+            .call_one, .call_one_comma, .call, .call_comma => return b.call(node),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return b.builtin(node),
+            .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma => return b.structure(node),
+            .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma, .array_init, .array_init_comma, .array_init_one, .array_init_one_comma => {
+                const ty = b.typeOf(node);
+                var buffer: [2]Node.Index = undefined;
+                const elements = tree.fullArrayInit(&buffer, node).?.ast.elements;
+                // `.{}` for a struct is an array literal to the parser.
+                if (elements.len == 0) return b.constant(node);
+                var to: ?Cell = null;
+                for (elements) |element| {
+                    const x = try b.value(element);
+                    const from = x.cell orelse continue;
+                    if (to == null) {
+                        to = try b.temporary(try b.text(node));
+                        try b.emit(token, .{ .plain = to.? });
+                    }
+                    try b.emit(token, .{ .join = .{ .to = to.?, .from = from } });
+                }
+                return .{ .cell = to, .ty = ty };
+            },
+            .if_simple, .@"if" => return b.conditional(node),
+            .@"switch", .switch_comma => return b.switched(node),
+            .while_simple, .while_cont, .@"while" => return b.whileLoop(node),
+            .for_simple, .@"for" => return b.forLoop(node),
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                const label = translate.blockLabel(tree, node);
+                const ty = b.typeOf(node);
+                const to: ?Cell = if (label != null and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+                const after = try b.newBlock();
+                const names = b.names.items.len;
+                try b.open(.{ .label = label, .after = after, .result = to });
+                try b.open(.{});
+                try b.block(node);
+                try b.close(tree.lastToken(node));
+                b.names.shrinkRetainingCapacity(names);
+                _ = b.scopes.pop();
+                try b.jump(after);
+                b.here = after;
+                return .{ .cell = to, .ty = ty };
+            },
+            .@"return" => {
+                try b.returned(node);
+                return plain(.void);
+            },
+            .@"break", .@"continue" => {
+                try b.jumped(node);
+                return plain(.void);
+            },
+            .unreachable_literal => {
+                b.here = null;
+                return plain(.void);
+            },
+            .bool_and, .bool_or, .bool_not => {
+                const yes = try b.newBlock();
+                const no = try b.newBlock();
+                const after = try b.newBlock();
+                try b.condition(node, yes, no);
+                b.here = yes;
+                try b.jump(after);
+                b.here = no;
+                try b.jump(after);
+                b.here = after;
+                return plain(.bool);
+            },
+            .negation, .negation_wrap, .bit_not => {
+                _ = try b.value(tree.nodeData(node).node);
+                return plain(b.typeOf(node));
+            },
+            .@"comptime", .@"nosuspend" => return b.value(tree.nodeData(node).node),
+            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .add_wrap, .add_sat, .sub, .sub_wrap, .sub_sat, .mul, .mul_wrap, .mul_sat, .div, .mod, .shl, .shl_sat, .shr, .bit_and, .bit_or, .bit_xor, .array_cat, .merge_error_sets => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                _ = try b.value(lhs);
+                _ = try b.value(rhs);
+                return plain(b.typeOf(node));
+            },
+            else => return plain(b.typeOf(node)),
+        }
+    }
+
+    /// The value of `node`, which names no variable: only one with a
+    /// `deinit`, such as `.empty`, matters.
+    fn constant(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const ty = b.typeOf(node);
+        if (ty == .optional or ty == .error_union or try b.deinitOf(ty) == null) return plain(ty);
+        const token = b.tree.firstToken(node);
+        const name = try b.text(node);
+        const to = try b.temporary(name);
+        try b.emit(token, .{ .build = .{ .to = to, .text = name } });
+        return .{ .cell = to, .ty = ty };
+    }
+
+    fn address(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const operand = tree.nodeData(node).node;
+        const ty = b.typeOf(node);
+        var buffer: [2]Node.Index = undefined;
+        if (translate.dotLiteral(tree, operand) or tree.fullArrayInit(&buffer, operand) != null) {
+            const x = try b.value(operand);
+            return .{ .cell = x.cell, .ty = ty };
+        }
+        const x = try b.located(operand);
+        const p = x.place orelse return plain(ty);
+        const to = try b.temporary(try b.text(node));
+        try b.emit(tree.firstToken(node), .{ .borrow = .{ .to = to, .of = p } });
+        return .{ .cell = to, .ty = ty };
+    }
+
+    fn slice(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const full = tree.fullSlice(node).?;
+        const x = try b.located(full.ast.sliced);
+        _ = try b.value(full.ast.start);
+        if (full.ast.end.unwrap()) |end| _ = try b.value(end);
+        const ty = b.typeOf(node);
+        const p = x.place orelse return plain(ty);
+        const to = try b.temporary(try b.text(node));
+        const of: Place = if (x.ty == .array)
+            p
+        else if (p.deref or p.path.len > 0) deeper(p) else .{ .cell = p.cell, .deref = true };
+        try b.emit(tree.firstToken(node), .{ .borrow = .{ .to = to, .of = of } });
+        return .{ .cell = to, .ty = ty };
+    }
+
+    fn structure(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        const ty = b.typeOf(node);
+        var buffer: [2]Node.Index = undefined;
+        const full = tree.fullStructInit(&buffer, node).?;
+        // Of a literal without a known type, the fields count.
+        const known = b.t.types.contains(node);
+        if (known and !try b.holds(ty)) {
+            for (full.ast.fields) |field| _ = try b.value(field);
+            return plain(ty);
+        }
+        const deinit = try b.deinitOf(ty);
+        const name = try b.text(node);
+        const to = try b.temporary(name);
+        try b.emit(token, .{ .plain = to });
+        for (full.ast.fields) |field| {
+            const x = try b.value(field);
+            if (x.cell == null) continue;
+            // `.name = value`.
+            const part = tree.tokenSlice(tree.firstToken(field) - 2);
+            try b.give(tree.firstToken(field), try b.child(to, part, if (deinit) |d| d.key else null), x);
+        }
+        if (deinit != null) try b.emit(token, .{ .build = .{ .to = to, .text = name } });
+        return .{ .cell = to, .ty = if (known) ty else .{ .unknown = .{ .name = name, .unit = translate.Table.std_unit } } };
+    }
+
+    fn builtin(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        const name = tree.tokenSlice(token);
+        var buffer: [2]Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, node).?;
+        if (std.mem.eql(u8, name, "@memcpy") or std.mem.eql(u8, name, "@memset") or std.mem.eql(u8, name, "@memmove")) {
+            const to = try b.value(params[0]);
+            _ = try b.value(params[1]);
+            if (to.cell) |c| try b.emit(token, .{ .write = .{ .cell = to.origin orelse c, .deref = true } });
+            return plain(.void);
+        }
+        var last: Value = plain(b.typeOf(node));
+        for (params) |param| last = try b.value(param);
+        if (std.mem.eql(u8, name, "@panic")) b.here = null;
+        for ([_][]const u8{ "@as", "@constCast", "@alignCast", "@ptrCast", "@volatileCast" }) |through| {
+            if (std.mem.eql(u8, name, through)) return .{ .cell = last.cell, .ty = b.typeOf(node), .origin = last.origin };
+        }
+        return plain(b.typeOf(node));
+    }
+
+    // Calls.
+
+    fn call(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        var buffer: [1]Node.Index = undefined;
+        const full = tree.fullCall(&buffer, node).?;
+        const called = b.t.made.get(node) orelse {
+            for (full.ast.params) |param| _ = try b.value(param);
+            return plain(b.typeOf(node));
+        };
+        const fn_expr = full.ast.fn_expr;
+        const method = tree.tokenSlice(tree.lastToken(fn_expr));
+        const receiver: ?Node.Index = if (called.receiver != null) tree.nodeData(fn_expr).node_and_token[0] else null;
+        const nodes = if (receiver) |r| try std.mem.concat(b.arena, Node.Index, &.{ &.{r}, full.ast.params }) else full.ast.params;
+        const ret = called.ret orelse b.typeOf(node);
+        const name = try b.text(node);
+
+        const allocates = if (called.receiver) |ty| translate.isAllocator(if (ty == .pointer) ty.pointer.child.* else ty) else false;
+        if (allocates) if (try b.allocation(node, method, nodes, ret, name)) |result| return result;
+
+        // Zig takes the addresses once it has evaluated the arguments.
+        var borrows: std.ArrayList(Borrow) = .empty;
+        var args: std.ArrayList(ownership.Arg) = .empty;
+        var kinds: std.ArrayList(Type) = .empty;
+        var source: std.ArrayList(Cell) = .empty;
+        var arena = false;
+        for (nodes, 0..) |arg, i| {
+            if (try b.passed(arg, if (i < called.params.len) called.params[i] else null, receiver != null and i == 0, &borrows)) |a| {
+                var known = a.arg;
+                known.container = if (try b.deinitOf(payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty))) |d| d.library else false;
+                known.kept = !called.checked and called.function != null and i < called.generic.len and called.generic[i];
+                known.lost = called.function == null;
+                if (translate.isAllocator(a.ty)) {
+                    if (std.ascii.findIgnoreCase(try b.text(arg), "arena") != null) arena = true;
+                    if (known.value) |c| try source.append(b.arena, c);
+                }
+                try args.append(b.arena, known);
+                try kinds.append(b.arena, a.ty);
+            } else if (called.values[i]) {
+                try args.append(b.arena, .{ .cell = null, .value = null });
+                try kinds.append(b.arena, .void);
+            }
+        }
+        const deinit = if (receiver) |_| try b.deinitOf(if (called.receiver.? == .pointer) called.receiver.?.pointer.child.* else called.receiver.?) else null;
+        const ends = deinit != null and std.mem.eql(u8, method, "deinit");
+        const list = args.items;
+        for (borrows.items) |x| {
+            // `x.deinit()` uses `x` up, which is no other use of it.
+            if (ends and list[0].cell != null and list[0].value == x.to) continue;
+            try b.emit(token, .{ .borrow = .{ .to = x.to, .of = x.of } });
+        }
+        // Only a method that may change its receiver can keep an argument.
+        if (list.len == 0 or !list[0].mutable) for (list) |*a| {
+            a.kept = false;
+            a.lost = false;
+        };
+        // Without an allocator or something to change, a callee has nothing
+        // to allocate from.
+        const changes = for (list) |a| {
+            if (a.mutable) break true;
+        } else false;
+        const owned = deinit != null and deinit.?.library and handsOver(method);
+        if (owned) list[0].empties = true;
+        const inside = deinit != null and deinit.?.library and !owned and !ends and called.borrows.len == 0 and list.len > 0 and b.pointsInside(called.function);
+        const to: ?Cell = if (ret == .error_union or try b.holds(ret)) try b.temporary(name) else null;
+        if (called.receiver != null and translate.isAllocator(ret) and list.len > 0 and isRegion(called.receiver.?)) {
+            if (list[0].cell) |of| {
+                try b.emit(token, .{ .borrow = .{ .to = to.?, .of = .{ .cell = of }, .region = true } });
+                return .{ .cell = to, .ty = ret };
+            }
+        }
+        const c = try b.arena.create(ownership.Call);
+        const key: ?ownership.Key = if (called.function) |f| .{ .unit = f.unit, .node = @backingInt(f.decl) } else null;
+        c.* = .{
+            .gap = if (!ends and try b.gap(called, list, kinds.items, ret)) .{ .name = try b.text(fn_expr), .key = key } else null,
+            .callee = if (called.checked) .{ .unit = called.function.?.unit, .node = @backingInt(called.function.?.decl) } else null,
+            .args = list,
+            .borrows = try b.arena.dupe(u32, called.borrows),
+            .inside = inside,
+            .ends = if (ends) 0 else null,
+            .to = to,
+            .value = !called.stored and try b.deinitOf(ret) != null,
+            .owned = owned,
+            .idle = source.items.len == 0 and !arena and ((try b.deinitOf(ret) orelse Deinit{ .key = null, .library = false }).library or !changes),
+            .source = .{ .cells = source.items, .arena = arena },
+            .grows = deinit != null and !deinit.?.library,
+            .text = name,
+            .at = tree.tokenStart(token),
+        };
+        try b.emit(token, .{ .call = c });
+        if (translate.never(ret)) b.here = null;
+        return .{ .cell = to, .ty = ret };
+    }
+
+    /// Whether what the allocator of a `ty` makes needs no `free`: it ends
+    /// with the `ty`.
+    fn isRegion(ty: Type) bool {
+        const name = (if (ty == .pointer) ty.pointer.child.* else ty).name();
+        return std.mem.endsWith(u8, name, "ArenaAllocator") or std.mem.endsWith(u8, name, "FixedBufferAllocator");
+    }
+
+    /// Whether the method `name` of a library type returns what its receiver
+    /// owned.
+    fn handsOver(name: []const u8) bool {
+        for ([_][]const u8{ "toOwnedSlice", "toOwnedSliceSentinel", "toArrayList", "toManaged", "moveToUnmanaged", "move" }) |known| {
+            if (std.mem.eql(u8, name, known)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the method `f` of a library container returns pointers into
+    /// what the container holds, such as `addOne` or `getOrPut`, and no copy
+    /// of an element, such as `pop` or `fetchRemove`: its result type says.
+    fn pointsInside(b: *Builder, f: ?translate.Target.Function) bool {
+        const function = f orelse return false;
+        const tree = if (function.unit == translate.Table.std_unit) b.t.file.table.tree else b.t.file.unitAt(function.unit).tree;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, function.decl) orelse return false;
+        var at = proto.ast.return_type.unwrap() orelse return false;
+        while (true) switch (tree.nodeTag(at)) {
+            .optional_type => at = tree.nodeData(at).node,
+            .error_union => at = tree.nodeData(at).node_and_node[1],
+            .identifier => {
+                const name = tree.tokenSlice(tree.nodeMainToken(at));
+                return std.mem.eql(u8, name, "Entry") or std.mem.eql(u8, name, "GetOrPutResult") or std.mem.endsWith(u8, name, "Iterator");
+            },
+            else => return tree.fullPtrType(at) != null,
+        };
+    }
+
+    /// Whether a call of `called` with `args` of the types `kinds` may use up
+    /// or keep what it gets, or return something that the caller owns,
+    /// without zct knowing.
+    fn gap(b: *Builder, called: translate.Made, args: []const ownership.Arg, kinds: []const Type, ret: Type) Allocator.Error!bool {
+        if (called.checked) return false;
+        const result = try b.holds(ret);
+        var some = false;
+        var allocator = false;
+        var kept = false;
+        for (args, kinds) |arg, ty| {
+            if (arg.value == null) continue;
+            if (translate.isAllocator(ty)) allocator = true else some = true;
+            if (arg.kept) kept = true;
+        }
+        const f = called.function orelse return some or (allocator and result);
+        if (f.unit == translate.Table.std_unit) return false;
+        // The standard library frees nothing without an allocator, and keeps
+        // only what a container holds.
+        if (b.t.file.libraryFile(f.unit) != null and !allocator and !kept and !result) return false;
+        return some or (allocator and result);
+    }
+
+    const Borrow = struct { to: Cell, of: Place };
+
+    /// Evaluates the argument `node` for a parameter of type `param`, if
+    /// that is known. Null if it holds no pointer. An address goes to
+    /// `borrows`.
+    fn passed(b: *Builder, node: Node.Index, param: ?Type, receiver: bool, borrows: *std.ArrayList(Borrow)) Allocator.Error!?struct { arg: ownership.Arg, ty: Type } {
+        const tree = b.tree;
+        const by_address = tree.nodeTag(node) == .address_of and !translate.dotLiteral(tree, tree.nodeData(node).node);
+        if (by_address or receiver) {
+            const x = try b.located(if (by_address) tree.nodeData(node).node else node);
+            const p = x.place orelse return null;
+            if (by_address or (x.ty != .pointer and (param == null or param.? == .pointer))) {
+                const mutable = if (param) |ty| ty != .pointer or ty.pointer.mutable else true;
+                const to = try b.temporary(try b.text(node));
+                try borrows.append(b.arena, .{ .to = to, .of = p });
+                return .{ .arg = .{ .cell = b.exact(p), .value = to, .address = true, .mutable = mutable }, .ty = x.ty };
+            }
+            const v = try b.load(tree.firstToken(node), p, x.ty, try b.text(node));
+            const c = v.cell orelse return null;
+            return .{ .arg = .{ .cell = v.origin orelse c, .value = c, .mutable = mayWrite(param orelse x.ty) }, .ty = x.ty };
+        }
+        const v = try b.value(node);
+        const c = v.cell orelse return null;
+        return .{ .arg = .{ .cell = v.origin orelse c, .value = c, .mutable = mayWrite(param orelse v.ty) }, .ty = v.ty };
+    }
+
+    fn mayWrite(ty: Type) bool {
+        return switch (ty) {
+            .pointer => |p| p.mutable,
+            .slice => |s| s.mutable,
+            .optional => |o| mayWrite(o.child.*),
+            else => false,
+        };
+    }
+
+    /// The call `node` of the method `method` of a `std.mem.Allocator`, if
+    /// it makes a resource or uses one up.
+    fn allocation(b: *Builder, node: Node.Index, method: []const u8, nodes: []const Node.Index, ret: Type, name: []const u8) Allocator.Error!?Value {
+        const token = b.tree.firstToken(node);
+        const Does = enum { memory, item, free, destroy, renew };
+        const does = std.StaticStringMap(Does).initComptime(.{
+            .{ "alloc", .memory },          .{ "allocWithOptions", .memory }, .{ "allocSentinel", .memory },
+            .{ "alignedAlloc", .memory },   .{ "dupe", .memory },             .{ "dupeSentinel", .memory },
+            .{ "dupeZ", .memory },          .{ "print", .memory },            .{ "printSentinel", .memory },
+            .{ "create", .item },           .{ "alignedCreate", .item },      .{ "free", .free },
+            .{ "destroy", .destroy },       .{ "realloc", .renew },           .{ "remap", .renew },
+            .{ "reallocAdvanced", .renew },
+        }).get(method) orelse return null;
+        const allocator = try b.value(nodes[0]);
+        const source: ownership.Source = .{
+            .cells = if (allocator.cell) |c| try b.arena.dupe(Cell, &.{c}) else &.{},
+            .arena = std.ascii.findIgnoreCase(try b.text(nodes[0]), "arena") != null,
+        };
+        switch (does) {
+            .memory, .item => {
+                for (nodes[1..]) |arg| _ = try b.value(arg);
+                const to = try b.temporary(name);
+                try b.emit(token, .{ .fresh = .{ .to = to, .kind = if (does == .item) .item else .memory, .source = source, .text = name } });
+                return .{ .cell = to, .ty = ret };
+            },
+            .free, .destroy => {
+                const x = try b.located(b.whole(nodes[1]));
+                if (x.place) |p| if (p.deref or p.path.len > 0) try b.emit(token, .{ .read = p });
+                if (b.exact(x.place)) |c| try b.emit(token, .{ .take = .{ .of = c, .how = if (does == .free) .freed else .destroyed } });
+                return plain(.void);
+            },
+            .renew => {
+                const x = try b.located(b.whole(nodes[1]));
+                for (nodes[2..]) |arg| _ = try b.value(arg);
+                const to = try b.temporary(name);
+                const c = try b.arena.create(ownership.Call);
+                c.* = .{
+                    .callee = null,
+                    .args = try b.arena.dupe(ownership.Arg, &.{.{ .cell = b.exact(x.place), .value = null, .takes = true }}),
+                    .to = to,
+                    .owned = true,
+                    .source = source,
+                    .text = name,
+                    .at = b.tree.tokenStart(token),
+                };
+                try b.emit(token, .{ .call = c });
+                return .{ .cell = to, .ty = ret };
+            },
+        }
+    }
+
+    /// The allocation that `node` frees: `x` for `x[0..n]`, which is all of
+    /// it.
+    fn whole(b: *Builder, node: Node.Index) Node.Index {
+        const full = b.tree.fullSlice(node) orelse return node;
+        if (b.tree.nodeTag(full.ast.start) != .number_literal or !std.mem.eql(u8, translate.nodeText(b.tree, full.ast.start), "0")) return node;
+        return full.ast.sliced;
+    }
+
+    // Branches and loops.
+
+    /// Goes to `yes` if the condition `node` holds and to `no` otherwise.
+    fn condition(b: *Builder, node: Node.Index, yes: u32, no: u32) Allocator.Error!void {
+        const tree = b.tree;
+        switch (tree.nodeTag(node)) {
+            .grouped_expression => return b.condition(tree.nodeData(node).node_and_token[0], yes, no),
+            .bool_not => return b.condition(tree.nodeData(node).node, no, yes),
+            .bool_and => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const next = try b.newBlock();
+                try b.condition(lhs, next, no);
+                b.here = next;
+                return b.condition(rhs, yes, no);
+            },
+            .bool_or => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const next = try b.newBlock();
+                try b.condition(lhs, yes, next);
+                b.here = next;
+                return b.condition(rhs, yes, no);
+            },
+            .equal_equal, .bang_equal => if (translate.nullTested(tree, node)) |operand| {
+                const x = try b.located(operand);
+                const cell = b.exact(x.place);
+                try b.found(tree.firstToken(node), cell, if (tree.nodeTag(node) == .equal_equal) no else yes, if (tree.nodeTag(node) == .equal_equal) yes else no);
+                return;
+            },
+            else => {},
+        }
+        _ = try b.value(node);
+        if (b.here) |from| try b.blocks.items[from].next.append(b.arena, yes);
+        try b.jump(no);
+    }
+
+    /// Goes to `some` if what the cell is is there, and to `none` if it is
+    /// `null` or an error.
+    fn found(b: *Builder, token: Ast.TokenIndex, cell: ?Cell, some: u32, none: u32) Allocator.Error!void {
+        const there = try b.fork();
+        const gone = try b.fork();
+        b.here = there;
+        if (cell) |c| try b.emit(token, .{ .present = c });
+        try b.jump(some);
+        b.here = gone;
+        if (cell) |c| try b.emit(token, .{ .absent = c });
+        try b.jump(none);
+    }
+
+    /// What an `if` or `while` tests: a condition, or an optional or error
+    /// union whose payload `capture` names.
+    fn tested(b: *Builder, node: Node.Index, capture: ?Ast.TokenIndex, other: ?Ast.TokenIndex, yes: u32, no: u32) Allocator.Error!?Located {
+        if (capture == null and other == null) {
+            try b.condition(node, yes, no);
+            return null;
+        }
+        const x = try b.located(node);
+        const cell = b.exact(x.place);
+        try b.found(b.tree.firstToken(node), cell, yes, no);
+        return .{ .place = x.place, .ty = payload(x.ty) };
+    }
+
+    /// Names what the capture at `token`, `x` or `*x`, takes from `of`.
+    fn captured(b: *Builder, token: Ast.TokenIndex, of: Located) Allocator.Error!void {
+        const tree = b.tree;
+        const pointer = tree.tokenTag(token) == .asterisk;
+        const at = if (pointer) token + 1 else token;
+        const name = tree.tokenSlice(at);
+        if (std.mem.eql(u8, name, "_")) return;
+        const p = of.place orelse {
+            return b.names.append(b.arena, .{ .name = name, .cell = null, .ty = if (pointer) try b.t.pointerTo(of.ty, true) else of.ty });
+        };
+        if (pointer) {
+            const cell = (try b.declare(name, try b.t.pointerTo(of.ty, true))).?;
+            return b.emit(at, .{ .borrow = .{ .to = cell, .of = p } });
+        }
+        if (!try b.holds(of.ty)) {
+            try b.emit(at, .{ .read = p });
+            return b.names.append(b.arena, .{ .name = name, .cell = null, .ty = of.ty });
+        }
+        const cell = (try b.declare(name, of.ty)).?;
+        try b.emit(at, .{ .load = .{ .to = cell, .from = p } });
+    }
+
+    fn conditional(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const full = tree.fullIf(node).?;
+        const ty = b.typeOf(node);
+        const to: ?Cell = if (full.ast.else_expr != .none and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        const yes = try b.newBlock();
+        const no = try b.newBlock();
+        const after = try b.newBlock();
+        const of = try b.tested(full.ast.cond_expr, full.payload_token, full.error_token, yes, no);
+        b.here = yes;
+        try b.arm(full.ast.then_expr, full.payload_token, of, to, after);
+        b.here = no;
+        if (full.ast.else_expr.unwrap()) |other| {
+            try b.arm(other, full.error_token, .{ .place = null, .ty = caught }, to, after);
+        } else try b.jump(after);
+        b.here = after;
+        return .{ .cell = to, .ty = ty };
+    }
+
+    /// The arm `node` of a branch, whose value goes to `to` if that is one.
+    fn arm(b: *Builder, node: Node.Index, capture: ?Ast.TokenIndex, of: ?Located, to: ?Cell, after: u32) Allocator.Error!void {
+        const names = b.names.items.len;
+        try b.open(.{});
+        if (capture) |token| try b.captured(token, of.?);
+        if (to != null) {
+            const x = try b.value(node);
+            try b.give(b.tree.firstToken(node), to, x);
+        } else try b.statement(node);
+        try b.close(b.tree.lastToken(node));
+        b.names.shrinkRetainingCapacity(names);
+        try b.jump(after);
+    }
+
+    fn switched(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const full = tree.fullSwitch(node).?;
+        const ty = b.typeOf(node);
+        const to: ?Cell = if (try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        const of = try b.located(full.ast.condition);
+        if (of.place) |p| try b.emit(tree.firstToken(full.ast.condition), .{ .read = p });
+        const from = b.here;
+        const after = try b.newBlock();
+        for (full.ast.cases) |case_node| {
+            const case = tree.fullSwitchCase(case_node).?;
+            b.here = from;
+            b.here = try b.fork();
+            var payload_ = of;
+            // The code says nothing about another variant, so what it owns
+            // is not known. A `deinit` would say it.
+            if (case.payload_token == null and of.ty == .tagged_union and try b.deinitOf(of.ty) == null) {
+                if (b.exact(of.place)) |c| try b.emit(tree.firstToken(case_node), .{ .absent = c });
+            }
+            if (of.place) |p| if (case.payload_token != null and case.ast.values.len == 1 and tree.nodeTag(case.ast.values[0]) == .enum_literal and of.ty == .tagged_union) {
+                const name = tree.tokenSlice(tree.nodeMainToken(case.ast.values[0]));
+                const member = for (try b.t.membersOf(of.ty)) |m| {
+                    if (std.mem.eql(u8, m.name, name)) break m.ty.*;
+                } else of.ty;
+                payload_ = .{
+                    .place = if (!p.deref and p.path.len == 0 and try b.holds(member)) .{ .cell = try b.child(p.cell, name, if (try b.deinitOf(of.ty)) |d| d.key else null) } else .{ .cell = p.cell, .deref = p.deref, .far = p.far, .path = try std.mem.concat(b.arena, []const u8, &.{ p.path, &.{name} }) },
+                    .ty = member,
+                };
+            };
+            try b.arm(case.ast.target_expr, case.payload_token, payload_, to, after);
+        }
+        b.here = after;
+        return .{ .cell = to, .ty = ty };
+    }
+
+    fn whileLoop(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const full = tree.fullWhile(node).?;
+        const ty = b.typeOf(node);
+        const to: ?Cell = if (full.ast.else_expr != .none and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        const head = try b.newBlock();
+        const yes = try b.newBlock();
+        const no = try b.newBlock();
+        const again = try b.newBlock();
+        const after = try b.newBlock();
+        try b.jump(head);
+        b.here = head;
+        // What the condition makes ends with each test of it.
+        try b.open(.{ .label = if (full.label_token) |l| tree.tokenSlice(l) else null, .loop = true, .after = after, .again = again, .result = to });
+        try b.open(.{});
+        const of = try b.tested(full.ast.cond_expr, full.payload_token, full.error_token, yes, no);
+        b.here = yes;
+        try b.arm(full.ast.then_expr, full.payload_token, of, null, again);
+        const cells = b.scopes.pop().?.cells.items;
+        _ = b.scopes.pop();
+        b.here = again;
+        if (full.ast.cont_expr.unwrap()) |cont| try b.statement(cont);
+        try b.ended(cells, tree.lastToken(node));
+        try b.jump(head);
+        b.here = no;
+        try b.ended(cells, tree.lastToken(node));
+        if (full.ast.else_expr.unwrap()) |other| {
+            try b.arm(other, full.error_token, .{ .place = null, .ty = caught }, to, after);
+        } else try b.jump(after);
+        b.here = after;
+        return .{ .cell = to, .ty = ty };
+    }
+
+    fn ended(b: *Builder, cells: []const Cell, token: Ast.TokenIndex) Allocator.Error!void {
+        for (cells) |c| try b.emit(token, .{ .end = .{ .cell = c, .exit = .scope } });
+    }
+
+    fn forLoop(b: *Builder, node: Node.Index) Allocator.Error!Value {
+        const tree = b.tree;
+        const full = tree.fullFor(node).?;
+        const ty = b.typeOf(node);
+        const to: ?Cell = if (full.ast.else_expr != .none and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        var inputs: std.ArrayList(Located) = .empty;
+        for (full.ast.inputs) |input| {
+            if (tree.nodeTag(input) == .for_range) {
+                const first, const last = tree.nodeData(input).node_and_opt_node;
+                _ = try b.value(first);
+                if (last.unwrap()) |l| _ = try b.value(l);
+                try inputs.append(b.arena, .{ .place = null, .ty = .void });
+                continue;
+            }
+            var x = try b.located(input);
+            // The loop goes on with the slice that it starts with.
+            if (x.ty == .slice) if (b.exact(x.place)) |c| if (b.cells.items[c].parent != null) {
+                const held = try b.temporary(try b.text(input));
+                try b.emit(tree.firstToken(input), .{ .load = .{ .to = held, .from = x.place.? } });
+                x.place = .{ .cell = held };
+            };
+            var over = x.ty;
+            const through = over == .pointer;
+            if (through) over = over.pointer.child.*;
+            const elem: Type = switch (over) {
+                .slice => |s| s.elem.*,
+                .array => |a| a.elem.*,
+                else => .void,
+            };
+            const place: ?Place = if (x.place) |p|
+                if (over == .array and !through)
+                    .{ .cell = p.cell, .deref = p.deref, .far = p.far, .path = try std.mem.concat(b.arena, []const u8, &.{ p.path, &.{"[]"} }) }
+                else if (p.deref or p.path.len > 0) deeper(p) else .{ .cell = p.cell, .deref = true }
+            else
+                null;
+            try inputs.append(b.arena, .{ .place = place, .ty = elem });
+        }
+        const head = try b.newBlock();
+        const after = try b.newBlock();
+        try b.jump(head);
+        b.here = head;
+        const body = try b.fork();
+        const no = try b.fork();
+        b.here = body;
+        try b.open(.{ .label = if (full.label_token) |l| tree.tokenSlice(l) else null, .loop = true, .after = after, .again = head, .result = to });
+        const names = b.names.items.len;
+        try b.open(.{});
+        var token = full.payload_token;
+        for (inputs.items) |input| {
+            try b.captured(token, input);
+            token += if (tree.tokenTag(token) == .asterisk) 3 else 2;
+        }
+        try b.statement(full.ast.then_expr);
+        try b.close(tree.lastToken(full.ast.then_expr));
+        b.names.shrinkRetainingCapacity(names);
+        try b.jump(head);
+        _ = b.scopes.pop();
+        b.here = no;
+        if (full.ast.else_expr.unwrap()) |other| {
+            try b.arm(other, null, null, to, after);
+        } else try b.jump(after);
+        b.here = after;
+        return .{ .cell = to, .ty = ty };
+    }
+
+    // Statements.
+
+    /// The statements of the block `node`, whose names its scope keeps until
+    /// what it defers has run.
+    fn block(b: *Builder, node: Node.Index) Allocator.Error!void {
+        var buffer: [2]Node.Index = undefined;
+        for (b.tree.blockStatements(&buffer, node).?) |s| try b.statement(s);
+    }
+
+    fn statement(b: *Builder, node: Node.Index) Allocator.Error!void {
+        if (b.here == null) return;
+        const tree = b.tree;
+        switch (tree.nodeTag(node)) {
+            .@"defer", .@"errdefer" => return b.scopes.items[b.scopes.items.len - 1].deferred.append(b.arena, node),
+            else => {},
+        }
+        if (tree.fullVarDecl(node)) |decl| return b.variable(decl);
+        try b.open(.{});
+        defer _ = b.scopes.pop();
+        const token = tree.firstToken(node);
+        const main = tree.nodeMainToken(node);
+        switch (tree.nodeTag(node)) {
+            .assign => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                try b.assigned(lhs, rhs);
+            },
+            .assign_destructure => {
+                const full = tree.assignDestructure(node);
+                var buffer: [2]Node.Index = undefined;
+                const elements: ?[]const Node.Index = if (tree.fullArrayInit(&buffer, full.ast.value_expr)) |a| a.ast.elements else null;
+                const x: ?Value = if (elements == null) try b.value(full.ast.value_expr) else null;
+                var values: std.ArrayList(Value) = .empty;
+                for (0..full.ast.variables.len) |i| try values.append(b.arena, x orelse try b.value(elements.?[i]));
+                for (full.ast.variables, values.items) |variable_, v| {
+                    if (tree.fullVarDecl(variable_)) |decl| {
+                        const name = tree.tokenSlice(decl.ast.mut_token + 1);
+                        const ty = b.t.types.get(variable_) orelse v.ty;
+                        if (v.cell == null or !try b.holds(ty)) {
+                            // In the scope around the statement's own.
+                            try b.names.append(b.arena, .{ .name = name, .cell = null, .ty = ty });
+                            continue;
+                        }
+                        const cell = try b.newCell(.{ .name = name });
+                        try b.scopes.items[b.scopes.items.len - 2].cells.append(b.arena, cell);
+                        try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty });
+                        try b.give(main, cell, v);
+                    } else try b.set(variable_, v);
+                }
+            },
+            .assign_add, .assign_add_wrap, .assign_add_sat, .assign_sub, .assign_sub_wrap, .assign_sub_sat, .assign_mul, .assign_mul_wrap, .assign_mul_sat, .assign_div, .assign_mod, .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_or, .assign_bit_xor => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                _ = try b.value(rhs);
+                const x = try b.located(lhs);
+                if (x.place) |p| try b.emit(token, .{ .write = p });
+            },
+            else => _ = try b.value(node),
+        }
+        try b.unwind(b.scopes.items.len - 1, .scope, tree.lastToken(node));
+    }
+
+    fn variable(b: *Builder, decl: Ast.full.VarDecl) Allocator.Error!void {
+        const tree = b.tree;
+        const token = decl.ast.mut_token + 1;
+        const name = tree.tokenSlice(token);
+        const init = decl.ast.init_node.unwrap() orelse return;
+        if (tree.nodeTag(init) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "undefined")) {
+            const ty = try b.t.readType(decl.ast.type_node.unwrap() orelse return) orelse return;
+            const cell = (try b.declare(name, ty)).?;
+            return b.emit(token, .{ .plain = cell });
+        }
+        const known = b.t.types.get(init);
+        try b.open(.{});
+        const x = try b.value(init);
+        const names = b.names.items.len;
+        // Another name of a namespace, such as `std.Target.arm.cpu`: what it
+        // declares lives as long as the program.
+        const namespace = known == null and x.cell == null and tree.tokenTag(decl.ast.mut_token) == .keyword_const and
+            (tree.nodeTag(init) == .field_access or tree.nodeTag(init) == .identifier);
+        const cell = if (namespace) null else try b.newCell(.{ .name = name });
+        try b.give(token, cell, x);
+        try b.unwind(b.scopes.items.len - 1, .scope, tree.lastToken(init));
+        _ = b.scopes.pop();
+        b.names.shrinkRetainingCapacity(names);
+        if (cell) |c| try b.scopes.items[b.scopes.items.len - 1].cells.append(b.arena, c);
+        const ty = if (decl.ast.type_node.unwrap()) |type_node| try b.t.readType(type_node) orelse known orelse x.ty else x.ty;
+        try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty });
+    }
+
+    fn assigned(b: *Builder, lhs: Node.Index, rhs: Node.Index) Allocator.Error!void {
+        const tree = b.tree;
+        // What it held stays gone, as after `free(self.buf)` in a `deinit`.
+        if (tree.nodeTag(rhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "undefined")) return;
+        const x = try b.value(rhs);
+        try b.set(lhs, x);
+    }
+
+    /// Writes `x` to the place `lhs`.
+    fn set(b: *Builder, lhs: Node.Index, x: Value) Allocator.Error!void {
+        const tree = b.tree;
+        const token = tree.firstToken(lhs);
+        if (tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), "_")) return;
+        const to = try b.located(lhs);
+        const p = to.place orelse return;
+        if (!p.deref and p.path.len == 0 and try b.holds(to.ty)) return b.give(token, p.cell, x);
+        try b.emit(token, .{ .write = p });
+        if (x.cell) |from| try b.emit(token, .{ .store = .{ .to = p.cell, .from = from } });
+    }
+
+    fn returned(b: *Builder, node: Node.Index) Allocator.Error!void {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        const operand = tree.nodeData(node).opt_node.unwrap() orelse {
+            try b.unwind(0, .@"return", token);
+            try b.emit(token, .{ .leave = .{ .value = null } });
+            b.here = null;
+            return;
+        };
+        const x = try b.value(operand);
+        if (b.here == null) return;
+        const errors = b.t.return_type == .error_union;
+        if (errors and (x.ty == .error_set or tree.nodeTag(operand) == .error_value)) return b.fail(token);
+        // No scope ends it, so what it is stays alive until the end.
+        const result: ?Cell = if (x.cell != null) try b.newCell(.{ .name = try b.text(operand), .temporary = true }) else null;
+        try b.give(token, result, x);
+        if (errors and x.ty == .error_union) {
+            const ok = try b.fork();
+            b.here = try b.fork();
+            // Also for the call it came from.
+            if (result) |c| try b.emit(token, .{ .absent = c });
+            try b.fail(token);
+            b.here = ok;
+            if (result) |c| try b.emit(token, .{ .present = c });
+        }
+        try b.unwind(0, .@"return", token);
+        try b.emit(token, .{ .leave = .{ .value = result, .by_value = try b.deinitOf(x.ty) != null } });
+        b.here = null;
+    }
+
+    fn jumped(b: *Builder, node: Node.Index) Allocator.Error!void {
+        const tree = b.tree;
+        const token = tree.firstToken(node);
+        const label, const operand = tree.nodeData(node).opt_token_and_opt_node;
+        const again = tree.nodeTag(node) == .@"continue";
+        const x: ?Value = if (operand.unwrap()) |o| try b.value(o) else null;
+        if (b.here == null) return;
+        var i = b.scopes.items.len;
+        const target = while (i > 0) {
+            i -= 1;
+            const scope = b.scopes.items[i];
+            if (label.unwrap()) |l| {
+                if (scope.label != null and std.mem.eql(u8, scope.label.?, tree.tokenSlice(l))) break scope;
+            } else if (scope.loop) break scope;
+        } else {
+            b.here = null;
+            return;
+        };
+        if (!again) if (target.result) |to| try b.give(token, to, x orelse plain(.void));
+        try b.unwind(i + 1, .jump, token);
+        try b.jump(if (again) target.again.? else target.after.?);
+    }
+};

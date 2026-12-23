@@ -409,4 +409,6 @@ fn clearedThrough(r: *Register) void {
 // expect: lib/geometry.zig:16:9: note: 'origin' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:34:9: note: 'reset' is unchecked: zct assumes only its signature where checked code calls it
 // expect: lib/geometry.zig:45:13: note: 'at' is unchecked: zct assumes only its signature where checked code calls it
-// expect: zct: 42 functions checked, 0 laws proven, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation
+// expect: 218:5: note: 's.reset' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 225:12: note: 'xs.at' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 42 functions checked, 0 laws proven, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation, 2 ownership gaps

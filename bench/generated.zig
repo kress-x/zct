@@ -395,38 +395,152 @@ fn after0(xs: []const u8) []const u8 {
     const i = std.mem.indexOfScalar(u8, xs, 148) orelse return xs[0..0];
     return xs[i + 1 ..];
 }
+/// A law by induction, over a function that a claim unfolds.
+//@ ensures |n| n <= xs.len
+//@ decreases xs.len
+fn occurs0(xs: []const u8, v: u8) usize {
+    if (xs.len == 0) return 0;
+    const rest = occurs0(xs[1..], v);
+    return if (xs[0] == v) rest + 1 else rest;
+}
+
+//@ law
+//@ decreases xs.len
+fn occursTwo0(xs: []const u8, v: u8, w: u8) void {
+    assert(v != w);
+    //@ if (xs.len > 0) occursTwo0(xs[1..], v, w);
+    assert(occurs0(xs, v) + occurs0(xs, w) <= xs.len);
+}
+
+/// A spec function in a postcondition, and a law that a body uses.
+//@ spec
+fn within0(x: u8, limit: u8) bool {
+    return x <= limit;
+}
+
+//@ ensures |r| within0(r, 29)
+fn capped0(x: u8) u8 {
+    return if (x > 29) 29 else x;
+}
+
+fn both0(xs: []const u8) usize {
+    //@ occursTwo0(xs, 0, 1);
+    return occurs0(xs, 0) + occurs0(xs, 1);
+}
+/// A type that owns memory: `init` gives it up only when it succeeds, and
+/// `deinit` frees it.
+const Buffer0 = struct {
+    data: []u8,
+    marks: []u8,
+
+    fn init(gpa: Allocator, n: usize) !Buffer0 {
+        const data = try gpa.alloc(u8, n);
+        errdefer gpa.free(data);
+        const marks = try gpa.alloc(u8, 175);
+        if (data.len > 0) data[0] = 1;
+        return .{ .data = data, .marks = marks };
+    }
+
+    fn deinit(b: *Buffer0, gpa: Allocator) void {
+        gpa.free(b.data);
+        gpa.free(b.marks);
+    }
+
+    fn resize(b: *Buffer0, gpa: Allocator, n: usize) !void {
+        const data = try gpa.alloc(u8, n);
+        gpa.free(b.data);
+        b.data = data;
+    }
+};
+
+fn useBuffer0(gpa: Allocator, n: usize) !usize {
+    var b: Buffer0 = try .init(gpa, n);
+    defer b.deinit(gpa);
+    for (0..3) |i| try b.resize(gpa, i);
+    return b.data.len;
+}
+/// A struct that borrows its source, which outlives it.
+const Reader0 = struct {
+    source: []const u8,
+    at: usize = 0,
+
+    fn next(r: *Reader0) ?u8 {
+        if (r.at >= r.source.len) return null;
+        const c = r.source[r.at];
+        r.at += 1;
+        return c;
+    }
+};
+
+fn readAll0(gpa: Allocator, text: []const u8) !usize {
+    const copy = try gpa.dupe(u8, text);
+    defer gpa.free(copy);
+    var r: Reader0 = .{ .source = copy };
+    while (r.next()) |c| {
+        if (c == 167) break;
+    }
+    return r.at;
+}
+
+/// The result borrows from `a`, so `b` may end first.
+//@ ensures |r| borrows(r, a)
+fn trimmed0(a: []const u8, b: []const u8) []const u8 {
+    if (b.len > a.len) return a;
+    return a[b.len..];
+}
+
+fn trimmedUse0(gpa: Allocator, a: []const u8) !usize {
+    const b = try gpa.dupe(u8, "x");
+    const r = trimmed0(a, b);
+    gpa.free(b);
+    return r.len;
+}
+/// An arena frees what it made, and a write through a new allocation keeps
+/// what is known about other memory.
+fn inArena0(gpa: Allocator, xs: []const u8) !u8 {
+    if (xs.len == 0 or xs[0] != 205) return 0;
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const buf = try state.allocator().alloc(u8, 2);
+    buf[0] = 1;
+    buf[1] = xs[0];
+    assert(xs[0] == 205);
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(state.allocator(), buf);
+    return buf[0];
+}
 /// Adds two values that the precondition bounds.
 fn boundedAdd1(a: u64, b: u64) u64 {
-    assert(a <= 905396826045564247);
-    assert(b <= 17541347247663987368);
+    assert(a <= 3517871505074082941);
+    assert(b <= 14928872568635468674);
     return a + b;
 }
 /// Wrapping operators have no obligation.
 fn wrapMix1(a: u16, b: u16) u16 {
     const s = a +% b;
-    return (s *% 160) -% a;
+    return (s *% 123) -% a;
 }
 /// The divisor is checked, and the remainder is below it.
-fn quotient1(a: u64, d: u64) u64 {
+fn quotient1(a: u32, d: u32) u32 {
     if (d == 0) return 0;
     const m = a % d;
     assert(m < d);
     return a / d;
 }
 /// The halved value plus one cannot overflow.
-fn halve1(x: u16) u16 {
+fn halve1(x: u64) u64 {
     var h = x;
     h /= 2;
     {
         const s = h + 1;
-        if (s > 12860) return s;
+        if (s > 6150722416031548579) return s;
     }
     return h;
 }
 /// The branch condition keeps the index in bounds.
 fn byteAt1(xs: []const u8, i: usize) u8 {
     if (i < xs.len) return xs[i];
-    return 157;
+    return 23;
 }
 /// At most `n` bytes from `a`, clamped to `xs`.
 fn window1(xs: []const u8, a: usize, n: usize) []const u8 {
@@ -441,30 +555,30 @@ fn copyPrefix1(dst: []u8, src: []const u8) void {
 }
 fn shadeCode1(s: Shade) u8 {
     return switch (s) {
-        .light => 254,
-        .mid => 230,
-        .dark => 71,
+        .light => 204,
+        .mid => 200,
+        .dark => 23,
     };
 }
 /// A prong knows which values reach it.
 fn weight1(c: u8) u8 {
     switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 23,
-        '0'...'9' => return c + 158,
+        'a', 'e', 'i', 'o', 'u' => return 134,
+        '0'...'9' => return c + 168,
         else => return c / 2,
     }
 }
-/// Each path adds at most 120.
+/// Each path adds at most 183.
 fn tally1(a: bool, b: bool, c: bool) u8 {
     var n: u8 = 0;
-    if (a) n += 67;
-    if (b) n += 8;
-    if (c) n += 45;
+    if (a) n += 69;
+    if (b) n += 38;
+    if (c) n += 76;
     return n;
 }
 //@ ensures |r| r >= lo
 //@ ensures |r| r <= hi
-fn clamp1(x: u16, lo: u16, hi: u16) u16 {
+fn clamp1(x: u64, lo: u64, hi: u64) u64 {
     assert(lo <= hi);
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -472,10 +586,10 @@ fn clamp1(x: u16, lo: u16, hi: u16) u16 {
 }
 
 /// Both of `clamp1`'s postconditions keep the index in bounds.
-fn band1(table: []const u8, x: u16) u8 {
-    assert(table.len == 42);
-    const c = clamp1(x, 89, 130);
-    return table[c - 89];
+fn band1(table: []const u8, x: u64) u8 {
+    assert(table.len == 33);
+    const c = clamp1(x, 147, 179);
+    return table[c - 147];
 }
 /// Wraps a call zct does not translate, so its contract is assumed.
 //@ trusted
@@ -496,8 +610,8 @@ fn get1(xs: []const u8, i: usize) u8 {
 
 /// Keeps `get1`'s precondition at both calls.
 fn pair1(xs: []const u8) u8 {
-    assert(xs.len > 57);
-    return get1(xs, 0) +% get1(xs, 57);
+    assert(xs.len > 6);
+    return get1(xs, 0) +% get1(xs, 6);
 }
 /// A ghost `if` proves each assert on its own path.
 fn digit1(x: u8) u8 {
@@ -514,10 +628,10 @@ fn digit1(x: u8) u8 {
 fn small1(x: u8) u8 {
     assert(x < 3);
     const y = x;
-    //@ const m = y + 26;
+    //@ const m = y + 56;
     //@ switch (y) {
-    //@     0 => assert(m == 26),
-    //@     1, 2 => assert(m > 26),
+    //@     0 => assert(m == 56),
+    //@     1, 2 => assert(m > 56),
     //@ }
     //@ if (y > 5) unreachable;
     return y;
@@ -530,7 +644,7 @@ fn between1(xs: []const u8, i: usize, j: usize) u8 {
     //@ assert(k < xs.len);
     return xs[k];
 }
-const word1: u32 = 41;
+const word1: u32 = 27;
 
 /// The compiler proves the comptime assert, so zct takes it as a fact.
 fn words1(bytes: u32) u32 {
@@ -539,9 +653,9 @@ fn words1(bytes: u32) u32 {
 }
 /// The precondition makes the `unreachable` path impossible.
 fn level1(x: u8) u8 {
-    assert(x < 178);
-    if (x >= 178) unreachable;
-    return x + 18;
+    assert(x < 71);
+    if (x >= 71) unreachable;
+    return x + 56;
 }
 /// `!`, `and` and `or` decide one condition after the other.
 fn step1(xs: []const u8, i: usize, done: bool) usize {
@@ -569,7 +683,7 @@ fn narrow1(x: usize) u8 {
     if (x > 255) return 0;
     const y: u8 = @intCast(x);
     const z: u8 = @truncate(x);
-    return (y >> 3) +% (z << 3);
+    return (y >> 1) +% (z << 1);
 }
 
 /// A `u3` amount is less than the width of `u8`.
@@ -582,9 +696,9 @@ fn scale1(a: f64, b: f64) f64 {
 }
 /// The invariant bounds the total, so it fits.
 //@ ensures |r| r <= xs.len * 255
-fn sumAll1(xs: []const u8) u64 {
-    assert(xs.len <= 18446744073709551615 / 255);
-    var total: u64 = 0;
+fn sumAll1(xs: []const u8) u32 {
+    assert(xs.len <= 4294967295 / 255);
+    var total: u32 = 0;
     //@ invariant |n| total <= n * 255
     for (xs) |x| {
         total += x;
@@ -614,7 +728,7 @@ fn indexOf1(xs: []const u8, v: u8) usize {
     var i: usize = 0;
     //@ invariant i <= xs.len
     while (i < xs.len) : (i += 1) {
-        if (xs[i] == 166) continue;
+        if (xs[i] == 227) continue;
         if (xs[i] == v) break;
     } else {
         return xs.len;
@@ -625,7 +739,7 @@ fn indexOf1(xs: []const u8, v: u8) usize {
 fn share1(xs: []const u8, ys: []const u8) bool {
     var found = false;
     outer: for (xs, 0..) |x, i| {
-        if (xs[i] >= 18) continue;
+        if (xs[i] >= 15) continue;
         for (ys) |y| {
             if (x == y) {
                 found = true;
@@ -636,17 +750,17 @@ fn share1(xs: []const u8, ys: []const u8) bool {
     return found;
 }
 /// A range counts from its start.
-//@ ensures |r| r <= 85
+//@ ensures |r| r <= 10406
 fn rangeSum1() usize {
     var r: usize = 0;
-    //@ invariant |n| r <= n * 17
-    for (13..18) |k| {
+    //@ invariant |n| r <= n * 121
+    for (36..122) |k| {
         r += k;
     }
     return r;
 }
 //@ decreases n
-fn countdown1(n: u8) u8 {
+fn countdown1(n: u16) u16 {
     if (n == 0) return 0;
     return countdown1(n - 1);
 }
@@ -656,19 +770,19 @@ fn pick1(xs: []const u8, i: ?usize, j: ?usize) u8 {
     if (j) |k| {
         if (k < xs.len) return xs[k];
     }
-    const m = i orelse return 15;
+    const m = i orelse return 172;
     if (m < xs.len) return xs[m];
-    return 15;
+    return 172;
 }
-//@ ensures |r| r < 14
+//@ ensures |r| r < 64
 fn limited1(x: u32) Error!u32 {
-    if (x >= 14) return error.TooBig;
+    if (x >= 64) return error.TooBig;
     return x;
 }
 
 /// After `try` or `catch`, `limited1`'s postcondition bounds the index.
 fn lookup1(xs: []const u8, x: u32, y: u32) Error!u8 {
-    assert(xs.len == 14);
+    assert(xs.len == 64);
     const i = try limited1(x);
     const j = limited1(y) catch return 0;
     return xs[i] +% xs[j];
@@ -679,14 +793,14 @@ fn made1(gpa: Allocator, n: usize, x: u32) ![]u8 {
     const xs = try gpa.alloc(u8, n);
     errdefer gpa.free(xs);
     const i = try limited1(x);
-    if (i < xs.len) xs[i] = 240;
+    if (i < xs.len) xs[i] = 27;
     return xs;
 }
 /// A write to a field keeps the others, and the test bounds the sum.
 fn moved1(p: Point) Point {
     var q = p;
-    if (q.x > 103) return q;
-    q.x += 152;
+    if (q.x > 55) return q;
+    q.x += 200;
     assert(q.y == p.y);
     if (q.label) |l| q.y = l;
     return q;
@@ -695,8 +809,8 @@ fn moved1(p: Point) Point {
 /// A write through a pointer keeps the field beside it.
 fn bump1(p: *Point) void {
     const y = p.y;
-    if (p.x > 103) return;
-    p.x = p.x + 152;
+    if (p.x > 55) return;
+    p.x = p.x + 200;
     assert(p.y == y);
 }
 /// Each prong's capture is the payload of its variant.
@@ -704,42 +818,42 @@ fn size1(s: Shape) u16 {
     switch (s) {
         .circle => |r| {
             const w: u16 = r;
-            return w * 41;
+            return w * 197;
         },
         .square => |x| {
-            if (x < 199) return x + 57;
+            if (x < 250) return x + 6;
             return 255;
         },
         .none => return 0,
     }
 }
 fn setTo1(out: *u32) void {
-    out.* = 1356209691;
+    out.* = 1759529062;
 }
 
 /// A call given `&x` may change `x`, so only the test bounds it.
 fn viaOut1() u32 {
     var x: u32 = 0;
     setTo1(&x);
-    if (x > 534035511) return 0;
+    if (x > 1792724792) return 0;
     return x + 1;
 }
 /// A write keeps the length and shows the value written, and a capture is
 /// the element it reads.
 fn front1(xs: []u8, v: u8) u8 {
-    if (xs.len < 61) return 0;
-    xs[28] = v;
-    assert(xs[28] == v);
+    if (xs.len < 63) return 0;
+    xs[38] = v;
+    assert(xs[38] == v);
     for (xs, 0..) |x, i| assert(x == xs[i]);
-    return xs[60];
+    return xs[62];
 }
 /// `alloc` gives the length asked for, and `defer` frees it on each path.
 fn scratch1(gpa: Allocator, n: usize) !u8 {
-    if (n < 26) return 0;
+    if (n < 54) return 0;
     const xs = try gpa.alloc(u8, n);
     defer gpa.free(xs);
-    xs[5] = 248;
-    return xs[5];
+    xs[22] = 116;
+    return xs[22];
 }
 
 /// `dupe` keeps the length, and `create` gives a pointer that `destroy`
@@ -750,7 +864,7 @@ fn copyBox1(gpa: Allocator, src: []const u8) !u8 {
     const p = try gpa.create(u8);
     defer gpa.destroy(p);
     p.* = 0;
-    if (src.len > 5) p.* = ys[5];
+    if (src.len > 22) p.* = ys[22];
     return p.*;
 }
 
@@ -770,46 +884,160 @@ fn max1(comptime T: type, a: T, b: T) T {
 }
 
 /// `max1`'s postcondition keeps the difference from going below 0.
-fn spread1(a: u8, b: u8) u8 {
-    return max1(u8, a, b) - b;
+fn spread1(a: u64, b: u64) u64 {
+    return max1(u64, a, b) - b;
 }
 /// The index `indexOfScalar` finds is in bounds of the slice it searched.
 fn after1(xs: []const u8) []const u8 {
-    const i = std.mem.indexOfScalar(u8, xs, 214) orelse return xs[0..0];
+    const i = std.mem.indexOfScalar(u8, xs, 80) orelse return xs[0..0];
     return xs[i + 1 ..];
 }
+/// A law by induction, over a function that a claim unfolds.
+//@ ensures |n| n <= xs.len
+//@ decreases xs.len
+fn occurs1(xs: []const u8, v: u8) usize {
+    if (xs.len == 0) return 0;
+    const rest = occurs1(xs[1..], v);
+    return if (xs[0] == v) rest + 1 else rest;
+}
+
+//@ law
+//@ decreases xs.len
+fn occursTwo1(xs: []const u8, v: u8, w: u8) void {
+    assert(v != w);
+    //@ if (xs.len > 0) occursTwo1(xs[1..], v, w);
+    assert(occurs1(xs, v) + occurs1(xs, w) <= xs.len);
+}
+
+/// A spec function in a postcondition, and a law that a body uses.
+//@ spec
+fn within1(x: u8, limit: u8) bool {
+    return x <= limit;
+}
+
+//@ ensures |r| within1(r, 236)
+fn capped1(x: u8) u8 {
+    return if (x > 236) 236 else x;
+}
+
+fn both1(xs: []const u8) usize {
+    //@ occursTwo1(xs, 0, 1);
+    return occurs1(xs, 0) + occurs1(xs, 1);
+}
+/// A type that owns memory: `init` gives it up only when it succeeds, and
+/// `deinit` frees it.
+const Buffer1 = struct {
+    data: []u8,
+    marks: []u8,
+
+    fn init(gpa: Allocator, n: usize) !Buffer1 {
+        const data = try gpa.alloc(u8, n);
+        errdefer gpa.free(data);
+        const marks = try gpa.alloc(u8, 207);
+        if (data.len > 0) data[0] = 1;
+        return .{ .data = data, .marks = marks };
+    }
+
+    fn deinit(b: *Buffer1, gpa: Allocator) void {
+        gpa.free(b.data);
+        gpa.free(b.marks);
+    }
+
+    fn resize(b: *Buffer1, gpa: Allocator, n: usize) !void {
+        const data = try gpa.alloc(u8, n);
+        gpa.free(b.data);
+        b.data = data;
+    }
+};
+
+fn useBuffer1(gpa: Allocator, n: usize) !usize {
+    var b: Buffer1 = try .init(gpa, n);
+    defer b.deinit(gpa);
+    for (0..3) |i| try b.resize(gpa, i);
+    return b.data.len;
+}
+/// A struct that borrows its source, which outlives it.
+const Reader1 = struct {
+    source: []const u8,
+    at: usize = 0,
+
+    fn next(r: *Reader1) ?u8 {
+        if (r.at >= r.source.len) return null;
+        const c = r.source[r.at];
+        r.at += 1;
+        return c;
+    }
+};
+
+fn readAll1(gpa: Allocator, text: []const u8) !usize {
+    const copy = try gpa.dupe(u8, text);
+    defer gpa.free(copy);
+    var r: Reader1 = .{ .source = copy };
+    while (r.next()) |c| {
+        if (c == 118) break;
+    }
+    return r.at;
+}
+
+/// The result borrows from `a`, so `b` may end first.
+//@ ensures |r| borrows(r, a)
+fn trimmed1(a: []const u8, b: []const u8) []const u8 {
+    if (b.len > a.len) return a;
+    return a[b.len..];
+}
+
+fn trimmedUse1(gpa: Allocator, a: []const u8) !usize {
+    const b = try gpa.dupe(u8, "x");
+    const r = trimmed1(a, b);
+    gpa.free(b);
+    return r.len;
+}
+/// An arena frees what it made, and a write through a new allocation keeps
+/// what is known about other memory.
+fn inArena1(gpa: Allocator, xs: []const u8) !u8 {
+    if (xs.len == 0 or xs[0] != 208) return 0;
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const buf = try state.allocator().alloc(u8, 2);
+    buf[0] = 1;
+    buf[1] = xs[0];
+    assert(xs[0] == 208);
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(state.allocator(), buf);
+    return buf[0];
+}
 /// Adds two values that the precondition bounds.
-fn boundedAdd2(a: u64, b: u64) u64 {
-    assert(a <= 6291414467306764730);
-    assert(b <= 12155329606402786885);
+fn boundedAdd2(a: u16, b: u16) u16 {
+    assert(a <= 20835);
+    assert(b <= 44700);
     return a + b;
 }
 /// Wrapping operators have no obligation.
-fn wrapMix2(a: u64, b: u64) u64 {
+fn wrapMix2(a: u16, b: u16) u16 {
     const s = a +% b;
-    return (s *% 62) -% a;
+    return (s *% 93) -% a;
 }
 /// The divisor is checked, and the remainder is below it.
-fn quotient2(a: u8, d: u8) u8 {
+fn quotient2(a: u64, d: u64) u64 {
     if (d == 0) return 0;
     const m = a % d;
     assert(m < d);
     return a / d;
 }
 /// The halved value plus one cannot overflow.
-fn halve2(x: u16) u16 {
+fn halve2(x: u64) u64 {
     var h = x;
     h /= 2;
     {
         const s = h + 1;
-        if (s > 31762) return s;
+        if (s > 5297344630592957776) return s;
     }
     return h;
 }
 /// The branch condition keeps the index in bounds.
 fn byteAt2(xs: []const u8, i: usize) u8 {
     if (i < xs.len) return xs[i];
-    return 208;
+    return 169;
 }
 /// At most `n` bytes from `a`, clamped to `xs`.
 fn window2(xs: []const u8, a: usize, n: usize) []const u8 {
@@ -824,30 +1052,30 @@ fn copyPrefix2(dst: []u8, src: []const u8) void {
 }
 fn shadeCode2(s: Shade) u8 {
     return switch (s) {
-        .light => 193,
-        .mid => 141,
-        .dark => 170,
+        .light => 79,
+        .mid => 143,
+        .dark => 41,
     };
 }
 /// A prong knows which values reach it.
 fn weight2(c: u8) u8 {
     switch (c) {
-        'a', 'e', 'i', 'o', 'u' => return 119,
-        '0'...'9' => return c + 27,
+        'a', 'e', 'i', 'o', 'u' => return 245,
+        '0'...'9' => return c + 67,
         else => return c / 2,
     }
 }
-/// Each path adds at most 176.
+/// Each path adds at most 73.
 fn tally2(a: bool, b: bool, c: bool) u8 {
     var n: u8 = 0;
-    if (a) n += 65;
-    if (b) n += 54;
-    if (c) n += 57;
+    if (a) n += 21;
+    if (b) n += 2;
+    if (c) n += 50;
     return n;
 }
 //@ ensures |r| r >= lo
 //@ ensures |r| r <= hi
-fn clamp2(x: u8, lo: u8, hi: u8) u8 {
+fn clamp2(x: u16, lo: u16, hi: u16) u16 {
     assert(lo <= hi);
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -855,10 +1083,10 @@ fn clamp2(x: u8, lo: u8, hi: u8) u8 {
 }
 
 /// Both of `clamp2`'s postconditions keep the index in bounds.
-fn band2(table: []const u8, x: u8) u8 {
-    assert(table.len == 29);
-    const c = clamp2(x, 192, 220);
-    return table[c - 192];
+fn band2(table: []const u8, x: u16) u8 {
+    assert(table.len == 19);
+    const c = clamp2(x, 123, 141);
+    return table[c - 123];
 }
 /// Wraps a call zct does not translate, so its contract is assumed.
 //@ trusted
@@ -879,8 +1107,8 @@ fn get2(xs: []const u8, i: usize) u8 {
 
 /// Keeps `get2`'s precondition at both calls.
 fn pair2(xs: []const u8) u8 {
-    assert(xs.len > 9);
-    return get2(xs, 0) +% get2(xs, 9);
+    assert(xs.len > 39);
+    return get2(xs, 0) +% get2(xs, 39);
 }
 /// A ghost `if` proves each assert on its own path.
 fn digit2(x: u8) u8 {
@@ -897,10 +1125,10 @@ fn digit2(x: u8) u8 {
 fn small2(x: u8) u8 {
     assert(x < 3);
     const y = x;
-    //@ const m = y + 84;
+    //@ const m = y + 247;
     //@ switch (y) {
-    //@     0 => assert(m == 84),
-    //@     1, 2 => assert(m > 84),
+    //@     0 => assert(m == 247),
+    //@     1, 2 => assert(m > 247),
     //@ }
     //@ if (y > 5) unreachable;
     return y;
@@ -913,7 +1141,7 @@ fn between2(xs: []const u8, i: usize, j: usize) u8 {
     //@ assert(k < xs.len);
     return xs[k];
 }
-const word2: u32 = 16;
+const word2: u32 = 8;
 
 /// The compiler proves the comptime assert, so zct takes it as a fact.
 fn words2(bytes: u32) u32 {
@@ -922,9 +1150,9 @@ fn words2(bytes: u32) u32 {
 }
 /// The precondition makes the `unreachable` path impossible.
 fn level2(x: u8) u8 {
-    assert(x < 246);
-    if (x >= 246) unreachable;
-    return x + 10;
+    assert(x < 71);
+    if (x >= 71) unreachable;
+    return x + 158;
 }
 /// `!`, `and` and `or` decide one condition after the other.
 fn step2(xs: []const u8, i: usize, done: bool) usize {
@@ -952,7 +1180,7 @@ fn narrow2(x: usize) u8 {
     if (x > 255) return 0;
     const y: u8 = @intCast(x);
     const z: u8 = @truncate(x);
-    return (y >> 3) +% (z << 3);
+    return (y >> 7) +% (z << 7);
 }
 
 /// A `u3` amount is less than the width of `u8`.
@@ -997,7 +1225,7 @@ fn indexOf2(xs: []const u8, v: u8) usize {
     var i: usize = 0;
     //@ invariant i <= xs.len
     while (i < xs.len) : (i += 1) {
-        if (xs[i] == 204) continue;
+        if (xs[i] == 86) continue;
         if (xs[i] == v) break;
     } else {
         return xs.len;
@@ -1008,7 +1236,7 @@ fn indexOf2(xs: []const u8, v: u8) usize {
 fn share2(xs: []const u8, ys: []const u8) bool {
     var found = false;
     outer: for (xs, 0..) |x, i| {
-        if (xs[i] >= 46) continue;
+        if (xs[i] >= 130) continue;
         for (ys) |y| {
             if (x == y) {
                 found = true;
@@ -1019,17 +1247,17 @@ fn share2(xs: []const u8, ys: []const u8) bool {
     return found;
 }
 /// A range counts from its start.
-//@ ensures |r| r <= 1702
+//@ ensures |r| r <= 11025
 fn rangeSum2() usize {
     var r: usize = 0;
-    //@ invariant |n| r <= n * 74
-    for (52..75) |k| {
+    //@ invariant |n| r <= n * 147
+    for (73..148) |k| {
         r += k;
     }
     return r;
 }
 //@ decreases n
-fn countdown2(n: u64) u64 {
+fn countdown2(n: u16) u16 {
     if (n == 0) return 0;
     return countdown2(n - 1);
 }
@@ -1039,19 +1267,19 @@ fn pick2(xs: []const u8, i: ?usize, j: ?usize) u8 {
     if (j) |k| {
         if (k < xs.len) return xs[k];
     }
-    const m = i orelse return 252;
+    const m = i orelse return 222;
     if (m < xs.len) return xs[m];
-    return 252;
+    return 222;
 }
-//@ ensures |r| r < 8
+//@ ensures |r| r < 48
 fn limited2(x: u32) Error!u32 {
-    if (x >= 8) return error.TooBig;
+    if (x >= 48) return error.TooBig;
     return x;
 }
 
 /// After `try` or `catch`, `limited2`'s postcondition bounds the index.
 fn lookup2(xs: []const u8, x: u32, y: u32) Error!u8 {
-    assert(xs.len == 8);
+    assert(xs.len == 48);
     const i = try limited2(x);
     const j = limited2(y) catch return 0;
     return xs[i] +% xs[j];
@@ -1062,14 +1290,14 @@ fn made2(gpa: Allocator, n: usize, x: u32) ![]u8 {
     const xs = try gpa.alloc(u8, n);
     errdefer gpa.free(xs);
     const i = try limited2(x);
-    if (i < xs.len) xs[i] = 206;
+    if (i < xs.len) xs[i] = 49;
     return xs;
 }
 /// A write to a field keeps the others, and the test bounds the sum.
 fn moved2(p: Point) Point {
     var q = p;
-    if (q.x > 150) return q;
-    q.x += 105;
+    if (q.x > 57) return q;
+    q.x += 198;
     assert(q.y == p.y);
     if (q.label) |l| q.y = l;
     return q;
@@ -1078,8 +1306,8 @@ fn moved2(p: Point) Point {
 /// A write through a pointer keeps the field beside it.
 fn bump2(p: *Point) void {
     const y = p.y;
-    if (p.x > 150) return;
-    p.x = p.x + 105;
+    if (p.x > 57) return;
+    p.x = p.x + 198;
     assert(p.y == y);
 }
 /// Each prong's capture is the payload of its variant.
@@ -1087,42 +1315,42 @@ fn size2(s: Shape) u16 {
     switch (s) {
         .circle => |r| {
             const w: u16 = r;
-            return w * 105;
+            return w * 115;
         },
         .square => |x| {
-            if (x < 20) return x + 236;
+            if (x < 14) return x + 242;
             return 255;
         },
         .none => return 0,
     }
 }
 fn setTo2(out: *u32) void {
-    out.* = 2777023000;
+    out.* = 3692624216;
 }
 
 /// A call given `&x` may change `x`, so only the test bounds it.
 fn viaOut2() u32 {
     var x: u32 = 0;
     setTo2(&x);
-    if (x > 3003986517) return 0;
+    if (x > 183154215) return 0;
     return x + 1;
 }
 /// A write keeps the length and shows the value written, and a capture is
 /// the element it reads.
 fn front2(xs: []u8, v: u8) u8 {
-    if (xs.len < 33) return 0;
-    xs[13] = v;
-    assert(xs[13] == v);
+    if (xs.len < 54) return 0;
+    xs[52] = v;
+    assert(xs[52] == v);
     for (xs, 0..) |x, i| assert(x == xs[i]);
-    return xs[32];
+    return xs[53];
 }
 /// `alloc` gives the length asked for, and `defer` frees it on each path.
 fn scratch2(gpa: Allocator, n: usize) !u8 {
-    if (n < 35) return 0;
+    if (n < 64) return 0;
     const xs = try gpa.alloc(u8, n);
     defer gpa.free(xs);
-    xs[3] = 222;
-    return xs[3];
+    xs[24] = 145;
+    return xs[24];
 }
 
 /// `dupe` keeps the length, and `create` gives a pointer that `destroy`
@@ -1133,7 +1361,7 @@ fn copyBox2(gpa: Allocator, src: []const u8) !u8 {
     const p = try gpa.create(u8);
     defer gpa.destroy(p);
     p.* = 0;
-    if (src.len > 3) p.* = ys[3];
+    if (src.len > 24) p.* = ys[24];
     return p.*;
 }
 
@@ -1153,13 +1381,127 @@ fn max2(comptime T: type, a: T, b: T) T {
 }
 
 /// `max2`'s postcondition keeps the difference from going below 0.
-fn spread2(a: u8, b: u8) u8 {
-    return max2(u8, a, b) - b;
+fn spread2(a: u32, b: u32) u32 {
+    return max2(u32, a, b) - b;
 }
 /// The index `indexOfScalar` finds is in bounds of the slice it searched.
 fn after2(xs: []const u8) []const u8 {
-    const i = std.mem.indexOfScalar(u8, xs, 49) orelse return xs[0..0];
+    const i = std.mem.indexOfScalar(u8, xs, 84) orelse return xs[0..0];
     return xs[i + 1 ..];
+}
+/// A law by induction, over a function that a claim unfolds.
+//@ ensures |n| n <= xs.len
+//@ decreases xs.len
+fn occurs2(xs: []const u8, v: u8) usize {
+    if (xs.len == 0) return 0;
+    const rest = occurs2(xs[1..], v);
+    return if (xs[0] == v) rest + 1 else rest;
+}
+
+//@ law
+//@ decreases xs.len
+fn occursTwo2(xs: []const u8, v: u8, w: u8) void {
+    assert(v != w);
+    //@ if (xs.len > 0) occursTwo2(xs[1..], v, w);
+    assert(occurs2(xs, v) + occurs2(xs, w) <= xs.len);
+}
+
+/// A spec function in a postcondition, and a law that a body uses.
+//@ spec
+fn within2(x: u8, limit: u8) bool {
+    return x <= limit;
+}
+
+//@ ensures |r| within2(r, 70)
+fn capped2(x: u8) u8 {
+    return if (x > 70) 70 else x;
+}
+
+fn both2(xs: []const u8) usize {
+    //@ occursTwo2(xs, 0, 1);
+    return occurs2(xs, 0) + occurs2(xs, 1);
+}
+/// A type that owns memory: `init` gives it up only when it succeeds, and
+/// `deinit` frees it.
+const Buffer2 = struct {
+    data: []u8,
+    marks: []u8,
+
+    fn init(gpa: Allocator, n: usize) !Buffer2 {
+        const data = try gpa.alloc(u8, n);
+        errdefer gpa.free(data);
+        const marks = try gpa.alloc(u8, 237);
+        if (data.len > 0) data[0] = 1;
+        return .{ .data = data, .marks = marks };
+    }
+
+    fn deinit(b: *Buffer2, gpa: Allocator) void {
+        gpa.free(b.data);
+        gpa.free(b.marks);
+    }
+
+    fn resize(b: *Buffer2, gpa: Allocator, n: usize) !void {
+        const data = try gpa.alloc(u8, n);
+        gpa.free(b.data);
+        b.data = data;
+    }
+};
+
+fn useBuffer2(gpa: Allocator, n: usize) !usize {
+    var b: Buffer2 = try .init(gpa, n);
+    defer b.deinit(gpa);
+    for (0..3) |i| try b.resize(gpa, i);
+    return b.data.len;
+}
+/// A struct that borrows its source, which outlives it.
+const Reader2 = struct {
+    source: []const u8,
+    at: usize = 0,
+
+    fn next(r: *Reader2) ?u8 {
+        if (r.at >= r.source.len) return null;
+        const c = r.source[r.at];
+        r.at += 1;
+        return c;
+    }
+};
+
+fn readAll2(gpa: Allocator, text: []const u8) !usize {
+    const copy = try gpa.dupe(u8, text);
+    defer gpa.free(copy);
+    var r: Reader2 = .{ .source = copy };
+    while (r.next()) |c| {
+        if (c == 233) break;
+    }
+    return r.at;
+}
+
+/// The result borrows from `a`, so `b` may end first.
+//@ ensures |r| borrows(r, a)
+fn trimmed2(a: []const u8, b: []const u8) []const u8 {
+    if (b.len > a.len) return a;
+    return a[b.len..];
+}
+
+fn trimmedUse2(gpa: Allocator, a: []const u8) !usize {
+    const b = try gpa.dupe(u8, "x");
+    const r = trimmed2(a, b);
+    gpa.free(b);
+    return r.len;
+}
+/// An arena frees what it made, and a write through a new allocation keeps
+/// what is known about other memory.
+fn inArena2(gpa: Allocator, xs: []const u8) !u8 {
+    if (xs.len == 0 or xs[0] != 89) return 0;
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const buf = try state.allocator().alloc(u8, 2);
+    buf[0] = 1;
+    buf[1] = xs[0];
+    assert(xs[0] == 89);
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(state.allocator(), buf);
+    return buf[0];
 }
 test "every generated function compiles" {
     _ = &boundedAdd0;
@@ -1210,6 +1552,16 @@ test "every generated function compiles" {
     _ = &listed0;
     _ = &spread0;
     _ = &after0;
+    _ = &occurs0;
+    _ = &occursTwo0;
+    _ = &within0;
+    _ = &capped0;
+    _ = &both0;
+    _ = &useBuffer0;
+    _ = &readAll0;
+    _ = &trimmed0;
+    _ = &trimmedUse0;
+    _ = &inArena0;
     _ = &boundedAdd1;
     _ = &wrapMix1;
     _ = &quotient1;
@@ -1258,6 +1610,16 @@ test "every generated function compiles" {
     _ = &listed1;
     _ = &spread1;
     _ = &after1;
+    _ = &occurs1;
+    _ = &occursTwo1;
+    _ = &within1;
+    _ = &capped1;
+    _ = &both1;
+    _ = &useBuffer1;
+    _ = &readAll1;
+    _ = &trimmed1;
+    _ = &trimmedUse1;
+    _ = &inArena1;
     _ = &boundedAdd2;
     _ = &wrapMix2;
     _ = &quotient2;
@@ -1306,4 +1668,14 @@ test "every generated function compiles" {
     _ = &listed2;
     _ = &spread2;
     _ = &after2;
+    _ = &occurs2;
+    _ = &occursTwo2;
+    _ = &within2;
+    _ = &capped2;
+    _ = &both2;
+    _ = &useBuffer2;
+    _ = &readAll2;
+    _ = &trimmed2;
+    _ = &trimmedUse2;
+    _ = &inArena2;
 }

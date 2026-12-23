@@ -7,6 +7,7 @@ const files = @import("files.zig");
 const source = @import("source.zig");
 const annotations = @import("annotations.zig");
 const translate = @import("translate.zig");
+const ownership = @import("ownership.zig");
 const timing = @import("timing.zig");
 const digest = @import("digest.zig");
 const build_options = @import("build_options");
@@ -272,6 +273,10 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
             try notes.append(arena, .{ .file = in, .message = message });
         }
     }
+    // What a function does with what it is given shows only in the whole run.
+    const lists = try arena.alloc(*std.ArrayList(source.Message), unit_files.items.len);
+    for (unit_files.items, lists) |index, *list| list.* = &loader.loaded.items[index].messages;
+    try ownership.solve(gpa, arena, units.flows.items, lists);
     for (loader.loaded.items) |loaded| {
         try source.sortByLocation(arena, loaded.messages.items);
         for (loaded.messages.items) |message| {
@@ -279,6 +284,12 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
             try source.write(stderr, in.path, in.text, message);
             if (message.kind == .@"error") status = .errors;
         }
+    }
+    var gaps: u32 = 0;
+    for (try ownership.gaps(arena, units.flows.items)) |message| {
+        const in = unit_files.items[message.unit.?];
+        gaps += 1;
+        try notes.append(arena, .{ .file = in, .message = message });
     }
     for (notes.items) |note| {
         const in = loader.loaded.items[note.file];
@@ -289,8 +300,6 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         try stderr.print("zct: error: the laws or contracts changed: '{s}' holds {s}, and the code has {s}\n", .{ digest_path.?, stored, computed });
         try stderr.print("zct: note: if a person meant the change, review what 'zct laws' prints and save its last line in '{s}'\n", .{digest_path.?});
     };
-    // The count of ownership gaps in the diagnostics spec's summary comes
-    // with the task that finds them.
     try stderr.print("zct: {d} function{s} checked, {d} law{s} proven, {d} trusted, {d} unchecked call{s}, {d} call{s} from unchecked code", .{
         checked,
         if (checked == 1) "" else "s",
@@ -303,7 +312,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         if (calls_from_unchecked == 1) "" else "s",
     });
     if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
-    try stderr.print(", " ++ digest.label ++ "{s}\n", .{computed[0..8]});
+    try stderr.print(", {d} ownership gap{s}, " ++ digest.label ++ "{s}\n", .{ gaps, if (gaps == 1) "" else "s", computed[0..8] });
     return status;
 }
 
@@ -423,7 +432,7 @@ fn comparable(stderr: *Io.Writer.Allocating, expected: []const u8) []const u8 {
 }
 
 test "check on a directory exits 0 and prints only the summary" {
-    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest af1349b9\n");
+    try expectRun(.ok, &.{ "check", "src" }, true, "zct: 0 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps, laws digest af1349b9\n");
 }
 
 test "check on a file that does not parse exits 1 with the parse error" {
@@ -438,7 +447,7 @@ test "trust notes follow the other messages of every file, and the summary ends 
         \\trust.zig:3:14: note: the facts allow a = 255
         \\trust.zig:3:14: note: to fix: assert a bound at the start of the function, or use '+%'
         \\trust.zig:6:1: note: 'g' is trusted: zct does not check its body
-        \\zct: 1 function checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -446,7 +455,7 @@ test "trust notes follow the other messages of every file, and the summary ends 
 test "the summary counts a single unchecked call in the singular" {
     try expectRun(.ok, &.{ "check", "once.zig" }, true,
         \\once.zig:1:1: note: 'h' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -515,7 +524,7 @@ test "a call through a named module is checked against the callee's precondition
         \\src/main.zig:5:12: error: cannot prove 20 < 10 (precondition)
         \\src/main.zig:5:12: note: no known facts share a variable with the claim
         \\lib/util.zig:6:5: note: precondition of 'small' declared here
-        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -532,7 +541,7 @@ test "a relative import resolves from the importing file, each file is read once
     ;
     try expectFiles(&.{ util_zig, .{ "src/a.zig", main_zig }, .{ "src/b.zig", main_zig } }, .ok, &.{ "check", "--module=util=lib/util.zig", "src", "lib" },
         \\lib/util.zig:10:5: note: 'loose' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 3 functions checked, 0 laws proven, 0 trusted, 2 unchecked calls, 0 calls from unchecked code
+        \\zct: 3 functions checked, 0 laws proven, 0 trusted, 2 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -572,7 +581,7 @@ test "a call from unchecked code to a checked function with a precondition is a 
         },
     }, .ok, &.{ "check", "--module", "util=lib/util.zig", "src" },
         \\src/main.zig:4:12: warning: call of 'util.small' from unchecked code: zct does not check its precondition here
-        \\zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 1 call from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 1 call from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -601,7 +610,7 @@ test "one overflow error and two warnings exit with status 1, each message in th
         \\src/main.zig:9:14: note: known facts: a >= 0, a <= 255
         \\src/main.zig:9:14: note: the facts allow a = 255
         \\src/main.zig:9:14: note: to fix: assert a bound at the start of the function, or use '+%'
-        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 2 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 2 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -626,7 +635,7 @@ test "an import zct cannot read is an error at each import of it, and calls thro
         \\src/main.zig:2:21: error: cannot read imported file 'lib/dir.zig': IsDir
         \\src/main.zig:3:23: error: cannot read imported file 'lib/dir.zig': IsDir
         \\src/main.zig:7:5: note: 'gone.run' is unchecked: zct cannot resolve @import("gone.zig"), so it assumes only its result's type where checked code calls it
-        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -664,7 +673,7 @@ test "facts about a call of another file's function name it by its import" {
         \\src/main.zig:8:25: note: known facts: a >= 0, a <= 255, a < 10, util.bump(a) >= 0, util.bump(a) <= 255, a < util.bump(a)
         \\src/main.zig:8:25: note: the facts allow util.bump(a) = 6, a = 0
         \\src/main.zig:8:25: note: to fix: assert a bound at the start of the function, or use '+%'
-        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -697,7 +706,7 @@ test "a struct of another file is read there, and a call of a generic function o
         },
     }, .ok, &.{ "check", "src" },
         \\lib/types.zig:3:5: note: 'same' is unchecked: zct assumes only its signature where checked code calls it
-        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+        \\zct: 2 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 0 ownership gaps
         \\
     );
 }
@@ -723,11 +732,12 @@ test "without the library's source, a result of an unlisted std function is opaq
         \\
     }};
     const note = "a.zig:4:15: note: 'std.mem.count' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it\n";
-    const summary = "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code\n";
+    const summary = "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 0 ownership gaps\n";
     try expectFiles(sources, .ok, &.{ "check", "a.zig" }, note ++ summary);
     try expectFiles(sources, .ok, &.{ "check", "--zig-lib-dir", "nowhere", "a.zig" }, note ++
         "a.zig:5:14: note: '@TypeOf(std.mem.count(u8, xs, \"a\"))' is a type zct cannot read, so it assumes that operations on its values do not trap\n" ++
-        "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation\n");
+        "a.zig:4:15: note: 'std.mem.count' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments\n" ++
+        "zct: 1 function checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 unchecked operation, 1 ownership gap\n");
     try expectFiles(sources, .cannot_run, &.{ "check", "a.zig", "--zig-lib-dir" }, "zct: error: '--zig-lib-dir' needs <path>\n" ++ usage);
 }
 
@@ -935,7 +945,7 @@ test "check fails when the laws digest is not the expected one, and passes when 
     const law = "const std = @import(\"std\");\n//@ law\nfn atLeastZero(x: u8) void {\n    std.debug.assert(x >= 0);\n}\n";
     const hex = try lawsOf(&.{.{ "a.zig", law }}, &.{ "laws", "a.zig" }, null);
     const line: []const u8 = &("laws digest ".* ++ hex ++ "\n".*);
-    const summary = "zct: 0 functions checked, 1 law proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest ";
+    const summary = "zct: 0 functions checked, 1 law proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps, laws digest ";
     const args: []const [:0]const u8 = &.{ "check", "--expect-digest", "laws.digest", "a.zig" };
     const passed = try std.mem.concat(testing.allocator, u8, &.{ summary, hex[0..8], "\n" });
     defer testing.allocator.free(passed);

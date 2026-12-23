@@ -8,7 +8,7 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 16,000 lines in 2 seconds. Of its 695 functions there, 392 pass without any annotation, though they rest on about 1,500 calls and 390 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
 
-It also proves laws: claims about whole functions, such as that `count(xs, v)` is never more than `xs.len`, written as Zig functions that a test can run. Ownership comes next, planned in the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/). Until it lands, zct finds no leak, double free or use after free.
+It also proves laws: claims about whole functions, such as that `count(xs, v)` is never more than `xs.len`, written as Zig functions that a test can run. And it checks who owns memory, without any annotation: it finds leaks, double frees, uses after a free, and pointers into a list or map that has moved its buffer since. See [Memory](#memory). The plan is the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/); what is left of it is a comparison with an interaction-net evaluator.
 
 ## Example
 
@@ -43,7 +43,7 @@ test "pivot" {
 }
 ```
 
-This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest be553333`, and exits with status 1.
+This file is [`tests/cases/readme.zig`](tests/cases/readme.zig). `zig build test` checks that zct prints what its `// expect:` lines say, and that this README still shows the file as it is. `zct check tests/cases/readme.zig` prints each expected line after the file's path, such as `tests/cases/readme.zig:23:12: error: cannot prove line.len > 0 (precondition)`, then `zct: 3 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps, laws digest be553333`, and exits with status 1.
 
 - `middle` is proven. Its precondition `lo <= hi` keeps `hi - lo` from going below zero, and the result stays between `lo` and `hi`, as its `ensures` line promises.
 - `pivot` is proven. `xs.len > 0` keeps `xs.len - 1` from going below zero and meets `middle`'s precondition, and `middle`'s `ensures` line keeps the index below `xs.len`.
@@ -124,6 +124,38 @@ zct check --expect-digest laws.digest src         # fails if a law or contract c
 
 Commit `laws.digest`, and treat a change to it in a diff as a change to the rules. Nothing stops an agent from updating the file too, so a person must review that change.
 
+## Memory
+
+zct follows each allocation through a checked function, and reports it when the code gets it wrong on some path:
+
+```zig
+fn withTotal(gpa: Allocator, counts: []const u8) !std.ArrayList(u64) {
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(gpa);
+    const total = try list.addOne(gpa);
+    var sum: u64 = 0;
+    for (counts) |count| {
+        try list.append(gpa, count); // error: 'list' changes while 'total' still borrows from it
+        sum +|= count;
+    }
+    total.* = sum;                   // note: 'total' is used later here
+    return list;
+}
+```
+
+- **What must be freed**: what `alloc`, `create` or `dupe` returns, and each value of a type with a `deinit` method. It must be freed, returned, or stored in something that owns it, exactly once on every path, those of a failed `try` included. `defer` and `errdefer` count where they run.
+- **Calls**: zct works out what each checked function frees, keeps and returns, so a function that frees its argument needs no annotation, and neither does its caller. A function that frees an argument on some paths only is an error.
+- **Borrows**: a pointer or slice borrows from what it points into until the code uses it for the last time. Until then, the owner may not change through another name, grow, move or be freed. This is Rust's rule, and zct needs no lifetimes for it. A `const` pointer or slice allows other readers.
+- **Results**: a pointer or slice that a function returns borrows from the parameter it came from. When it may come from several, `//@ ensures |r| borrows(r, a)` says which. Repeat the line if it may be more than one.
+- **Fields**: a field that the type's `deinit` frees is owned. Any other pointer or slice field is a borrow, so the value may not outlive what the field points at.
+- **Arenas**: what an `ArenaAllocator` or a `FixedBufferAllocator` makes needs no `free`, and may not be used once the arena ends. zct cannot see where an `Allocator` parameter comes from, so it goes by the name: one that contains `arena` is an arena.
+- **Fresh memory**: a write to what a `const x = try gpa.alloc(...)` made keeps what zct knows about all other memory, as long as nothing else can point there.
+- **Not allowed**: storing a pointer where what it points at leads back to it, such as a parent pointer. Put such code in a `//@ trusted` function.
+
+[`examples/bugs/`](examples/bugs/) has a buggy and a fixed version of each kind of bug, and [`tests/cases/ownership.zig`](tests/cases/ownership.zig) and [`borrows.zig`](tests/cases/borrows.zig) show most of the messages.
+
+The borrow rule also rejects code that happens to be right, above all where one mutable pointer such as `self` goes everywhere: a slice of `self.names` may not live across `self.add(...)`, even if `add` leaves the names alone in practice. Copy what you need first, or take the slice again after the call.
+
 ## Running zct
 
 [`mise.toml`](mise.toml) pins Zig and the `openspec` CLI. Run `mise install` once, then:
@@ -139,7 +171,7 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
-Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, and the calls that zct warns about, and ends with the start of the [laws digest](#the-laws-digest).
+Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, the calls that zct warns about, and the ownership gaps, and ends with the start of the [laws digest](#the-laws-digest).
 
 ## Checking a project
 
@@ -180,6 +212,10 @@ A passing run proves less than it seems in these cases:
 - An operation on a value whose type zct cannot read, such as a field of an untagged union or arithmetic on a `c_long`, is assumed not to trap. The summary line counts these places as unchecked operations, and a note names each such type.
 - A leading `assert` that zct cannot state, such as one that calls a function zct does not check, is no condition that callers must prove. The summary line counts each call of such a function as an unchecked call, and a note names the function. The same holds for the asserts inside the standard library's functions.
 - zct assumes that `trusted` functions meet their contracts.
+- zct assumes that a function it does not check only borrows its arguments: it misses a double free when that function frees one. The summary line counts each such function that could free or keep a pointer as an ownership gap, and a note names it.
+- Of memory that a value reaches only through an element of a list, a slice or a map, zct does not know who owns it. Such memory is neither a leak nor a double free. The same holds for memory stored where zct has no name for the place.
+- Assigning a field behind a pointer, as in `self.buf = try gpa.alloc(u8, n);`, does not report what the field owned before as a leak.
+- An allocator whose name contains `arena` counts as an arena, so memory that a general allocator of that name makes can leak unseen.
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()`, calls through an alias such as `const fetch = get;` and paths of more than two names such as `mod.Type.f(...)`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
 - zct takes `usize` and `isize` as 64 bits wide.
@@ -191,12 +227,12 @@ A passing run proves less than it seems in these cases:
 - Floats are opaque: zct proves nothing about them, and float literals are unsupported.
 - Neither the translation from Zig to zct's core nor the checker is verified.
 
-zct tracks what slices and pointers point at, by type. A write through a slice or pointer, or a call that may write through a mutable slice or pointer argument, forgets what zct knew about every value of a type the write may reach: the same type, `const` aside, a type that contains it, or one it contains. Lengths survive, and so does an integer just written. Values of types that cannot overlap never share memory, which holds while `@ptrCast` is unsupported. A local whose address a call took may change at any such write, for the rest of the function. A loop that may write forgets all of this at its start, judged from its tokens, and so does an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or` that writes. Once ownership lands (task 5.10), a write through a unique buffer will keep facts about other memory.
+zct tracks what slices and pointers point at, by type. A write through a slice or pointer, or a call that may write through a mutable slice or pointer argument, forgets what zct knew about every value of a type the write may reach: the same type, `const` aside, a type that contains it, or one it contains. Lengths survive, and so does an integer just written. Values of types that cannot overlap never share memory, which holds while `@ptrCast` is unsupported. A local whose address a call took may change at any such write, for the rest of the function. A loop that may write forgets all of this at its start, judged from its tokens, and so does an arm of an `if`, `switch`, `orelse`, `catch`, `and` or `or` that writes. A write through a buffer that the function has just made keeps what zct knew about other memory, unless it is in a loop. See "Fresh memory" [above](#memory).
 
 A checked function that uses one of these gets an `unsupported construct` error:
 
 - `inline` loops, `comptime` blocks, `@typeInfo`, `@field` and other compile-time reflection
-- `@ptrCast`, `@bitCast`, `asm`, and an index into a many-item pointer `[*]T`
+- `@ptrCast`, `@bitCast`, `asm`, and an index into a many-item pointer `[*]T` or its address
 - float literals, and comparisons of floats
 - a capture by pointer in a `switch`, `|*v|`, a capture of the tag, `|v, tag|`, and an assignment to a union's field
 - a `for` over unbounded ranges only, such as `for (0..) |i|`
@@ -212,6 +248,7 @@ What to write instead when zct cannot prove something true:
 - **After a call of a standard library function**, zct knows only the result's type, unless its contract table, [`src/std_table.zig`](src/std_table.zig), has the function. The table holds `std.mem.eql`, `std.mem.indexOfScalar`, `std.math.maxInt`, `std.math.minInt`, and the usual methods of `std.mem.Allocator`, `std.heap.ArenaAllocator` and `std.ArrayList`. It does not know that `append` makes a list longer. To say more, wrap the call in a `//@ trusted` function with an `ensures`.
 - **After a write to memory**, zct keeps what it knew only about values that the write cannot reach, as the paragraph above says. Copy a value into a `const` before the write to keep it.
 - **In a long function**, past 200 statements counted once per path, zct merges the paths after an `if` or `switch`. Of a local that the paths assign, it then knows only the type. Move part of the function into another one, or assert what you need after the merge.
+- **Memory that one `if` frees and another does not**, as in `if (own) gpa.free(x);` under a flag, is an error either way: zct does not compare the conditions of two `if`s. Use an optional instead of the flag, as in `if (x) |buf| gpa.free(buf);`.
 - **`catch unreachable`** is always an error, since zct does not know when a callee fails. Errors have no identity: a `switch` on one takes every prong.
 - **`xs.len + 1`** may overflow as far as zct knows, since a slice of zero-sized items can be that long. Write `i < xs.len` instead of `i + 1 < xs.len + 1`.
 - **`@divTrunc` and `@rem` of signed integers**, and `@divFloor` and `@mod` by anything but a positive literal, give any value of the type.

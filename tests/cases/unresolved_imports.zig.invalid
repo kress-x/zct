@@ -91,4 +91,6 @@ fn ghostly(a: u8) u8 {
 // expect: 75:12: note: 'make' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: 75:12: note: 'make().extra.pick' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: 75:19: note: '@TypeOf(make())' is a type zct cannot read, so it assumes that operations on its values do not trap
-// expect: zct: 9 functions checked, 0 laws proven, 0 trusted, 10 unchecked calls, 0 calls from unchecked code, 2 unchecked operations
+// expect: 39:5: note: 'extra.fill' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 75:12: note: 'make().extra.pick' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 9 functions checked, 0 laws proven, 0 trusted, 10 unchecked calls, 0 calls from unchecked code, 2 unchecked operations, 2 ownership gaps

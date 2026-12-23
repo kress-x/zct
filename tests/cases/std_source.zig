@@ -108,3 +108,6 @@ test "each function runs on values that do not trap" {
 // expect: 71:21: note: 'gpa.dupeSentinel' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 73:22: note: 'list.clone' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 75:12: note: 'list.orderedRemove' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 55:17: note: 'std.mem.splitScalar' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 56:19: note: 'words.next' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 73:22: note: 'list.clone' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

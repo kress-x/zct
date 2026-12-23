@@ -27,7 +27,8 @@ fn sum(a: u8, b: u8) u8 {
 }
 
 // expect: 11:1: note: 'zeroAt' is trusted: zct does not check its body
-// expect: zct: 2 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, laws digest 3c1a92ec
+// expect: 18:12: note: 'zeroAt' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 2 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 ownership gap, laws digest 3c1a92ec
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 0 };

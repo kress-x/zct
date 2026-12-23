@@ -23,6 +23,8 @@ test {
     _ = @import("source.zig");
     _ = @import("annotations.zig");
     _ = @import("translate.zig");
+    _ = @import("flow.zig");
+    _ = @import("ownership.zig");
     _ = @import("explain.zig");
     _ = @import("timing.zig");
     _ = @import("digest.zig");

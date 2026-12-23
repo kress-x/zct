@@ -2,8 +2,8 @@
 //! contracts"): zct knows what `std.mem.Allocator`,
 //! `std.heap.ArenaAllocator` and `std.ArrayList` are, from the table in
 //! src/std_table.zig, and checks calls of their methods such as
-//! `gpa.alloc(u8, n)` and `list.append(gpa, x)`. Ownership, such as a
-//! missing `free`, is not checked yet.
+//! `gpa.alloc(u8, n)` and `list.append(gpa, x)`. The ownership of what they
+//! make is for the cases in ownership.zig.
 //@ check
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -55,20 +55,19 @@ fn boxed(gpa: Allocator) !u32 {
 /// pointer, as Zig passes `&list` for `list.append(...)`, ...
 fn filled(gpa: Allocator) !usize {
     var list: ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
     try list.append(gpa, 1);
     try list.append(gpa, 2);
-    const n = list.items.len;
-    list.deinit(gpa);
-    return n;
+    return list.items.len;
 }
 
 /// ... so zct knows nothing about the list after either, not even that
 /// `append` made it longer, ...
 fn appended(gpa: Allocator) !u32 {
-    // expect: 74:25: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 74:25: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 74:25: note: the facts allow list.items.len = 0
-    // expect: 74:25: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
+    // expect: 73:25: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 73:25: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 73:25: note: the facts allow list.items.len = 0
+    // expect: 73:25: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
     var list: ArrayList(u32) = .empty;
     try list.append(gpa, 1);
     const v = list.items[0];
@@ -79,21 +78,26 @@ fn appended(gpa: Allocator) !u32 {
 /// ... and a test of its length is what lets the code index it.
 fn guarded(gpa: Allocator) !u32 {
     var list: ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
     try list.append(gpa, 1);
     if (list.items.len == 0) return 0;
     list.items[0] = 5;
-    const v = list.items[0];
-    list.deinit(gpa);
-    return v;
+    return list.items[0];
 }
 
 /// What zct knew about the list before `deinit` does not hold after it,
 /// on the path that calls it, ...
 fn maybeDropped(gpa: Allocator, drop: bool) !u32 {
-    // expect: 101:22: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 101:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 101:22: note: the facts allow list.items.len = 0
-    // expect: 101:22: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
+    // expect: 103:30: error: leak: 'list' is not deinitialized before this return
+    // expect: 101:32: note: 'list' is made here
+    // expect: 105:5: error: leak: 'list' is not deinitialized before this return
+    // expect: 101:32: note: 'list' is made here
+    // expect: 105:12: error: use after free: 'list.items' is already deinitialized
+    // expect: 104:15: note: 'list' is deinitialized here
+    // expect: 105:22: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 105:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 105:22: note: the facts allow list.items.len = 0
+    // expect: 105:22: note: to fix: test 'if (0 < list.items.len)' first, or assert it at the start of the function
     var list: ArrayList(u32) = .empty;
     try list.append(gpa, 1);
     if (list.items.len == 0) return 0;
@@ -104,10 +108,15 @@ fn maybeDropped(gpa: Allocator, drop: bool) !u32 {
 /// ... or after a loop that may call it. The file's own function `deinit`
 /// is another function, and changes nothing.
 fn droppedInLoop(gpa: Allocator, given: ArrayList(u32), n: u32) !u32 {
-    // expect: 117:22: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 117:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 117:22: note: the facts allow list.items.len = 0
-    // expect: 117:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
+    // expect: 110:4: error: 'droppedInLoop' uses up 'given' on some paths only, so its caller cannot know who owns it
+    // expect: 124:29: error: double free: 'list' is already deinitialized
+    // expect: 124:29: note: 'list' is deinitialized here
+    // expect: 126:12: error: use after free: 'list.items' is already deinitialized
+    // expect: 124:29: note: 'list' is deinitialized here
+    // expect: 126:22: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 126:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 126:22: note: the facts allow list.items.len = 0
+    // expect: 126:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
     var list = given;
     if (list.items.len == 0) return 0;
     var i: u32 = 0;
@@ -129,12 +138,11 @@ fn viaPointer(gpa: Allocator, list: *ArrayList(u32)) !void {
 /// An arena gives an allocator like any other.
 fn arena(gpa: Allocator) !u8 {
     var a = std.heap.ArenaAllocator.init(gpa);
+    defer a.deinit();
     const al = a.allocator();
     const xs = try al.alloc(u8, 4);
     xs[3] = 9;
-    const r = xs[3];
-    a.deinit();
-    return r;
+    return xs[3];
 }
 
 const Holder = struct { list: ArrayList(u32) };
@@ -161,7 +169,7 @@ fn inBranch(gpa: Allocator, c: bool) void {
 
 /// An `ArrayList` has no literal: its fields are not all in the table.
 fn literal() usize {
-    // expect: 165:33: error: unsupported construct: 'std.ArrayList(u8)' literal
+    // expect: 173:33: error: unsupported construct: 'std.ArrayList(u8)' literal
     const list: ArrayList(u8) = .{ .items = &.{}, .capacity = 0, .pointer_stability = .{} };
     return list.items.len;
 }
@@ -184,8 +192,9 @@ fn undeclared(gpa: Allocator) !void {
     try list.ensureTotalCapacityPrecise(gpa, 4);
     list.deinit(gpa);
 }
-// expect: 184:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: zct: 19 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code
+// expect: 192:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 192:9: note: 'list.ensureTotalCapacityPrecise' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 19 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 ownership gap
 
 test "each function runs on values that do not trap" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
