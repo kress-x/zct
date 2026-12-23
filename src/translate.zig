@@ -316,6 +316,8 @@ pub const Checked = struct {
     /// Its messages so far, which those of the check follow.
     messages: std.ArrayList(Message),
     summary: Summary = .{},
+    /// The instances of its generic functions that were checked.
+    instances: []const Instance = &.{},
 };
 
 /// Checks the functions of `files` that their annotation blocks select, and
@@ -374,6 +376,7 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
         std.mem.sort(Message, output.summary.notes.items, {}, earlier);
         file.messages = output.messages;
         file.summary = output.summary;
+        file.instances = output.instances.items;
         try units.flows.appendSlice(units.arena, output.flows.items);
     }
 }
@@ -449,6 +452,181 @@ const Round = struct {
         f.queued = r.outputs[job.file].instances.items;
         if (job.instance) |i| try f.instance(warm, i) else try f.translate(warm, job.function, &.{}, true);
     }
+};
+
+/// A function whose precondition gets `conditions` too, to see what they
+/// prove, as if the code asserted them after its other `assert` calls.
+/// Provisional name.
+pub const Trial = struct { of: FunctionAt, conditions: []const Expr };
+
+/// The function `function` of `File.functions` in the unit `unit`.
+pub const FunctionAt = struct { unit: u32, function: u32 };
+
+/// An error in a function, once for each path that leads to it. Provisional
+/// name.
+pub const Finding = struct { offset: usize, text: []const u8, claim: ?Claim = null };
+
+/// What zct could not prove. Provisional name.
+pub const Claim = struct {
+    /// In the words of the source.
+    source: []const u8,
+    /// With each local replaced by what it stands for, when the claim is a
+    /// comparison of integers.
+    solved: ?[]const u8,
+    /// Whether it is false wherever the code makes it.
+    refuted: bool,
+};
+
+/// What checking a function again finds. Provisional name.
+pub const Found = struct {
+    errors: std.ArrayList(Finding) = .empty,
+    /// Each claim in the words of the source, once for each path that makes
+    /// it.
+    claimed: std.ArrayList(struct { offset: usize, source: []const u8 }) = .empty,
+    /// The checked functions it calls.
+    calls: std.ArrayList(FunctionAt) = .empty,
+    /// Whether evaluating a condition of the trial may trap.
+    traps: bool = false,
+    /// Whether zct found values that meet the conditions of the trial and
+    /// the function's own precondition.
+    possible: bool = false,
+};
+
+/// Checks functions of a run again, after `checkFiles`, each thread in
+/// memory of its own. Provisional name.
+pub const Again = struct {
+    gpa: Allocator,
+    units: *Units,
+    files: []const Checked,
+    warm: []Warm,
+
+    pub fn init(gpa: Allocator, arena: Allocator, units: *Units, files: []const Checked, threads: usize) Allocator.Error!Again {
+        const warm = try arena.alloc(Warm, threads);
+        for (warm) |*w| {
+            w.* = .init(gpa);
+            w.kept = Warm.max_kept / threads;
+        }
+        return .{ .gpa = gpa, .units = units, .files = files, .warm = warm };
+    }
+
+    pub fn deinit(a: Again) void {
+        for (a.warm) |*w| w.deinit();
+    }
+
+    pub fn functions(a: Again, unit: u32) []const totality.Function {
+        return a.units.classified.?[unit].functions;
+    }
+
+    /// Checks the function at `place`, or each of its instances if it is
+    /// generic, on the thread `thread`. The result is allocated from
+    /// `arena`.
+    pub fn check(a: Again, arena: Allocator, thread: usize, place: FunctionAt, trial: ?Trial) Allocator.Error!Found {
+        const warm = &a.warm[thread];
+        var found: Found = .{};
+        const node = a.functions(place.unit)[place.function].node;
+        const instances = for (a.files) |file| {
+            if (file.unit == place.unit) break file.instances;
+        } else unreachable;
+        var next: usize = 0;
+        while (true) {
+            var output: Output = .{ .found = &found };
+            var visits: Visits = .{ .arena = warm.function.allocator() };
+            var f = try fileAt(a.gpa, arena, a.units, place.unit, &output, &visits);
+            f.queued = instances;
+            f.trial = trial;
+            const bindings: []const TypeBinding = if (f.generic(node)) bindings: {
+                while (next < instances.len and instances[next].function != place.function) next += 1;
+                if (next == instances.len) return found;
+                defer next += 1;
+                break :bindings instances[next].bindings;
+            } else &.{};
+            try f.translate(warm, place.function, bindings, false);
+            for (output.messages.items, 0..) |m, i| {
+                if (m.kind == .@"error") try found.errors.append(arena, .{ .offset = m.offset, .text = m.text, .claim = output.claims.get(i) });
+            }
+            if (!f.generic(node)) return found;
+        }
+    }
+
+    /// The offset where a line goes that is to follow the `assert` calls at
+    /// the start of the function at `place`.
+    pub fn start(a: Again, arena: Allocator, place: FunctionAt) Allocator.Error!usize {
+        var output: Output = .{};
+        var visits: Visits = .{ .arena = arena };
+        const f = try fileAt(a.gpa, arena, a.units, place.unit, &output, &visits);
+        const node = f.functions[place.function].node;
+        const body = f.tree.nodeData(node).node_and_node[1];
+        const asserts = (try f.contract(arena, node)).asserts.len;
+        var buffer: [2]Node.Index = undefined;
+        const body_statements = f.tree.blockStatements(&buffer, body).?;
+        const token = if (asserts < body_statements.len) f.tree.firstToken(body_statements[asserts]) else f.tree.lastToken(body);
+        var at: usize = f.tree.tokenStart(token);
+        for (f.blocks) |block| if (block.token == token) {
+            at = @min(at, block.start);
+        };
+        return at;
+    }
+
+    /// The condition `text` as an `assert` at the start of the function at
+    /// `place`, or null if it does not parse, may do more than compute a
+    /// value, or names something that is not visible there.
+    pub fn condition(a: Again, arena: Allocator, place: FunctionAt, text: []const u8) Allocator.Error!?Expr {
+        const tree = try Ast.parse(arena, try std.fmt.allocPrintSentinel(arena, guess_head ++ "{s});", .{text}, 0), .{});
+        if (tree.errors.len > 0) return null;
+        const file = a.units.list.items[place.unit];
+        const node = a.functions(place.unit)[place.function].node;
+        const call_ = tree.fullVarDecl(tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
+        var buffer: [1]Node.Index = undefined;
+        const params = (tree.fullCall(&buffer, call_) orelse return null).ast.params;
+        if (params.len != 1) return null;
+        for (0..tree.nodes.len) |i| {
+            const n: Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(n)) {
+                .root, .simple_var_decl => {},
+                .bool_and, .bool_or, .bool_not, .less_than, .less_or_equal, .greater_than, .greater_or_equal, .equal_equal, .bang_equal => {},
+                .add, .sub, .mul, .div, .mod, .negation, .grouped_expression, .number_literal, .char_literal, .enum_literal => {},
+                .identifier, .field_access, .deref, .array_access, .unwrap_optional => {},
+                .builtin_call_two => {
+                    const pure = [_][]const u8{ "@as", "@min", "@max", "@divFloor", "@divTrunc", "@intFromBool", "@backingInt" };
+                    for (pure) |name| {
+                        if (std.mem.eql(u8, name, tree.tokenSlice(tree.nodeMainToken(n)))) break;
+                    } else return null;
+                },
+                else => if (n != call_) return null,
+            }
+        }
+        var proto_buffer: [1]Node.Index = undefined;
+        const proto = file.tree.fullFnProto(&proto_buffer, node).?;
+        const head = tree.firstToken(params[0]);
+        for (head..tree.tokens.len) |i| {
+            const token: Ast.TokenIndex = @intCast(i);
+            if (tree.tokenTag(token) != .identifier or tree.tokenTag(token - 1) == .period) continue;
+            const name = tree.tokenSlice(token);
+            for ([_][]const u8{ "null", "true", "false" }) |known| {
+                if (std.mem.eql(u8, name, known)) break;
+            } else {
+                var it = proto.iterate(&file.tree);
+                while (it.next()) |param| {
+                    if (std.mem.eql(u8, file.tree.tokenSlice(param.name_token orelse continue), name)) break;
+                } else if (std.mem.eql(u8, name, "_") or memberAt(file.tree, file.containers, proto.ast.fn_token, name) == null) return null;
+            }
+        }
+        // Names are looked up from where the text would be, which must be in
+        // the function's container.
+        const last = file.tree.lastToken(node);
+        const end = file.tree.tokenStart(last) + 1;
+        return .{ .tree = tree, .base = end -| tree.source.len, .node = params[0], .unit = place.unit, .guess = true };
+    }
+
+    /// How the function at `place` may call `std.debug.assert`.
+    pub fn assertName(a: Again, place: FunctionAt) []const u8 {
+        const file = a.units.list.items[place.unit];
+        const token = file.tree.firstToken(a.functions(place.unit)[place.function].node);
+        if (memberAt(file.tree, file.containers, token, "assert") != null) return "assert";
+        return if (memberAt(file.tree, file.containers, token, "std") != null) "std.debug.assert" else "assert";
+    }
+
+    const guess_head = "const _ = assert(";
 };
 
 /// The unit `index` of `units`, one of the run's own, ready to translate.
@@ -721,6 +899,10 @@ const Output = struct {
     /// The operations on opaque values that zct assumes not to trap, by
     /// offset, each with the name of the value's type. Provisional name.
     unread: std.AutoArrayHashMapUnmanaged(usize, []const u8) = .empty,
+    /// What `Again.check` looks for, and what each message that is about a
+    /// claim is about.
+    found: ?*Found = null,
+    claims: std.AutoHashMapUnmanaged(usize, Claim) = .empty,
 
     /// Adds what a function of the file found, after what those before it
     /// did. False, with nothing but instances added, if the function counted
@@ -1004,6 +1186,7 @@ const File = struct {
     operators: []const Node.OptionalIndex,
     visits: *Visits,
     table: *const Table,
+    trial: ?Trial = null,
 
     /// Reports the recursive call at `at`, for which `callee`, the function
     /// it calls or is in, has no `decreases` that zct checks: zct cannot
@@ -1382,7 +1565,7 @@ const File = struct {
             error.Split => unreachable,
             error.Unsupported => supported = false,
         };
-        if (kind == .code and supported) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
+        if (kind == .code and supported and f.output.found == null) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
         if (kind != .spec or f.output.messages.items.len > messages) return;
         const token = f.tree.fullFnProto(&buffer, node).?.ast.fn_token;
         const name = f.functions[index].name;
@@ -1514,6 +1697,7 @@ const File = struct {
         } else {
             _ = try f.ghostAsserts(arena, tree.lastToken(body), &pre, &ghost);
         }
+        if (f.trial) |trial| if (trial.of.unit == unit and f.by_node.get(node) == trial.of.function) try pre.appendSlice(arena, trial.conditions);
         return .{ .pre = pre.items, .post = post.items, .borrows = borrows.items, .asserts = asserts.items, .ghost = ghost.items };
     }
 
@@ -1708,6 +1892,8 @@ pub const Expr = struct {
     /// In the contract of a callee, the types that the callee's generic
     /// parameters stand for in the call. Provisional name.
     bindings: []const TypeBinding = &.{},
+    /// Whether it is a condition of a `Trial`.
+    guess: bool = false,
 
     fn at(e: Expr, node: Node.Index) Expr {
         var part = e;
@@ -2565,6 +2751,14 @@ const Obligation = struct {
     shown: ?*const Shown = null,
     /// Whether the obligation is inside a loop.
     in_loop: bool = false,
+    /// Whether evaluating a condition of a `Trial` makes the obligation, and
+    /// whether it only asks if the facts can be met (`Statement.role`).
+    guess: bool = false,
+    possible: bool = false,
+    /// The binder that it is, and whether one before it on the path claims
+    /// the same (`madeAgain`).
+    bound: ?struct { level: u32, term: Term } = null,
+    repeated: bool = false,
 };
 
 /// A parameter, `const` or `var` in scope, by the value it names now.
@@ -2744,7 +2938,17 @@ const Statement = struct {
     source: *const Source,
     /// What the statement is: one of a body, or, where `node` is a
     /// condition, a fact or a claim. Provisional name.
-    role: union(enum) { own, holds, claims: *const Claimed } = .own,
+    role: union(enum) {
+        own,
+        holds,
+        claims: *const Claimed,
+        /// A condition of a `Trial`: it holds after its evaluation, which
+        /// may trap.
+        guess,
+        /// Asks for values that meet the facts so far, those from this depth
+        /// up among them.
+        possible: u32,
+    } = .own,
 };
 
 /// How a claim that is a statement is reported: at `token` of the code that
@@ -3276,7 +3480,14 @@ pub const Translation = struct {
         // The body assumes the precondition. An `assert` whose condition
         // the translation cannot state is assumed where it runs instead.
         var code: std.ArrayList(Statement) = .empty;
+        var guesses: std.ArrayList(Statement) = .empty;
         for (t.contract.pre) |e| {
+            if (e.guess) {
+                const source = try t.c.arena.create(Source);
+                source.* = .{ .tree = e.tree, .base = e.base, .ghost = false, .unit = e.unit };
+                try guesses.append(t.c.arena, .{ .node = e.node, .source = source, .role = .guess });
+                continue;
+            }
             const real = e.tree.source.ptr == tree.source.ptr;
             try t.fieldFacts(e, t.params, .lambda);
             t.quiet = true;
@@ -3295,7 +3506,9 @@ pub const Translation = struct {
         t.return_motive = try t.coreType(t.return_type);
         const post = t.contract.post;
         t.contract.post, t.unstated_post = try t.statedPost(post, t.return_type, t.params);
+        const before = code.items.len + t.contract.asserts.len;
         try code.appendSlice(t.c.arena, try t.statements(body));
+        if (guesses.items.len > 0) try code.insertSlice(t.c.arena, before, guesses.items);
         const term = try t.sequence(.{ .statements = code.items, .next = null });
         try t.finish(term);
     }
@@ -4761,9 +4974,23 @@ pub const Translation = struct {
         const ghost = s.source.ghost;
         const tree = t.source.tree;
         const tag = tree.nodeTag(node);
+        if (s.role == .possible) {
+            // The type of the binder says nothing, so no proof uses it.
+            const nothing = try t.absurdAt(tree.firstToken(node), try t.c.builtin(.Int), "", "possible", false, s.role.possible);
+            t.obligations.items[t.obligations.items.len - 1].possible = true;
+            _ = try t.bind(.let, .zero, "_", nothing);
+            t.source = t.real;
+            return try t.sequence(t.step.rest.*);
+        }
+        if (s.role == .guess) {
+            var asked = t.step.rest.*;
+            asked.statements = try std.mem.concat(t.c.arena, Statement, &.{ &.{.{ .node = node, .source = s.source, .role = .{ .possible = t.depth() } }}, asked.statements });
+            const fails = try t.kPointer(.{ .absurd = .{ .token = tree.firstToken(node), .claim = "", .kind = "assumed", .assumed = true } });
+            return try t.branch(.{ .expr = node }, try t.kPointer(.{ .frame = asked }), fails, t.return_motive);
+        }
         if (s.role != .own) {
             const fails = try t.kPointer(switch (s.role) {
-                .own => unreachable,
+                .own, .guess, .possible => unreachable,
                 .holds => .{ .absurd = .{ .token = tree.firstToken(node), .claim = "", .kind = "assumed", .assumed = true } },
                 .claims => |claimed_| .{ .refuted = .{ .claimed = claimed_, .floor = t.depth() } },
             });
@@ -8795,7 +9022,7 @@ pub const Translation = struct {
     /// The precondition of `f` that the call `node` cannot claim: an
     /// unchecked call, or an error in ghost code. Provisional name.
     fn unclaimed(t: *Translation, node: Node.Index, f: *const Callee) Error!void {
-        for (f.unstated_pre) |e| if (t.source.ghost or e.base != 0) {
+        for (f.unstated_pre) |e| if (t.source.ghost or (e.base != 0 and !e.guess)) {
             return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{f.name});
         };
         try t.file.output.unresolved.put(t.file.arena, node, .precondition);
@@ -9255,6 +9482,11 @@ pub const Translation = struct {
         };
         try t.functions.put(t.c.arena, callee_.k, .{ .name = spelled, .leading = callee_.leading(), .params = @intCast(params.items.len) });
         try t.callees.append(t.c.arena, callee_);
+        if (t.file.output.found) |found| if (index) |i_| {
+            try found.calls.append(t.file.arena, .{ .unit = f.unit, .function = i_ });
+        } else if (known_function != null) {
+            try found.calls.append(t.file.arena, .{ .unit = f.unit, .function = (try t.file.units.classify())[f.unit].by_node.get(f.decl).? });
+        };
         var fresh = result;
         fresh.callee = callee_;
         try t.makesKnown(node, callee_, receiver);
@@ -10872,7 +11104,23 @@ pub const Translation = struct {
     /// stopped there, so one mistake gives one error.
     fn claimed(t: *Translation, node: Node.Index, goal: Term, comptime claim: []const u8, args: anytype, kind: []const u8) Allocator.Error!Operand {
         const h = try t.hole(node, claim, args, kind);
-        return .{ .level = try t.bind(.let, .zero, "_", try t.c.ann(h, goal)) };
+        const term = try t.c.ann(h, goal);
+        const level = try t.bind(.let, .zero, "_", term);
+        if (t.visit == null and t.file.output.found != null) t.madeAgain(level, term);
+        return .{ .level = level };
+    }
+
+    /// Notes that the last obligation is the binder `level`, which stands for
+    /// `term`, and whether this path made it before. Provisional name.
+    fn madeAgain(t: *Translation, level: u32, term: Term) void {
+        const all = t.obligations.items;
+        const o = &all[all.len - 1];
+        o.bound = .{ .level = level, .term = term };
+        for (all[0 .. all.len - 1]) |other| {
+            const b = other.bound orelse continue;
+            if (other.offset != o.offset or !std.mem.eql(u8, other.claim, o.claim)) continue;
+            if (b.level < level and t.binders.items[b.level].term == b.term) o.repeated = true;
+        }
     }
 
     /// A hole for an obligation of the operation `node`.
@@ -10897,6 +11145,7 @@ pub const Translation = struct {
             .kind = kind,
             .shown = try t.shownBinders(),
             .in_loop = t.loops > 0,
+            .guess = t.step.s.role == .guess,
         });
         return t.c.hole();
     }
@@ -10941,13 +11190,26 @@ pub const Translation = struct {
         const levels = try t.c.arena.alloc([]const u8, t.binders.items.len);
         for (t.binders.items, levels) |b, *name| name.* = b.name;
         const names: explain.Names = .{ .levels = levels, .functions = &t.functions, .joins = &t.joins, .addresses = &t.addresses };
+        if (t.file.output.found) |found| for (t.obligations.items) |o| {
+            if (!o.assumed and !o.possible and !o.guess and !o.repeated) try found.claimed.append(t.file.arena, .{ .offset = o.offset, .source = o.claim });
+        };
         var reported: std.StringHashMapUnmanaged(void) = .empty;
         for (unfilled.items) |unproven| {
             const o = t.obligations.items[unproven.hole];
             if (o.assumed) continue;
+            if (o.possible or o.guess) {
+                const found = t.file.output.found.?;
+                if (o.guess) {
+                    found.traps = true;
+                } else if (!found.possible) {
+                    const met = try arith.denial(t.c, t.c.arena, unproven.depth, unproven.scope, unproven.claims, o.floor.?, .{});
+                    found.possible = met.values != null;
+                }
+                continue;
+            }
             const via = if (o.via) |v| v.offset else 0;
             const key = try std.fmt.allocPrint(t.c.arena, "{d}\x00{d}\x00{s}", .{ o.offset, via, o.claim });
-            if ((try reported.getOrPut(t.c.arena, key)).found_existing) continue;
+            if ((try reported.getOrPut(t.c.arena, key)).found_existing and t.file.output.found == null) continue;
             var u = unproven;
             if (o.floor) |floor| u.why = try arith.denial(t.c, t.c.arena, u.depth, u.scope, u.claims, floor, .{});
             if (u.gave_up) {
@@ -10967,8 +11229,41 @@ pub const Translation = struct {
                 own.levels = own_levels;
                 own.stamps = stamps;
             }
+            if (t.file.output.found != null) {
+                try t.file.output.claims.put(t.file.arena, t.file.output.messages.items.len - 1, try t.claimOf(o, unproven, own));
+                continue;
+            }
             try t.explainHole(o, u, own);
         }
+    }
+
+    /// What the obligation `o` claims, which the hole `u` leaves unproven.
+    fn claimOf(t: *Translation, o: Obligation, u: check.Unfilled, names: explain.Names) Allocator.Error!Claim {
+        const arena = t.c.arena;
+        var claim: Claim = .{ .source = o.claim, .solved = null, .refuted = false };
+        const floor = o.floor orelse {
+            claim.solved = try explain.claim(t.c, t.file.arena, u.depth, names, u.goal, true);
+            if (claim.solved == null) return claim;
+            const facts = try std.mem.concat(arena, @TypeOf(u.goal), &.{ u.scope, &.{u.goal} });
+            const claimed_too = try std.mem.concat(arena, bool, &.{ u.claims, &.{false} });
+            claim.refuted = try arith.contradictory(t.c, arena, u.depth, facts, claimed_too, .{});
+            return claim;
+        };
+        // The facts from `floor` up deny the claim. One alone is its
+        // negation.
+        var denied: ?@TypeOf(u.goal) = null;
+        for (u.scope[floor..], u.claims[floor..]) |fact_, claimed_| {
+            if (claimed_ or try explain.claim(t.c, arena, u.depth, names, fact_, false) == null) continue;
+            if (denied != null) return claim;
+            denied = fact_;
+        }
+        const fact_ = denied orelse return claim;
+        claim.solved = try explain.claim(t.c, t.file.arena, u.depth, names, fact_, false);
+        claim.refuted = if (arith.prove(t.c, arena, u.depth, u.scope[0..floor], fact_, .{})) |verdict| verdict == .proven else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GaveUp => false,
+        };
+        return claim;
     }
 
     /// The notes after the error for the obligation `o` that the hole `u`

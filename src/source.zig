@@ -37,7 +37,7 @@ pub const Message = struct {
     /// option may turn into a warning. Provisional name.
     conflict: bool = false,
 
-    pub const Kind = enum { @"error", warning, note };
+    pub const Kind = enum { @"error", warning, note, suggestion };
 };
 
 /// Writes `message` about the file at `path` with contents `text`, in the

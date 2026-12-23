@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: zct suggest
-`zct suggest <paths...>` SHALL accept the paths and options of `zct check`, except `--expect-digest`, and print the suggestions for the code in those files, then one line with the number of suggestions and of errors without one. It SHALL exit with status 0 when it could check the files, whether or not it found a suggestion, and 2 when it cannot run.
+`zct suggest <paths...>` SHALL accept the paths and options of `zct check`, except `--expect-digest`, and print the suggestions for the code in those files, then one line with the number of suggestions and of errors without one. It SHALL exit with status 0 when it could check the files, whether or not it found a suggestion, and 2 when it cannot run. It SHALL print the errors of a file that does not parse, and go on with the others.
 
 #### Scenario: Suggestions for a directory
 - **WHEN** a user runs `zct suggest src`

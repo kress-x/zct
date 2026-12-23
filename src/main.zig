@@ -33,4 +33,5 @@ test {
     _ = @import("timing.zig");
     _ = @import("escalation.zig");
     _ = @import("digest.zig");
+    _ = @import("suggest.zig");
 }

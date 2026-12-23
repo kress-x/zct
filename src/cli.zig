@@ -11,6 +11,7 @@ const ownership = @import("ownership.zig");
 const timing = @import("timing.zig");
 const escalation = @import("escalation.zig");
 const digest = @import("digest.zig");
+const suggest = @import("suggest.zig");
 const record = @import("inet/record.zig");
 const build_options = @import("build_options");
 
@@ -26,6 +27,7 @@ pub const Status = enum(u8) {
 
 const usage =
     \\usage: zct check [--borrows error|warning] [--expect-digest <file>] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
+    \\       zct suggest [--borrows error|warning] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
     \\       zct laws [--module <name>=<path>]... <paths...>
     \\
 ;
@@ -51,9 +53,9 @@ const Loaded = struct {
     messages: std.ArrayList(source.Message) = .empty,
 };
 
-/// What zct is asked to do: check the code, or print what the laws digest
-/// covers.
-const Command = enum { check, laws };
+/// What zct is asked to do: check the code, suggest preconditions for what
+/// it cannot prove, or print what the laws digest covers.
+const Command = enum { check, suggest, laws };
 
 /// Runs zct with `args`, the arguments after the program name, resolving
 /// paths against `cwd`. What `zct laws` is asked for goes to `stdout`, and
@@ -101,7 +103,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
             digest_path = args[i];
             continue;
         }
-        if (command == .check and std.mem.eql(u8, arg, "--borrows")) {
+        if (command != .laws and std.mem.eql(u8, arg, "--borrows")) {
             i += 1;
             borrows = std.meta.stringToEnum(ownership.Level, if (i < args.len) args[i] else "") orelse {
                 try stderr.writeAll("zct: error: '--borrows' takes 'error' or 'warning'\n" ++ usage);
@@ -109,7 +111,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
             };
             continue;
         }
-        if (command == .check and std.mem.eql(u8, arg, "--jobs")) {
+        if (command != .laws and std.mem.eql(u8, arg, "--jobs")) {
             i += 1;
             jobs = std.fmt.parseInt(usize, if (i < args.len) args[i] else "", 10) catch 0;
             if (jobs == 0) {
@@ -257,15 +259,18 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     }
     var text: std.ArrayList(u8) = .empty;
     const computed = try digest.compute(gpa, arena, &units, covered.items, &text);
-    if (command == .laws) {
-        // The digest of files with an error could leave out part of a law.
+    if (command != .check) {
+        // The digest of files with an error could leave out part of a law,
+        // and zct suggests nothing for a file that does not parse.
         if (broken) {
             for (loader.loaded.items) |loaded| {
                 try source.sortByLocation(arena, loaded.messages.items);
                 for (loaded.messages.items) |message| try source.write(stderr, loaded.path, loaded.text, message);
             }
-            return .errors;
+            if (command == .laws) return .errors;
         }
+    }
+    if (command == .laws) {
         try stdout.print("{s}{s}" ++ digest.label ++ "{s}\n", .{ text.items, if (text.items.len > 0) "\n" else "", computed });
         return .ok;
     }
@@ -283,12 +288,13 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     const checked_files = try arena.alloc(translate.Checked, unit_files.items.len);
     for (unit_files.items, checked_files, 0..) |index, *to, unit| to.* = .{ .unit = @intCast(unit), .messages = loader.loaded.items[index].messages };
+    // The recorder of the normalizer's terms has one state for all threads.
+    const threads = if (record.enabled) 1 else jobs orelse std.Thread.getCpuCount() catch 1;
+    const workers: escalation.Escalation = .init(io, threads, alone);
     {
         const outer = timing.enter(.translate);
         defer timing.leave(outer);
-        // The recorder of the normalizer's terms has one state for all threads.
-        const threads = if (record.enabled) 1 else jobs orelse std.Thread.getCpuCount() catch 1;
-        try translate.checkFiles(gpa, arena, &units, checked_files, .init(io, threads, alone));
+        try translate.checkFiles(gpa, arena, &units, checked_files, workers);
     }
     for (unit_files.items, checked_files) |own, file_| {
         loader.loaded.items[own].messages = file_.messages;
@@ -312,6 +318,23 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
         to.* = .{ .tree = unit.tree, .blocks = unit.blocks, .messages = &loader.loaded.items[index].messages };
     }
     const ignored = try ownership.solve(gpa, arena, units.flows.items, analyzed, borrows);
+    if (command == .suggest) {
+        const suggested = try suggest.suggest(gpa, arena, &units, checked_files, workers);
+        var errors: usize = 0;
+        for (loader.loaded.items) |loaded| for (loaded.messages.items) |message| {
+            errors += @intFromBool(message.kind == .@"error");
+        };
+        for (suggested.messages, unit_files.items) |list, own| {
+            try source.sortByLocation(arena, list.items);
+            for (list.items) |message| {
+                const in = loader.loaded.items[if (message.unit) |u| unit_files.items[u] else own];
+                try source.write(stderr, in.path, in.text, message);
+            }
+        }
+        const left = errors - suggested.removed;
+        try stderr.print("zct: {d} suggestion{s}, {d} error{s} without one\n", .{ suggested.count, if (suggested.count == 1) "" else "s", left, if (left == 1) "" else "s" });
+        return .ok;
+    }
     for (loader.loaded.items) |loaded| {
         try source.sortByLocation(arena, loaded.messages.items);
         for (loaded.messages.items) |message| {
@@ -1202,4 +1225,175 @@ test "check fails when the laws digest is not the expected one, and passes when 
     try expectFiles(&.{ .{ "a.zig", law }, .{ "laws.digest", hex[1..] } }, .cannot_run, args, "zct: error: 'laws.digest' holds no laws digest: expected the last line that 'zct laws' prints\n");
     try expectFiles(&.{.{ "a.zig", law }}, .cannot_run, args, "zct: error: cannot read 'laws.digest': FileNotFound\n");
     try expectFiles(&.{.{ "a.zig", law }}, .cannot_run, &.{ "check", "a.zig", "--expect-digest" }, "zct: error: '--expect-digest' needs <file>\n" ++ usage);
+}
+
+const suggesting_zig: [2][]const u8 = .{
+    "a.zig",
+    \\//@ check
+    \\const std = @import("std");
+    \\const assert = std.debug.assert;
+    \\
+    \\fn get(xs: []const u8, i: usize) u8 {
+    \\    return xs[i];
+    \\}
+    \\fn add(a: u8, b: u8) u8 {
+    \\    return a + b;
+    \\}
+    \\fn last(line: []const u8) u8 {
+    \\    const n = line.len;
+    \\    return line[n - 1];
+    \\}
+    \\fn callers(a: []const u8, b: []const u8) u8 {
+    \\    if (a.len > 3) return last(a) +% get(a, 3);
+    \\    return last(b) +% get("abc", 9);
+    \\}
+    \\fn head(xs: []const u8, n: usize) []const u8 {
+    \\    assert(n > 0);
+    \\    // More than the length is an error.
+    \\    return xs[0..n];
+    \\}
+    \\fn before(xs: []const u8, i: usize) u8 {
+    \\    if (i == 0) return 0;
+    \\    if (xs.len > 8) return 1;
+    \\    return xs[i - 1];
+    \\}
+    \\
+};
+
+test "suggest prints, for each claim, the condition that proves it, what it removes and the calls that then fail" {
+    try expectFiles(&.{suggesting_zig}, .ok, &.{ "suggest", "a.zig" },
+        \\a.zig:6:5: suggestion: assert(i < xs.len);
+        \\a.zig:6:14: note: it removes the error 'cannot prove i < xs.len (index out of bounds)'
+        \\a.zig:17:23: note: but this call would then fail: cannot prove 9 < "abc".len (precondition)
+        \\a.zig:9:5: suggestion: assert(a <= 255 - b);
+        \\a.zig:9:14: note: it removes the error 'cannot prove a + b <= 255 (u8 overflow)'
+        \\a.zig:12:5: suggestion: assert(line.len > 0);
+        \\a.zig:13:19: note: it removes the error 'cannot prove n - 1 >= 0 (usize overflow)'
+        \\a.zig:17:12: note: but this call would then fail: cannot prove b.len > 0 (precondition)
+        \\a.zig:22:5: suggestion: assert(n <= xs.len);
+        \\a.zig:22:14: note: it removes the error 'cannot prove n <= xs.len (index out of bounds)'
+        \\a.zig:25:5: suggestion: assert(i == 0 or xs.len > 8 or i <= xs.len);
+        \\a.zig:27:14: note: it removes the error 'cannot prove i - 1 < xs.len (index out of bounds)'
+        \\zct: 5 suggestions, 0 errors without one
+        \\
+    );
+}
+
+test "suggest prints the same on any number of threads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSources(tmp.dir, &.{suggesting_zig});
+    var first: ?[]const u8 = null;
+    for ([_][:0]const u8{ "1", "2", "8" }) |jobs| {
+        var stdout: Io.Writer.Allocating = .init(arena.allocator());
+        var stderr: Io.Writer.Allocating = .init(arena.allocator());
+        const status = try runAfter(testing.allocator, testing.io, tmp.dir, &.{ "suggest", "--jobs", jobs, "a.zig" }, &stdout.writer, &stderr.writer, .zero);
+        try testing.expectEqual(.ok, status);
+        if (first) |text| try testing.expectEqualStrings(text, stderr.written()) else first = stderr.written();
+    }
+}
+
+test "suggest is silent where a condition is false for every input, fails elsewhere in the function, names a later value or asks more than the code needs" {
+    try expectFiles(&.{.{
+        "b.zig",
+        \\//@ check
+        \\const std = @import("std");
+        \\const assert = std.debug.assert;
+        \\
+        \\/// Wrong for every input that gets there.
+        \\fn wrong(xs: []const u8, i: usize) u8 {
+        \\    if (i >= xs.len) return xs[i];
+        \\    return 0;
+        \\}
+        \\fn small(n: u8) void {
+        \\    if (n < 3) assert(n > 5);
+        \\}
+        \\fn impossible() void {
+        \\    unreachable;
+        \\}
+        \\/// A condition on `n` fails at the call.
+        \\fn up(n: u8) u8 {
+        \\    if (n == 200) return 1;
+        \\    return up(n + 1);
+        \\}
+        \\/// `i` exists only later.
+        \\fn sum(xs: []const u8, m: usize) u8 {
+        \\    var i: usize = 0;
+        \\    var s: u8 = 0;
+        \\    while (i < m) : (i += 1) s +%= xs[i];
+        \\    return s;
+        \\}
+        \\/// `xs[0]` is needed only where a call says so.
+        \\fn first(xs: []const u8) u8 {
+        \\    if (std.mem.startsWith(u8, xs, "a")) return 0;
+        \\    return xs[0];
+        \\}
+        \\/// What it needs is at odds with what it asserts.
+        \\fn clash(xs: []const u8) u8 {
+        \\    assert(xs.len < 3);
+        \\    return xs[5];
+        \\}
+        \\
+    }}, .ok, &.{ "suggest", "b.zig" }, "zct: 0 suggestions, 7 errors without one\n");
+}
+
+test "suggest with nothing to suggest prints only its last line" {
+    try expectRun(.ok, &.{ "suggest", "src" }, true, "zct: 0 suggestions, 0 errors without one\n");
+}
+
+test "suggest names a call in another file, and tells where a file does not parse" {
+    try expectFiles(&.{
+        .{
+            "a.zig",
+            \\//@ check
+            \\const std = @import("std");
+            \\pub fn last(xs: []const u8) u8 {
+            \\    return xs[xs.len - 1];
+            \\}
+            \\
+        },
+        .{
+            "b.zig",
+            \\//@ check
+            \\const a = @import("a.zig");
+            \\fn f(xs: []const u8) u8 {
+            \\    return a.last(xs);
+            \\}
+            \\
+        },
+        .{ "c.zig", "const c = ;\n" },
+    }, .ok, &.{ "suggest", "a.zig", "b.zig", "c.zig" },
+        \\c.zig:1:11: error: expected expression, found ';'
+        \\a.zig:4:5: suggestion: std.debug.assert(xs.len > 0);
+        \\a.zig:4:22: note: it removes the error 'cannot prove xs.len - 1 >= 0 (usize overflow)'
+        \\b.zig:4:12: note: but this call would then fail: cannot prove xs.len > 0 (precondition)
+        \\zct: 1 suggestion, 1 error without one
+        \\
+    );
+}
+
+test "suggest tells that a call may fail with an error before it needs the condition" {
+    try expectFiles(&.{.{
+        "a.zig",
+        \\const assert = @import("std").debug.assert;
+        \\//@ check
+        \\fn get(xs: []const u8, i: usize) !u8 {
+        \\    try ready();
+        \\    return xs[i];
+        \\}
+        \\fn ready() !void {}
+        \\
+    }}, .ok, &.{ "suggest", "a.zig" },
+        \\a.zig:4:5: suggestion: assert(i < xs.len);
+        \\a.zig:5:14: note: it removes the error 'cannot prove i < xs.len (index out of bounds)'
+        \\a.zig:5:14: note: a call that returns an error before this does not need it
+        \\zct: 1 suggestion, 0 errors without one
+        \\
+    );
+}
+
+test "suggest takes no digest" {
+    try expectRun(.cannot_run, &.{ "suggest", "--expect-digest", "laws.txt", "src" }, true, "zct: error: unknown option '--expect-digest'\n" ++ usage);
 }

@@ -91,6 +91,19 @@ pub fn facts(c: *Core, arena: Allocator, depth: u32, names: Names, values: []con
     return out.items;
 }
 
+/// The type `ty` under `depth` binders as a Zig condition, or its negation
+/// when `positive` is false. Null if it says nothing about integers, and if
+/// it is always true or always false. Allocated from `arena`.
+pub fn claim(c: *Core, arena: Allocator, depth: u32, names: Names, ty: *const Value, positive: bool) Allocator.Error!?[]const u8 {
+    var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names };
+    const prop = try p.prop(ty, positive);
+    switch (prop) {
+        .all, .any => |parts| if (parts.len == 0) return null,
+        .comparison => {},
+    }
+    return try p.render(prop, false);
+}
+
 /// The `Int` value `v` as a Zig expression, allocated from `arena`.
 pub fn value(c: *Core, arena: Allocator, depth: u32, names: Names, v: *const Value) Allocator.Error![]const u8 {
     var p: Printer = .{ .c = c, .depth = depth, .arena = arena, .names = names };

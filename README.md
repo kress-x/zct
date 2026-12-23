@@ -184,6 +184,7 @@ The borrow rule also rejects code that happens to be right, above all where one 
 ```sh
 zig build                         # builds zig-out/bin/zct
 zig-out/bin/zct check <paths...>  # or: zig build run -- check <paths...>
+zig-out/bin/zct suggest <paths...> # proposes asserts for what it cannot prove
 zig-out/bin/zct laws <paths...>   # prints what the laws digest covers
 zig build test                    # unit tests, cases and examples
 zig build bench                   # times zct, failing at one second
@@ -196,6 +197,20 @@ mise run ci                       # every check CI runs
 A run starts on one core. One that is still checking after 10 ms goes on with a thread for each core of the machine, or with at most `n` threads under `zct check --jobs <n> <paths...>`. The output is the same for every number of threads.
 
 Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say, an `ignore` comment that hides nothing, or a borrow conflict under `--borrows warning`. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, the calls that zct warns about, and the ownership gaps, and ends with the start of the [laws digest](#the-laws-digest).
+
+### Suggested preconditions
+
+When zct cannot prove something, often a function needs a rule that nobody wrote. `zct suggest` looks for it:
+
+```
+a.zig:12:5: suggestion: assert(line.len > 0);
+a.zig:13:19: note: it removes the error 'cannot prove n - 1 >= 0 (usize overflow)'
+a.zig:17:12: note: but this call would then fail: cannot prove b.len > 0 (precondition)
+```
+
+It guesses conditions from the claim, checks the function again with each, and prints one only if it proves the claim, adds no error to the function and can be met. It also asks for no more than the code needs: behind an `if (i == 0) return 0;` it suggests `assert(i == 0 or ...)`. The function may be wrong rather than its callers, so zct changes no file.
+
+It takes the paths and options of `zct check`, except `--expect-digest`, and exits with status 0 whether or not it finds anything. It finds a rule for about one error in twelve on zct's own source, and one in ten on [TigerBeetle](https://github.com/tigerbeetle/tigerbeetle). It suggests no loop invariants and no postconditions.
 
 ## Checking a project
 
