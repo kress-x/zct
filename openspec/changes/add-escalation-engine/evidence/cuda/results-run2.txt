@@ -1,0 +1,45 @@
+kernel.cu
+host.cpp
+LINK : warning LNK4199: /DELAYLOAD:nvcuda.dll ignored; no imports found from nvcuda.dll
+memory.used [MiB], pstate, utilization.gpu [%]
+2040 MiB, P8, 2 %
+process start, 10 runs, ms (min / median)
+  cuInit                  10.93    11.77
+  context                 46.94    55.46
+  module_load              0.07     0.08
+  first_launch+sync        0.03     0.03
+  whole_proc_no_cuda       4.49     5.66
+  whole_proc_cuda         79.05    91.99
+empty launch+sync run 0, 1000x, us: min 5.9 median 7.8 p95 8.1
+empty launch+sync run 1, 1000x, us: min 5.5 median 7.7 p95 21.8
+empty launch+sync run 2, 1000x, us: min 6.0 median 7.7 p95 21.6
+empty launch+sync run 3, 1000x, us: min 5.9 median 7.7 p95 24.9
+empty launch+sync run 4, 1000x, us: min 5.6 median 11.4 p95 27.7
+pool 1000000 items, 9.70 nodes/item, beta steps 0/1/2/3 = 250989/222135/235862/291014, stack overflows 0
+
+11 reps, us, min/median
+       N             cpu_1core            gpu_kernel     gpu_copies_pinned   gpu_copies_pageable mismatch
+     100        2.0/      15.0       27.8/      28.1       67.1/      73.5       57.2/      59.4 0
+     200        3.7/       4.1       13.7/      13.9       49.1/      70.3       30.6/      34.6 0
+     500        8.6/       9.2       15.6/      28.2       67.6/      69.5       81.3/      84.7 0
+    1000       18.3/      19.7       14.2/      14.4       54.2/      62.0       40.5/      41.7 0
+    2000       35.6/      37.1       14.2/      14.5       56.4/      65.4       47.1/      51.3 0
+    3000       50.2/      53.7       13.8/      14.2       65.9/      69.1       54.0/      55.2 0
+    4000       66.4/      68.5       13.6/      14.0       63.6/      73.1       59.2/      61.3 0
+    5000       83.1/      86.9       13.7/      14.1       71.9/      75.7       65.3/      68.0 0
+   10000      166.5/     172.0       13.6/      13.9       88.3/      93.0       98.5/     100.6 0
+   20000      337.0/     354.5       15.1/      15.7      121.5/     135.4      165.6/     169.0 0
+   50000      852.3/     892.3       20.6/      20.9      222.5/     236.9      291.0/     296.2 0
+  146000     2498.9/    2680.4       42.7/      43.8      593.6/     602.8      687.7/     718.5 0
+ 1000000    17672.2/   18440.0      242.7/     252.1     3635.3/    3651.8     4109.4/    4323.0 0
+answers compared 27319600, mismatches 0
+
+after 2 s idle, us, min/median of 7
+  empty launch+sync      121.5/     451.0
+  N=1000    cpu       21.7/      25.4  gpu_copies_pinned      222.5/     681.6  mismatch 0
+  N=10000   cpu      214.0/     261.0  gpu_copies_pinned      232.3/     386.6  mismatch 0
+  N=50000   cpu      946.1/    1008.4  gpu_copies_pinned      361.8/    1226.8  mismatch 0
+  N=146000  cpu     2650.1/    2823.4  gpu_copies_pinned     5375.7/    5721.3  mismatch 0
+  N=1000000 cpu    18111.0/   19166.6  gpu_copies_pinned     3933.2/   38174.1  mismatch 0
+memory.used [MiB], pstate, clocks.current.sm [MHz]
+2248 MiB, P2, 2475 MHz

@@ -1,0 +1,217 @@
+diff --git a/src/hvm.cu b/src/hvm.cu
+index ffa3401..e5ab8e0 100644
+--- a/src/hvm.cu
++++ b/src/hvm.cu
+@@ -10,6 +10,46 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#ifdef _WIN32
++// The few POSIX calls that the runtime uses. Declared by hand, because windows.h
++// defines macros, such as VOID, that clash with names below.
++#include <chrono>
++extern "C" __declspec(dllimport) void* __stdcall LoadLibraryA(const char*);
++extern "C" __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
++extern "C" __declspec(dllimport) int __stdcall FreeLibrary(void*);
++extern "C" __declspec(dllimport) unsigned long __stdcall GetLastError();
++extern "C" __declspec(dllimport) void __stdcall Sleep(unsigned long);
++#define RTLD_LAZY 1
++#define RTLD_NOW 2
++#define CLOCK_MONOTONIC 1
++static unsigned long DL_ERR = 0;
++static inline void* dl_check(void* p) { if (!p) DL_ERR = GetLastError(); return p; }
++static inline void* dlopen(const char* f, int) { return dl_check(LoadLibraryA(f)); }
++static inline void* dlsym(void* h, const char* n) { return dl_check(GetProcAddress(h, n)); }
++static inline int dlclose(void* h) { return dl_check((void*)(size_t)FreeLibrary(h)) ? 0 : -1; }
++static inline char* dlerror() {
++  static char msg[48];
++  if (!DL_ERR) return NULL;
++  snprintf(msg, sizeof(msg), "Windows error %lu", DL_ERR);
++  DL_ERR = 0;
++  return msg;
++}
++static inline int clock_gettime(int, struct timespec* ts) {
++  long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++    std::chrono::steady_clock::now().time_since_epoch()).count();
++  ts->tv_sec = ns / 1000000000; ts->tv_nsec = (long)(ns % 1000000000);
++  return 0;
++}
++static inline int nanosleep(const struct timespec* ts, void*) {
++  Sleep((unsigned long)(ts->tv_sec * 1000 + (ts->tv_nsec + 999999) / 1000000));
++  return 0;
++}
++// MSVC's stdio has no line buffering, so this turns buffering off.
++static inline void setlinebuf(FILE* f) { setvbuf(f, NULL, _IONBF, 0); }
++#endif
+ 
+ // Integers
+ // --------
+@@ -143,8 +183,6 @@ struct GNet {
+   u32  rbag_use_B; // total rbag redex count (buffer B)
+   Pair rbag_buf_A[G_RBAG_LEN]; // global redex bag (buffer A)
+   Pair rbag_buf_B[G_RBAG_LEN]; // global redex bag (buffer B)
+-  Pair node_buf[G_NODE_LEN]; // global node buffer
+-  Port vars_buf[G_VARS_LEN]; // global vars buffer
+   u32  node_put[TPB*BPG];
+   u32  vars_put[TPB*BPG];
+   u32  rbag_pos[TPB*BPG];
+@@ -157,6 +195,18 @@ struct GNet {
+   u8   rdec; // decrease rpos by 1?
+ };
+ 
++// The global node and vars buffers follow the GNet in the same allocation,
++// because MSVC rejects an array type over 2 GB (error C2148).
++const u64 G_NODE_BYTES = (u64)G_NODE_LEN * sizeof(Pair);
++const u64 G_VARS_BYTES = (u64)G_VARS_LEN * sizeof(Port);
++const u64 GNET_BYTES   = sizeof(GNet) + G_NODE_BYTES + G_VARS_BYTES;
++__device__ __host__ inline Pair* gnet_node_buf(GNet* gnet) {
++  return (Pair*)(gnet + 1);
++}
++__device__ __host__ inline Port* gnet_vars_buf(GNet* gnet) {
++  return (Port*)((char*)(gnet + 1) + G_NODE_BYTES);
++}
++
+ // View Net: includes both GNet and LNet
+ struct Net {
+   i32   l_node_dif; // delta node space
+@@ -759,8 +809,8 @@ __device__ Net vnet_new(GNet* gnet, void* smem, u32 turn) {
+   net.g_rbag_use_B = turn % 2 == 0 ? &gnet->rbag_use_B : &gnet->rbag_use_A;
+   net.g_rbag_buf_A = turn % 2 == 0 ? gnet->rbag_buf_A : gnet->rbag_buf_B;
+   net.g_rbag_buf_B = turn % 2 == 0 ? gnet->rbag_buf_B : gnet->rbag_buf_A;
+-  net.g_node_buf   = gnet->node_buf;
+-  net.g_vars_buf   = gnet->vars_buf;
++  net.g_node_buf   = gnet_node_buf(gnet);
++  net.g_vars_buf   = gnet_vars_buf(gnet);
+   net.g_node_put   = &gnet->node_put[GID()];
+   net.g_vars_put   = &gnet->vars_put[GID()];
+   return net;
+@@ -1487,7 +1537,7 @@ __device__ void load_redexes(Net* net, TM *tm, u32 turn) {
+ // Sets the initial redex.
+ __global__ void boot_redex(GNet* gnet, Pair redex) {
+   // Creates root variable.
+-  gnet->vars_buf[get_val(ROOT)] = NONE;
++  gnet_vars_buf(gnet)[get_val(ROOT)] = NONE;
+   // Creates root redex.
+   if (gnet->turn % 2 == 0) {
+     gnet->rbag_buf_A[0] = redex;
+@@ -1775,9 +1825,14 @@ __global__ void initialize(GNet* gnet) {
+ 
+ GNet* gnet_create() {
+   GNet *gnet;
+-  cudaMalloc((void**)&gnet, sizeof(GNet));
++  cudaError_t err = cudaMalloc((void**)&gnet, GNET_BYTES);
++  if (err != cudaSuccess) {
++    fprintf(stderr, "Failed to allocate the global net: %s.\n", cudaGetErrorString(err));
++    exit(EXIT_FAILURE);
++  }
++  cudaMemset(gnet, 0, GNET_BYTES); // cudaMalloc does not clear memory
+   initialize<<<BPG, TPB>>>(gnet);
+-  //cudaMemset(gnet, 0, sizeof(GNet));
++  cudaDeviceSynchronize();
+   return gnet;
+ }
+ 
+@@ -1831,6 +1886,7 @@ void gnet_normalize(GNet* gnet) {
+ 
+     itrs = gnet_get_itrs(gnet);
+     rlen = gnet_get_rlen(gnet, turn);
++    if (cudaPeekAtLastError() != cudaSuccess) break; // reported by hvm_cu
+     if (rlen == 0) {
+       //printf("Completed after %d kernel launches!\n", turn);
+       break;
+@@ -1841,20 +1897,20 @@ void gnet_normalize(GNet* gnet) {
+ // Reads a device node to host
+ Pair gnet_node_load(GNet* gnet, u32 loc) {
+   Pair pair;
+-  cudaMemcpy(&pair, &gnet->node_buf[loc], sizeof(Pair), cudaMemcpyDeviceToHost);
++  cudaMemcpy(&pair, &gnet_node_buf(gnet)[loc], sizeof(Pair), cudaMemcpyDeviceToHost);
+   return pair;
+ }
+ 
+ // Reads a device var to host
+ Port gnet_vars_load(GNet* gnet, u32 loc) {
+   Pair port;
+-  cudaMemcpy(&port, &gnet->vars_buf[loc], sizeof(Port), cudaMemcpyDeviceToHost);
++  cudaMemcpy(&port, &gnet_vars_buf(gnet)[loc], sizeof(Port), cudaMemcpyDeviceToHost);
+   return port;
+ }
+ 
+ // Writes a host var to device
+ void gnet_vars_create(GNet* gnet, u32 var, Port val) {
+-  cudaMemcpy(&gnet->vars_buf[var], &val, sizeof(Port), cudaMemcpyHostToDevice);
++  cudaMemcpy(&gnet_vars_buf(gnet)[var], &val, sizeof(Port), cudaMemcpyHostToDevice);
+ }
+ 
+ // Like the enter() function, but from host and read-only
+@@ -2235,8 +2291,8 @@ __global__ void count_memory(GNet* gnet) {
+   u32 node_count = 0;
+   u32 vars_count = 0;
+   for (u32 i = GID(); i < G_NODE_LEN; i += TPG) {
+-    if (gnet->node_buf[i] != 0) ++node_count;
+-    if (gnet->vars_buf[i] != 0) ++vars_count;
++    if (gnet_node_buf(gnet)[i] != 0) ++node_count;
++    if (gnet_vars_buf(gnet)[i] != 0) ++vars_count;
+   }
+ 
+   __shared__ u32 block_node_count;
+@@ -2392,7 +2448,7 @@ extern "C" void hvm_cu(u32* book_buffer) {
+   // Prints interactions, time and MIPS
+   printf("- ITRS: %llu\n", gnet_get_itrs(gnet));
+   printf("- LEAK: %llu\n", gnet_get_leak(gnet));
+-  printf("- TIME: %.2fs\n", duration);
++  printf("- TIME: %.3fs\n", duration);
+   printf("- MIPS: %.2f\n", (double)gnet_get_itrs(gnet) / duration / 1000000.0);
+ }
+ 
+diff --git a/src/run.cu b/src/run.cu
+index 970f8a0..b23f351 100644
+--- a/src/run.cu
++++ b/src/run.cu
+@@ -1,4 +1,6 @@
++#ifndef _WIN32
+ #include <dlfcn.h>
++#endif
+ #include <errno.h>
+ #include <stdio.h>
+ #include "hvm.cu"
+@@ -779,7 +781,7 @@ Port io_dl_open(GNet* gnet, Port argm) {
+     }
+   }
+ 
+-  return gnet_inject_io_err_str(gnet, "too many open dylibs");
++  return gnet_inject_io_err_str(gnet, (char*)"too many open dylibs");
+ }
+ 
+ // Calls a function from a loaded dylib.
+@@ -835,17 +837,17 @@ Port io_dl_close(GNet* gnet, Book* book, Port argm) {
+ }
+ 
+ void book_init(Book* book) {
+-  book->ffns_buf[book->ffns_len++] = (FFn){"READ", io_read};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"OPEN", io_open};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"CLOSE", io_close};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"FLUSH", io_flush};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"WRITE", io_write};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"SEEK", io_seek};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"GET_TIME", io_get_time};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"SLEEP", io_sleep};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"DL_OPEN", io_dl_open};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"DL_CALL", io_dl_call};
+-  book->ffns_buf[book->ffns_len++] = (FFn){"DL_CLOSE", io_dl_open};
++  book->ffns_buf[book->ffns_len++] = FFn{"READ", io_read};
++  book->ffns_buf[book->ffns_len++] = FFn{"OPEN", io_open};
++  book->ffns_buf[book->ffns_len++] = FFn{"CLOSE", io_close};
++  book->ffns_buf[book->ffns_len++] = FFn{"FLUSH", io_flush};
++  book->ffns_buf[book->ffns_len++] = FFn{"WRITE", io_write};
++  book->ffns_buf[book->ffns_len++] = FFn{"SEEK", io_seek};
++  book->ffns_buf[book->ffns_len++] = FFn{"GET_TIME", io_get_time};
++  book->ffns_buf[book->ffns_len++] = FFn{"SLEEP", io_sleep};
++  book->ffns_buf[book->ffns_len++] = FFn{"DL_OPEN", io_dl_open};
++  book->ffns_buf[book->ffns_len++] = FFn{"DL_CALL", io_dl_call};
++  book->ffns_buf[book->ffns_len++] = FFn{"DL_CLOSE", io_dl_open};
+ 
+   cudaMemcpyToSymbol(BOOK, book, sizeof(Book));
+ }

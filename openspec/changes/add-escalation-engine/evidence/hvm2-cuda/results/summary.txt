@@ -1,0 +1,9 @@
+('sort_bitonic', 'cuda') 5 {'8386560'} wall min/med 2594/2629 max 3374 | runtime 2262.3/2289.6 max 2611.3 ms | MIPS best/med 4.2/4.1
+('sort_bitonic', 't0') 5 {'8386560'} wall min/med 74/76 max 83 | runtime 68.6/69.8 max 72.1 ms | MIPS best/med 138.2/135.9
+('sort_bitonic', 't3') 5 {'8386560'} wall min/med 23/25 max 33 | runtime 17.6/19.9 max 26.7 ms | MIPS best/med 537.7/477.5
+('sum_tree', 'cuda') 5 {'1048576'} wall min/med 323/350 max 401 | runtime 24.0/26.0 max 28.0 ms | MIPS best/med 1835.0/1693.8
+('sum_tree', 't0') 5 {'1048576'} wall min/med 182/185 max 206 | runtime 174.8/177.9 max 184.2 ms | MIPS best/med 251.9/247.5
+('sum_tree', 't3') 5 {'1048576'} wall min/med 45/52 max 85 | runtime 37.6/44.3 max 65.9 ms | MIPS best/med 1172.6/994.2
+('sum_tree_23', 'cuda') 5 {'8388608'} wall min/med 390/401 max 483 | runtime 76.0/77.0 max 86.0 ms | MIPS best/med 4635.2/4575.0
+('sum_tree_23', 't0') 5 {'8388608'} wall min/med 1465/1510 max 1738 | runtime 1431.8/1458.9 max 1496.7 ms | MIPS best/med 246.1/241.5
+('sum_tree_23', 't3') 5 {'8388608'} wall min/med 341/372 max 613 | runtime 300.0/325.5 max 452.3 ms | MIPS best/med 1174.3/1082.3

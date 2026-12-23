@@ -1,0 +1,54 @@
+diff -ru -x .zig-cache -x zig-out p10/src/check.zig p12/src/check.zig
+--- p10/src/check.zig	2026-12-23 02:36:28
++++ p12/src/check.zig	2026-12-23 02:40:23
+@@ -228,7 +228,10 @@
+             if (func_ty.* != .pi) return error.NotAFunction;
+             const pi = func_ty.pi;
+             try check(c, ctx.scaled(c.get(pi.term).pi.multiplicity), n.arg, pi.domain);
+-            return instantiate(c, normalize.codomainOf(c, func_ty), try eval(c, ctx.env, n.arg));
++            const dependent = try c.dependent.getOrPut(c.arena, pi.term);
++            if (!dependent.found_existing) dependent.value_ptr.* = c.mentions(c.get(pi.term).pi.codomain, 0);
++            const arg = if (dependent.value_ptr.*) try eval(c, ctx.env, n.arg) else normalize.sortValue(.type0);
++            return instantiate(c, normalize.codomainOf(c, func_ty), arg);
+         },
+         .let => |n| {
+             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
+diff -ru -x .zig-cache -x zig-out p10/src/core.zig p12/src/core.zig
+--- p10/src/core.zig	2026-12-23 02:39:17
++++ p12/src/core.zig	2026-12-23 02:40:23
+@@ -249,6 +249,8 @@
+     levels: std.ArrayList(*const anyopaque) = .empty,
+     /// The one term of each leaf that is met often.
+     leaves: Leaves = .{},
++    /// Whether the codomain of a `pi` node mentions its binder, once known.
++    dependent: std.AutoHashMapUnmanaged(Term, bool) = .empty,
+     /// Allocates the arrays with an entry for each term, which outgrow
+     /// their place again and again; the arena if null.
+     lists: ?Allocator = null,
+@@ -378,7 +380,7 @@
+     }
+ 
+     /// Whether variable `index` occurs in `t`.
+-    fn mentions(c: *const Core, t: Term, index: u32) bool {
++    pub fn mentions(c: *const Core, t: Term, index: u32) bool {
+         return switch (c.get(t)) {
+             .sort, .hole, .int, .builtin, .named => false,
+             .variable => |i| i == index,
+diff -ru -x .zig-cache -x zig-out p10/src/normalize.zig p12/src/normalize.zig
+--- p10/src/normalize.zig	2026-12-23 02:39:17
++++ p12/src/normalize.zig	2026-12-23 02:40:59
+@@ -199,9 +199,13 @@
+         };
+         if (stuck) {
+             var spine = f.neutral.spine;
++            const erased = if (f.neutral.head == .builtin) blk: {
++                const p = @import("check.zig").proofs(f.neutral.head.builtin);
++                break :blk if (spine == null and n == p.of) p.count else 0;
++            } else 0;
+             while (n > 0) {
+                 n -= 1;
+-                spine = try push(c, spine, try eval(c, env, args[n]));
++                spine = try push(c, spine, if (n < erased) sortValue(.type0) else try eval(c, env, args[n]));
+             }
+             return make(c, .{ .neutral = .{ .head = f.neutral.head, .spine = spine } });
+         }

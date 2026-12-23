@@ -1,0 +1,176 @@
+diff -ru -x .zig-cache -x zig-out p10/src/arith.zig p15/src/arith.zig
+--- p10/src/arith.zig	2026-12-23 02:36:28
++++ p15/src/arith.zig	2026-12-23 02:45:35
+@@ -101,6 +101,7 @@
+ 
+     const negated = try p.formula(goal, false);
+     var graph = try p.connections(facts);
++    defer graph.unmark();
+ 
+     // The negated goal comes first, and the facts connected to it follow.
+     var parts: std.ArrayList(Formula) = .empty;
+@@ -178,6 +179,7 @@
+         error.GaveUp => return all,
+         error.OutOfMemory => return error.OutOfMemory,
+     };
++    defer graph.unmark();
+     try graph.mark(negated);
+     if (graph.related.items.len == 0) return all;
+     try graph.markOperands();
+@@ -207,6 +209,7 @@
+         error.GaveUp => return .{ .facts = facts[0..floor], .values = null },
+         error.OutOfMemory => return error.OutOfMemory,
+     };
++    defer graph.unmark();
+ 
+     // The denial comes first, and the facts connected to it follow.
+     var parts: std.ArrayList(Formula) = .empty;
+@@ -238,7 +241,6 @@
+     /// The atoms related to the goal, in the order they were met, and
+     /// whether each atom is one.
+     related: std.ArrayList(u32) = .empty,
+-    marked: std.ArrayList(bool),
+     /// How many of `related` have had their facts taken.
+     followed: usize = 0,
+     /// For each atom that had a number when the facts were read, the last
+@@ -249,9 +251,10 @@
+     const Link = struct { fact: u32, next: ?u32 };
+ 
+     fn markAtom(g: *Graph, atom: u32) Allocator.Error!void {
+-        if (g.marked.items.len <= atom) try g.marked.appendNTimes(g.p.arena, false, g.p.c.atoms.items.len - g.marked.items.len);
+-        if (g.marked.items[atom]) return;
+-        g.marked.items[atom] = true;
++        const columns = &g.p.c.columns;
++        if (columns.items.len <= atom) try columns.appendNTimes(g.p.c.arena, null, g.p.c.atoms.items.len - columns.items.len);
++        if (columns.items[atom] != null) return;
++        columns.items[atom] = @intCast(g.related.items.len);
+         try g.related.append(g.p.arena, atom);
+     }
+ 
+@@ -281,7 +284,7 @@
+     }
+ 
+     fn unmark(g: *Graph) void {
+-        for (g.related.items) |atom| g.marked.items[atom] = false;
++        for (g.related.items) |atom| g.p.c.columns.items[atom] = null;
+         g.related.clearRetainingCapacity();
+         g.followed = 0;
+     }
+@@ -329,7 +332,9 @@
+     values: []const Number,
+ 
+     fn of(m: Model, atom: u32) Number {
+-        return if (atom < m.column.len) m.values[m.column[atom] orelse return 0] else 0;
++        if (atom >= m.column.len) return 0;
++        const i = m.column[atom] orelse return 0;
++        return if (i < m.values.len) m.values[i] else 0;
+     }
+ };
+ 
+@@ -408,7 +413,7 @@
+         }
+         const taken = try p.arena.alloc(bool, types.len);
+         @memset(taken, false);
+-        return .{ .p = p, .facts = facts, .taken = taken, .marked = .empty, .heads = heads, .links = links };
++        return .{ .p = p, .facts = facts, .taken = taken, .heads = heads, .links = links };
+     }
+ 
+     /// What type `ty` says, or its negation when `positive` is false.
+@@ -596,10 +601,6 @@
+         const missing = p.c.atoms.items.len - p.c.columns.items.len;
+         if (missing > 0) try p.c.columns.appendNTimes(p.c.arena, null, missing);
+         const column = p.c.columns.items;
+-        defer for (related) |atom| {
+-            column[atom] = null;
+-        };
+-        for (related, 0..) |atom, i| column[atom] = @intCast(i);
+         var search: Search = .{ .p = p, .column = column, .columns = columns, .limits = limits };
+         var case: Case = .{};
+         if (!try search.include(&case, .{ .all = parts })) return .refuted;
+@@ -613,10 +614,10 @@
+             error.GaveUp => false,
+             else => |other| return other,
+         };
+-        if (!holds) return .{ .open = .{ .model = .{ .column = try p.arena.dupe(?u32, column), .values = values } } };
++        if (!holds) return .{ .open = .{ .model = model } };
+         const out = try p.c.arena.alloc(Assignment, e.read.items.len);
+         for (e.read.items, out) |a, *o| o.* = .{ .atom = p.value(a), .value = model.of(a) };
+-        return .{ .open = .{ .values = out, .model = .{ .column = try p.arena.dupe(?u32, column), .values = values } } };
++        return .{ .open = .{ .values = out, .model = model } };
+     }
+ 
+     /// `decide` on the facts related to the goal so far, which are `parts`,
+@@ -645,7 +646,7 @@
+         for ([_]bool{ true, false }) |both| for (graph.related.items) |a| {
+             const like = p.c.alike.get(p.c.forms.items[a] orelse continue).?;
+             for (like.items) |b| {
+-                const near = b < graph.marked.items.len and graph.marked.items[b];
++                const near = b < p.c.columns.items.len and p.c.columns.items[b] != null;
+                 if (near != both or near and (b >= a or model.of(a) == model.of(b))) continue;
+                 // Only a fact not taken yet tells more about `a`.
+                 if (!near and (b >= graph.heads.len or graph.heads[b] == null)) continue;
+@@ -684,7 +685,7 @@
+     fn differ(p: *Prover, a: *const Value, b: *const Value, differences: *std.ArrayList(Linear), top: bool) Error!bool {
+         if (!top) {
+             if (try p.isInt(a) or try p.isInt(b)) return p.difference(differences, .{}, a, .{}, b);
+-            if (try check.convertible(p.c, p.depth, a, b)) return true;
++            if (try p.equal(a, b)) return true;
+         }
+         if (a.* == .record and b.* == .record) return p.entriesDiffer(a.record, b.record, differences);
+         if (a.* == .inject and b.* == .inject) return std.mem.eql(u8, a.inject.name, b.inject.name) and try p.differ(a.inject.payload, b.inject.payload, differences, false);
+@@ -724,6 +725,31 @@
+         return x == null and y == null;
+     }
+ 
++    /// Whether `a` and `b` are convertible. Values found the same share one
++    /// that stands for them, so what is known of one is known of all.
++    fn equal(p: *Prover, a: *const Value, b: *const Value) Allocator.Error!bool {
++        q.calls += 1;
++        const x = p.standing(a);
++        const y = p.standing(b);
++        if (x == y) return true;
++        const key: [2]*const anyopaque = if (@intFromPtr(x) < @intFromPtr(y)) .{ x, y } else .{ y, x };
++        if (p.c.compared.contains(key)) return false;
++        q.miss += 1;
++        if (try check.convertible(p.c, p.depth, a, b)) {
++            q.yes += 1;
++            try p.c.standing.put(p.c.arena, y, x);
++            return true;
++        }
++        try p.c.compared.put(p.c.arena, key, false);
++        return false;
++    }
++
++    fn standing(p: *Prover, v: *const Value) *const anyopaque {
++        var x: *const anyopaque = v;
++        while (p.c.standing.get(x)) |y| x = y;
++        return x;
++    }
++
+     fn entriesDiffer(p: *Prover, a: []const normalize.Entry, b: []const normalize.Entry, differences: *std.ArrayList(Linear)) Error!bool {
+         if (a.len != b.len) return false;
+         for (a, b) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !try p.differ(x.value, y.value, differences, false)) return false;
+@@ -1244,3 +1270,9 @@
+ fn mul(a: Number, b: Number) error{GaveUp}!Number {
+     return std.math.mul(Number, a, b) catch error.GaveUp;
+ }
++
++pub const q = struct {
++    pub var calls: u64 = 0;
++    pub var miss: u64 = 0;
++    pub var yes: u64 = 0;
++};
+diff -ru -x .zig-cache -x zig-out p10/src/core.zig p15/src/core.zig
+--- p10/src/core.zig	2026-12-23 02:39:17
++++ p15/src/core.zig	2026-12-23 02:45:35
+@@ -249,6 +249,10 @@
+     levels: std.ArrayList(*const anyopaque) = .empty,
+     /// The one term of each leaf that is met often.
+     leaves: Leaves = .{},
++    /// Whether two values that the arithmetic procedure compared are the same.
++    /// The value that stands for each one found the same as another.
++    standing: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
++    compared: std.AutoHashMapUnmanaged([2]*const anyopaque, bool) = .empty,
+     /// Allocates the arrays with an entry for each term, which outgrow
+     /// their place again and again; the arena if null.
+     lists: ?Allocator = null,

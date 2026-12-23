@@ -1,0 +1,1436 @@
+@Add = (g (b h))
+  & @Tm/Rec ~ (a (b (f (g h))))
+  & @Tm/Lam ~ (@Tm/Nat a)
+  & @Tm/Lam ~ (e f)
+  & @Tm/Lam ~ (d e)
+  & @Tm/Succ ~ (c d)
+  & @Tm/Var ~ (0 c)
+
+@Beta = (?((@Beta__C0 @Beta__C1) a) a)
+
+@Beta__C0 = (* (* (* @V/VErr)))
+
+@Beta__C1 = (e (c (a (b f))))
+  & @Eval ~ (a (d (e f)))
+  & @L/C ~ (b (c d))
+
+@CApp = ((@CApp__C22 a) a)
+
+@CApp__C0 = (* (* (* (* 0))))
+
+@CApp__C1 = (* (* (* (* (* 0)))))
+
+@CApp__C10 = (* (* (* (* 0))))
+
+@CApp__C11 = (?((@CApp__C8 @CApp__C9) a) a)
+
+@CApp__C12 = (* (* (* (* (* 0)))))
+
+@CApp__C13 = (?((@CApp__C10 @CApp__C11) a) a)
+
+@CApp__C14 = (* (* (* (* (* (* (* 0)))))))
+
+@CApp__C15 = (?((@CApp__C12 @CApp__C13) a) a)
+
+@CApp__C16 = (d (e (a (b f))))
+  & @EtaL ~ (c (d (e f)))
+  & @V/VApp ~ (a (b c))
+
+@CApp__C17 = (?((@CApp__C14 @CApp__C15) a) a)
+
+@CApp__C18 = (d (h (c (g ({b f} ({a e} j))))))
+  &!@Conv ~ (a (b (c (d $([&] $(i j))))))
+  &!@Conv ~ (e (f (g (h i))))
+
+@CApp__C19 = (?((@CApp__C16 @CApp__C17) a) a)
+
+@CApp__C2 = (* (* (* (* (* (* (* 0)))))))
+
+@CApp__C20 = (* (* (* (* (* 0)))))
+
+@CApp__C21 = (?((@CApp__C18 @CApp__C19) a) a)
+
+@CApp__C22 = (?((@CApp__C20 @CApp__C21) a) a)
+
+@CApp__C3 = (?((@CApp__C0 @CApp__C1) a) a)
+
+@CApp__C4 = (* (* (* (* (* (* (* (* 0))))))))
+
+@CApp__C5 = (?((@CApp__C2 @CApp__C3) a) a)
+
+@CApp__C6 = (* (* (* (* 0))))
+
+@CApp__C7 = (?((@CApp__C4 @CApp__C5) a) a)
+
+@CApp__C8 = (* (* (* (* 0))))
+
+@CApp__C9 = (?((@CApp__C6 @CApp__C7) a) a)
+
+@CEq = ((@CEq__C22 a) a)
+
+@CEq__C0 = (* (* (* (* (* 0)))))
+
+@CEq__C1 = (* (* (* (* (* (* 0))))))
+
+@CEq__C10 = (* (* (* (* (* 0)))))
+
+@CEq__C11 = (?((@CEq__C8 @CEq__C9) a) a)
+
+@CEq__C12 = (* (* (* (* (* (* 0))))))
+
+@CEq__C13 = (?((@CEq__C10 @CEq__C11) a) a)
+
+@CEq__C14 = (* (* (* (* (* (* (* (* 0))))))))
+
+@CEq__C15 = (?((@CEq__C12 @CEq__C13) a) a)
+
+@CEq__C16 = (* (* (* (* (* (* (* 0)))))))
+
+@CEq__C17 = (?((@CEq__C14 @CEq__C15) a) a)
+
+@CEq__C18 = (* (* (* (* (* (* (* 0)))))))
+
+@CEq__C19 = (?((@CEq__C16 @CEq__C17) a) a)
+
+@CEq__C2 = (d (h (l (c (g (k ({b {f j}} ({a {e i}} o))))))))
+  & @Conv ~ (a (b (c (d $([&] $(n o))))))
+  & @Conv ~ (e (f (g (h $([&] $(m n))))))
+  & @Conv ~ (i (j (k (l m))))
+
+@CEq__C20 = (* (* (* (* (* (* 0))))))
+
+@CEq__C21 = (?((@CEq__C18 @CEq__C19) a) a)
+
+@CEq__C22 = (?((@CEq__C20 @CEq__C21) a) a)
+
+@CEq__C3 = (?((@CEq__C0 @CEq__C1) a) a)
+
+@CEq__C4 = (* (* (* (* (* (* (* (* (* 0)))))))))
+
+@CEq__C5 = (?((@CEq__C2 @CEq__C3) a) a)
+
+@CEq__C6 = (* (* (* (* (* 0)))))
+
+@CEq__C7 = (?((@CEq__C4 @CEq__C5) a) a)
+
+@CEq__C8 = (* (* (* (* (* 0)))))
+
+@CEq__C9 = (?((@CEq__C6 @CEq__C7) a) a)
+
+@CLam = ((@CLam__C22 a) a)
+
+@CLam__C0 = (* (* (* (* 0))))
+
+@CLam__C1 = (* (* (* (* (* 0)))))
+
+@CLam__C10 = (* (* (* (* 0))))
+
+@CLam__C11 = (?((@CLam__C8 @CLam__C9) a) a)
+
+@CLam__C12 = (* (* (* (* (* 0)))))
+
+@CLam__C13 = (?((@CLam__C10 @CLam__C11) a) a)
+
+@CLam__C14 = (* (* (* (* (* (* (* 0)))))))
+
+@CLam__C15 = (?((@CLam__C12 @CLam__C13) a) a)
+
+@CLam__C16 = (j (k (d (e ({$([+0x0000001] b) {f l}} ({a {c i}} o))))))
+  & @Conv ~ (a (b (h (n o))))
+  & @Beta ~ (c (d (e (g h))))
+  & @V/VVar ~ (f g)
+  & @Beta ~ (i (j (k (m n))))
+  & @V/VVar ~ (l m)
+
+@CLam__C17 = (?((@CLam__C14 @CLam__C15) a) a)
+
+@CLam__C18 = (a (b d))
+  & @EtaL ~ (c d)
+  & @V/VApp ~ (a (b c))
+
+@CLam__C19 = (?((@CLam__C16 @CLam__C17) a) a)
+
+@CLam__C2 = (* (* (* (* (* (* (* 0)))))))
+
+@CLam__C20 = (a c)
+  & @EtaL ~ (b c)
+  & @V/VVar ~ (a b)
+
+@CLam__C21 = (?((@CLam__C18 @CLam__C19) a) a)
+
+@CLam__C22 = (?((@CLam__C20 @CLam__C21) a) a)
+
+@CLam__C3 = (?((@CLam__C0 @CLam__C1) a) a)
+
+@CLam__C4 = (a (b (c (d f))))
+  & @EtaL ~ (e f)
+  & @V/VRec ~ (a (b (c (d e))))
+
+@CLam__C5 = (?((@CLam__C2 @CLam__C3) a) a)
+
+@CLam__C6 = (* (* (* (* 0))))
+
+@CLam__C7 = (?((@CLam__C4 @CLam__C5) a) a)
+
+@CLam__C8 = (* (* (* (* 0))))
+
+@CLam__C9 = (?((@CLam__C6 @CLam__C7) a) a)
+
+@CNat = ((@CNat__C10 a) a)
+
+@CNat__C0 = (?((0 (* 0)) a) a)
+
+@CNat__C1 = (?(((* (* (* 0))) @CNat__C0) a) a)
+
+@CNat__C10 = (?(((* 0) @CNat__C9) a) a)
+
+@CNat__C2 = (?(((* (* (* (* 0)))) @CNat__C1) a) a)
+
+@CNat__C3 = (?((0 @CNat__C2) a) a)
+
+@CNat__C4 = (?((1 @CNat__C3) a) a)
+
+@CNat__C5 = (?((0 @CNat__C4) a) a)
+
+@CNat__C6 = (?(((* 0) @CNat__C5) a) a)
+
+@CNat__C7 = (?(((* (* (* 0))) @CNat__C6) a) a)
+
+@CNat__C8 = (?(((* (* 0)) @CNat__C7) a) a)
+
+@CNat__C9 = (?(((* (* 0)) @CNat__C8) a) a)
+
+@CPi = ((@CPi__C22 a) a)
+
+@CPi__C0 = (* (* (* (* (* 0)))))
+
+@CPi__C1 = (* (* (* (* (* (* 0))))))
+
+@CPi__C10 = (* (* (* (* (* 0)))))
+
+@CPi__C11 = (?((@CPi__C8 @CPi__C9) a) a)
+
+@CPi__C12 = (* (* (* (* (* (* 0))))))
+
+@CPi__C13 = (?((@CPi__C10 @CPi__C11) a) a)
+
+@CPi__C14 = (d (n (o (c (h (i ({b {$([+0x0000001] f) {j p}}} ({a {e {g m}}} t))))))))
+  &!@Conv ~ (a (b (c (d $([&] $(s t))))))
+  &!@Conv ~ (e (f (l (r s))))
+  & @Beta ~ (g (h (i (k l))))
+  & @V/VVar ~ (j k)
+  & @Beta ~ (m (n (o (q r))))
+  & @V/VVar ~ (p q)
+
+@CPi__C15 = (?((@CPi__C12 @CPi__C13) a) a)
+
+@CPi__C16 = (* (* (* (* (* (* (* 0)))))))
+
+@CPi__C17 = (?((@CPi__C14 @CPi__C15) a) a)
+
+@CPi__C18 = (* (* (* (* (* (* (* 0)))))))
+
+@CPi__C19 = (?((@CPi__C16 @CPi__C17) a) a)
+
+@CPi__C2 = (* (* (* (* (* (* (* (* 0))))))))
+
+@CPi__C20 = (* (* (* (* (* (* 0))))))
+
+@CPi__C21 = (?((@CPi__C18 @CPi__C19) a) a)
+
+@CPi__C22 = (?((@CPi__C20 @CPi__C21) a) a)
+
+@CPi__C3 = (?((@CPi__C0 @CPi__C1) a) a)
+
+@CPi__C4 = (* (* (* (* (* (* (* (* (* 0)))))))))
+
+@CPi__C5 = (?((@CPi__C2 @CPi__C3) a) a)
+
+@CPi__C6 = (* (* (* (* (* 0)))))
+
+@CPi__C7 = (?((@CPi__C4 @CPi__C5) a) a)
+
+@CPi__C8 = (* (* (* (* (* 0)))))
+
+@CPi__C9 = (?((@CPi__C6 @CPi__C7) a) a)
+
+@CRec = ((@CRec__C22 a) a)
+
+@CRec__C0 = (* (* (* (* (* (* 0))))))
+
+@CRec__C1 = (* (* (* (* (* (* (* 0)))))))
+
+@CRec__C10 = (* (* (* (* (* (* 0))))))
+
+@CRec__C11 = (?((@CRec__C8 @CRec__C9) a) a)
+
+@CRec__C12 = (* (* (* (* (* (* (* 0)))))))
+
+@CRec__C13 = (?((@CRec__C10 @CRec__C11) a) a)
+
+@CRec__C14 = (* (* (* (* (* (* (* (* (* 0)))))))))
+
+@CRec__C15 = (?((@CRec__C12 @CRec__C13) a) a)
+
+@CRec__C16 = (f (g (a (b (c (d h))))))
+  & @EtaL ~ (e (f (g h)))
+  & @V/VRec ~ (a (b (c (d e))))
+
+@CRec__C17 = (?((@CRec__C14 @CRec__C15) a) a)
+
+@CRec__C18 = (* (* (* (* (* (* (* (* 0))))))))
+
+@CRec__C19 = (?((@CRec__C16 @CRec__C17) a) a)
+
+@CRec__C2 = (* (* (* (* (* (* (* (* (* 0)))))))))
+
+@CRec__C20 = (* (* (* (* (* (* (* 0)))))))
+
+@CRec__C21 = (?((@CRec__C18 @CRec__C19) a) a)
+
+@CRec__C22 = (?((@CRec__C20 @CRec__C21) a) a)
+
+@CRec__C3 = (?((@CRec__C0 @CRec__C1) a) a)
+
+@CRec__C4 = (d (h (m (q (c (g (l (p ({b {f {k o}}} ({a {e {j n}}} t))))))))))
+  & @Conv ~ (a (b (c (d $([&] $(i $([&] $(s t))))))))
+  & @Conv ~ (e (f (g (h i))))
+  & @Conv ~ (j (k (l (m $([&] $(r s))))))
+  & @Conv ~ (n (o (p (q r))))
+
+@CRec__C5 = (?((@CRec__C2 @CRec__C3) a) a)
+
+@CRec__C6 = (* (* (* (* (* (* 0))))))
+
+@CRec__C7 = (?((@CRec__C4 @CRec__C5) a) a)
+
+@CRec__C8 = (* (* (* (* (* (* 0))))))
+
+@CRec__C9 = (?((@CRec__C6 @CRec__C7) a) a)
+
+@CRefl = ((@CRefl__C10 a) a)
+
+@CRefl__C0 = (?((1 (* 0)) a) a)
+
+@CRefl__C1 = (?(((* (* (* 0))) @CRefl__C0) a) a)
+
+@CRefl__C10 = (?(((* 0) @CRefl__C9) a) a)
+
+@CRefl__C2 = (?(((* (* (* (* 0)))) @CRefl__C1) a) a)
+
+@CRefl__C3 = (?((0 @CRefl__C2) a) a)
+
+@CRefl__C4 = (?((0 @CRefl__C3) a) a)
+
+@CRefl__C5 = (?((0 @CRefl__C4) a) a)
+
+@CRefl__C6 = (?(((* 0) @CRefl__C5) a) a)
+
+@CRefl__C7 = (?(((* (* (* 0))) @CRefl__C6) a) a)
+
+@CRefl__C8 = (?(((* (* 0)) @CRefl__C7) a) a)
+
+@CRefl__C9 = (?(((* (* 0)) @CRefl__C8) a) a)
+
+@CSucc = ((@CSucc__C22 a) a)
+
+@CSucc__C0 = (* (* (* 0)))
+
+@CSucc__C1 = (* (* (* (* 0))))
+
+@CSucc__C10 = (* (* (* 0)))
+
+@CSucc__C11 = (?((@CSucc__C8 @CSucc__C9) a) a)
+
+@CSucc__C12 = (d (c (b (a e))))
+  & @Conv ~ (a (b (c (d e))))
+
+@CSucc__C13 = (?((@CSucc__C10 @CSucc__C11) a) a)
+
+@CSucc__C14 = (* (* (* (* (* (* 0))))))
+
+@CSucc__C15 = (?((@CSucc__C12 @CSucc__C13) a) a)
+
+@CSucc__C16 = (* (* (* (* (* 0)))))
+
+@CSucc__C17 = (?((@CSucc__C14 @CSucc__C15) a) a)
+
+@CSucc__C18 = (* (* (* (* (* 0)))))
+
+@CSucc__C19 = (?((@CSucc__C16 @CSucc__C17) a) a)
+
+@CSucc__C2 = (* (* (* (* (* (* 0))))))
+
+@CSucc__C20 = (* (* (* (* 0))))
+
+@CSucc__C21 = (?((@CSucc__C18 @CSucc__C19) a) a)
+
+@CSucc__C22 = (?((@CSucc__C20 @CSucc__C21) a) a)
+
+@CSucc__C3 = (?((@CSucc__C0 @CSucc__C1) a) a)
+
+@CSucc__C4 = (* (* (* (* (* (* (* 0)))))))
+
+@CSucc__C5 = (?((@CSucc__C2 @CSucc__C3) a) a)
+
+@CSucc__C6 = (* (* (* 0)))
+
+@CSucc__C7 = (?((@CSucc__C4 @CSucc__C5) a) a)
+
+@CSucc__C8 = (* (* (* 0)))
+
+@CSucc__C9 = (?((@CSucc__C6 @CSucc__C7) a) a)
+
+@CTyp = ((@CTyp__C10 a) a)
+
+@CTyp__C0 = (?((0 (* 0)) a) a)
+
+@CTyp__C1 = (?(((* (* (* 0))) @CTyp__C0) a) a)
+
+@CTyp__C10 = (?(((* 0) @CTyp__C9) a) a)
+
+@CTyp__C2 = (?(((* (* (* (* 0)))) @CTyp__C1) a) a)
+
+@CTyp__C3 = (?((1 @CTyp__C2) a) a)
+
+@CTyp__C4 = (?((0 @CTyp__C3) a) a)
+
+@CTyp__C5 = (?((0 @CTyp__C4) a) a)
+
+@CTyp__C6 = (?(((* 0) @CTyp__C5) a) a)
+
+@CTyp__C7 = (?(((* (* (* 0))) @CTyp__C6) a) a)
+
+@CTyp__C8 = (?(((* (* 0)) @CTyp__C7) a) a)
+
+@CTyp__C9 = (?(((* (* 0)) @CTyp__C8) a) a)
+
+@CVar = ((@CVar__C22 a) a)
+
+@CVar__C0 = (* (* (* 0)))
+
+@CVar__C1 = (* (* (* (* 0))))
+
+@CVar__C10 = (* (* (* 0)))
+
+@CVar__C11 = (?((@CVar__C8 @CVar__C9) a) a)
+
+@CVar__C12 = (* (* (* (* 0))))
+
+@CVar__C13 = (?((@CVar__C10 @CVar__C11) a) a)
+
+@CVar__C14 = (* (* (* (* (* (* 0))))))
+
+@CVar__C15 = (?((@CVar__C12 @CVar__C13) a) a)
+
+@CVar__C16 = (c (d (a e)))
+  & @EtaL ~ (b (c (d e)))
+  & @V/VVar ~ (a b)
+
+@CVar__C17 = (?((@CVar__C14 @CVar__C15) a) a)
+
+@CVar__C18 = (* (* (* (* (* 0)))))
+
+@CVar__C19 = (?((@CVar__C16 @CVar__C17) a) a)
+
+@CVar__C2 = (* (* (* (* (* (* 0))))))
+
+@CVar__C20 = (a ($([=] $(a b)) (* (* b))))
+
+@CVar__C21 = (?((@CVar__C18 @CVar__C19) a) a)
+
+@CVar__C22 = (?((@CVar__C20 @CVar__C21) a) a)
+
+@CVar__C3 = (?((@CVar__C0 @CVar__C1) a) a)
+
+@CVar__C4 = (* (* (* (* (* (* (* 0)))))))
+
+@CVar__C5 = (?((@CVar__C2 @CVar__C3) a) a)
+
+@CVar__C6 = (* (* (* 0)))
+
+@CVar__C7 = (?((@CVar__C4 @CVar__C5) a) a)
+
+@CVar__C8 = (* (* (* 0)))
+
+@CVar__C9 = (?((@CVar__C6 @CVar__C7) a) a)
+
+@CZero = ((@CZero__C10 a) a)
+
+@CZero__C0 = (?((0 (* 0)) a) a)
+
+@CZero__C1 = (?(((* (* (* 0))) @CZero__C0) a) a)
+
+@CZero__C10 = (?(((* 0) @CZero__C9) a) a)
+
+@CZero__C2 = (?(((* (* (* (* 0)))) @CZero__C1) a) a)
+
+@CZero__C3 = (?((0 @CZero__C2) a) a)
+
+@CZero__C4 = (?((0 @CZero__C3) a) a)
+
+@CZero__C5 = (?((1 @CZero__C4) a) a)
+
+@CZero__C6 = (?(((* 0) @CZero__C5) a) a)
+
+@CZero__C7 = (?(((* (* (* 0))) @CZero__C6) a) a)
+
+@CZero__C8 = (?(((* (* 0)) @CZero__C7) a) a)
+
+@CZero__C9 = (?(((* (* 0)) @CZero__C8) a) a)
+
+@Check = ((@Check__C22 a) a)
+
+@Check__C0 = (a (b (* (* c))))
+  & @ChkRefl ~ (a (b c))
+
+@Check__C1 = (* (a (b (i ({d j} (e (f ({g k} l))))))))
+  & @ChkConv ~ (h (i (j (k l))))
+  & @Infer ~ (c (d (e (f (g h)))))
+  & @Tm/Ann ~ (a (b c))
+
+@Check__C10 = (c (b (* (* (a d)))))
+  & @Conv ~ (a (b (@V/VNat (c d))))
+
+@Check__C11 = (?((@Check__C8 @Check__C9) a) a)
+
+@Check__C12 = (a (h ({c i} (d (e ({f j} k))))))
+  & @ChkConv ~ (g (h (i (j k))))
+  & @Infer ~ (b (c (d (e (f g)))))
+  & @Tm/Succ ~ (a b)
+
+@Check__C13 = (?((@Check__C10 @Check__C11) a) a)
+
+@Check__C14 = (a (b (i ({d j} (e (f ({g k} l)))))))
+  & @ChkConv ~ (h (i (j (k l))))
+  & @Infer ~ (c (d (e (f (g h)))))
+  & @Tm/Pi ~ (a (b c))
+
+@Check__C15 = (?((@Check__C12 @Check__C13) a) a)
+
+@Check__C16 = (b (a c))
+  & @ChkLam ~ (a (b c))
+
+@Check__C17 = (?((@Check__C14 @Check__C15) a) a)
+
+@Check__C18 = (a (b (i ({d j} (e (f ({g k} l)))))))
+  & @ChkConv ~ (h (i (j (k l))))
+  & @Infer ~ (c (d (e (f (g h)))))
+  & @Tm/App ~ (a (b c))
+
+@Check__C19 = (?((@Check__C16 @Check__C17) a) a)
+
+@Check__C2 = (a (b (c (j ({e k} (f (g ({h l} m))))))))
+  & @ChkConv ~ (i (j (k (l m))))
+  & @Infer ~ (d (e (f (g (h i)))))
+  & @Tm/Eq ~ (a (b (c d)))
+
+@Check__C20 = (a (h ({c i} (d (e ({f j} k))))))
+  & @ChkConv ~ (g (h (i (j k))))
+  & @Infer ~ (b (c (d (e (f g)))))
+  & @Tm/Var ~ (a b)
+
+@Check__C21 = (?((@Check__C18 @Check__C19) a) a)
+
+@Check__C22 = (?((@Check__C20 @Check__C21) a) a)
+
+@Check__C3 = (?((@Check__C0 @Check__C1) a) a)
+
+@Check__C4 = (a (b (c (d (k ({f l} (g (h ({i m} n)))))))))
+  & @ChkConv ~ (j (k (l (m n))))
+  & @Infer ~ (e (f (g (h (i j)))))
+  & @Tm/Rec ~ (a (b (c (d e))))
+
+@Check__C5 = (?((@Check__C2 @Check__C3) a) a)
+
+@Check__C6 = (c (b (* (* (a d)))))
+  & @Conv ~ (a (b (@V/VTyp (c d))))
+
+@Check__C7 = (?((@Check__C4 @Check__C5) a) a)
+
+@Check__C8 = (c (b (* (* (a d)))))
+  & @Conv ~ (a (b (@V/VTyp (c d))))
+
+@Check__C9 = (?((@Check__C6 @Check__C7) a) a)
+
+@ChkConv = ((@ChkConv__C2 a) a)
+
+@ChkConv__C0 = (c (d (b (a e))))
+  & @Conv ~ (a (b (c (d e))))
+
+@ChkConv__C1 = (* (* (* (* 0))))
+
+@ChkConv__C2 = (?((@ChkConv__C0 @ChkConv__C1) a) a)
+
+@ChkLam = ((@ChkLam__C22 a) a)
+
+@ChkLam__C0 = (* (* (* (* (* 0)))))
+
+@ChkLam__C1 = (* (* (* (* (* (* 0))))))
+
+@ChkLam__C10 = (* (* (* (* (* 0)))))
+
+@ChkLam__C11 = (?((@ChkLam__C8 @ChkLam__C9) a) a)
+
+@ChkLam__C12 = (* (* (* (* (* (* 0))))))
+
+@ChkLam__C13 = (?((@ChkLam__C10 @ChkLam__C11) a) a)
+
+@ChkLam__C14 = (i (c (d (a ({e {$([+0x0000001] h) l}} (j (n ({b p} q))))))))
+  & @Check ~ (a (g (h (k (o (p q))))))
+  & @Beta ~ (b (c (d (f g))))
+  & @V/VVar ~ (e f)
+  & @L/C ~ (i (j k))
+  & @L/C ~ (m (n o))
+  & @V/VVar ~ (l m)
+
+@ChkLam__C15 = (?((@ChkLam__C12 @ChkLam__C13) a) a)
+
+@ChkLam__C16 = (* (* (* (* (* (* (* 0)))))))
+
+@ChkLam__C17 = (?((@ChkLam__C14 @ChkLam__C15) a) a)
+
+@ChkLam__C18 = (* (* (* (* (* (* (* 0)))))))
+
+@ChkLam__C19 = (?((@ChkLam__C16 @ChkLam__C17) a) a)
+
+@ChkLam__C2 = (* (* (* (* (* (* (* (* 0))))))))
+
+@ChkLam__C20 = (* (* (* (* (* (* 0))))))
+
+@ChkLam__C21 = (?((@ChkLam__C18 @ChkLam__C19) a) a)
+
+@ChkLam__C22 = (?((@ChkLam__C20 @ChkLam__C21) a) a)
+
+@ChkLam__C3 = (?((@ChkLam__C0 @ChkLam__C1) a) a)
+
+@ChkLam__C4 = (* (* (* (* (* (* (* (* (* 0)))))))))
+
+@ChkLam__C5 = (?((@ChkLam__C2 @ChkLam__C3) a) a)
+
+@ChkLam__C6 = (* (* (* (* (* 0)))))
+
+@ChkLam__C7 = (?((@ChkLam__C4 @ChkLam__C5) a) a)
+
+@ChkLam__C8 = (* (* (* (* (* 0)))))
+
+@ChkLam__C9 = (?((@ChkLam__C6 @ChkLam__C7) a) a)
+
+@ChkRefl = ((@ChkRefl__C22 a) a)
+
+@ChkRefl__C0 = (* (* 0))
+
+@ChkRefl__C1 = (* (* (* 0)))
+
+@ChkRefl__C10 = (* (* 0))
+
+@ChkRefl__C11 = (?((@ChkRefl__C8 @ChkRefl__C9) a) a)
+
+@ChkRefl__C12 = (* (* (* 0)))
+
+@ChkRefl__C13 = (?((@ChkRefl__C10 @ChkRefl__C11) a) a)
+
+@ChkRefl__C14 = (* (* (* (* (* 0)))))
+
+@ChkRefl__C15 = (?((@ChkRefl__C12 @ChkRefl__C13) a) a)
+
+@ChkRefl__C16 = (* (* (* (* 0))))
+
+@ChkRefl__C17 = (?((@ChkRefl__C14 @ChkRefl__C15) a) a)
+
+@ChkRefl__C18 = (* (* (* (* 0))))
+
+@ChkRefl__C19 = (?((@ChkRefl__C16 @ChkRefl__C17) a) a)
+
+@ChkRefl__C2 = (* (c (d (b (a e)))))
+  & @Conv ~ (a (b (c (d e))))
+
+@ChkRefl__C20 = (* (* (* 0)))
+
+@ChkRefl__C21 = (?((@ChkRefl__C18 @ChkRefl__C19) a) a)
+
+@ChkRefl__C22 = (?((@ChkRefl__C20 @ChkRefl__C21) a) a)
+
+@ChkRefl__C3 = (?((@ChkRefl__C0 @ChkRefl__C1) a) a)
+
+@ChkRefl__C4 = (* (* (* (* (* (* 0))))))
+
+@ChkRefl__C5 = (?((@ChkRefl__C2 @ChkRefl__C3) a) a)
+
+@ChkRefl__C6 = (* (* 0))
+
+@ChkRefl__C7 = (?((@ChkRefl__C4 @ChkRefl__C5) a) a)
+
+@ChkRefl__C8 = (* (* 0))
+
+@ChkRefl__C9 = (?((@ChkRefl__C6 @ChkRefl__C7) a) a)
+
+@Conv = (?((@Conv__C0 @Conv__C1) a) a)
+
+@ConvA = ((@ConvA__C22 a) a)
+
+@ConvA__C0 = (a (* (* b)))
+  & @CRefl ~ (a b)
+
+@ConvA__C1 = (* (* (* (* 0))))
+
+@ConvA__C10 = (a (* (* b)))
+  & @CZero ~ (a b)
+
+@ConvA__C11 = (?((@ConvA__C8 @ConvA__C9) a) a)
+
+@ConvA__C12 = (b (a c))
+  & @CSucc ~ (a (b c))
+
+@ConvA__C13 = (?((@ConvA__C10 @ConvA__C11) a) a)
+
+@ConvA__C14 = (b (c (d (a e))))
+  & @CPi ~ (a (b (c (d e))))
+
+@ConvA__C15 = (?((@ConvA__C12 @ConvA__C13) a) a)
+
+@ConvA__C16 = (b (c (a d)))
+  & @CLam ~ (a (b (c d)))
+
+@ConvA__C17 = (?((@ConvA__C14 @ConvA__C15) a) a)
+
+@ConvA__C18 = (b (c (a d)))
+  & @CApp ~ (a (b (c d)))
+
+@ConvA__C19 = (?((@ConvA__C16 @ConvA__C17) a) a)
+
+@ConvA__C2 = (b (c (d (a e))))
+  & @CEq ~ (a (b (c (d e))))
+
+@ConvA__C20 = (b (a c))
+  & @CVar ~ (a (b c))
+
+@ConvA__C21 = (?((@ConvA__C18 @ConvA__C19) a) a)
+
+@ConvA__C22 = (?((@ConvA__C20 @ConvA__C21) a) a)
+
+@ConvA__C3 = (?((@ConvA__C0 @ConvA__C1) a) a)
+
+@ConvA__C4 = (b (c (d (e (a f)))))
+  & @CRec ~ (a (b (c (d (e f)))))
+
+@ConvA__C5 = (?((@ConvA__C2 @ConvA__C3) a) a)
+
+@ConvA__C6 = (a (* (* b)))
+  & @CTyp ~ (a b)
+
+@ConvA__C7 = (?((@ConvA__C4 @ConvA__C5) a) a)
+
+@ConvA__C8 = (a (* (* b)))
+  & @CNat ~ (a b)
+
+@ConvA__C9 = (?((@ConvA__C6 @ConvA__C7) a) a)
+
+@Conv__C0 = (* (* (* 0)))
+
+@Conv__C1 = (d (c (a (b e))))
+  & @ConvA ~ (a (b (c (d e))))
+
+@Def = (?((@Def__C29 @Def__C30) a) a)
+
+@Def__C0 = a
+  & @Num ~ (2 a)
+
+@Def__C1 = a
+  & @Num ~ (2 a)
+
+@Def__C10 = (* (a g))
+  & @Tm/Ann ~ (b (f g))
+  & @Num ~ (a b)
+  & @Tm/Rec ~ (c (@Tm/Nat (e (@Tm/Zero f))))
+  & @Tm/Lam ~ (@Tm/Typ c)
+  & @Tm/Lam ~ (d e)
+  & @Tm/Lam ~ (@Tm/Typ d)
+
+@Def__C11 = (* @Def__C5)
+
+@Def__C12 = (?((@Def__C9 @Def__C10) a) a)
+
+@Def__C13 = (* i)
+  & @Tm/Ann ~ (a (h i))
+  & @Tm/Lam ~ (@Tm/Refl a)
+  & @Tm/Pi ~ (@NN (g h))
+  & @Tm/Eq ~ (@NN (b (f g)))
+  & @Tm/Var ~ (0 b)
+  & @Tm/Lam ~ (e f)
+  & @Tm/App ~ (c (d e))
+  & @Tm/Var ~ (1 c)
+  & @Tm/Var ~ (0 d)
+
+@Def__C14 = (?((@Def__C11 @Def__C12) a) a)
+
+@Def__C15 = (* e)
+  & @Tm/Ann ~ (d (@NN e))
+  & @Tm/Lam ~ (c d)
+  & @Tm/App ~ (a (b c))
+  & @Tm/Var ~ (0 a)
+  & @Tm/Var ~ (0 b)
+
+@Def__C16 = (?((@Def__C13 @Def__C14) a) a)
+
+@Def__C17 = (* g)
+  & @Tm/Ann ~ (e (f g))
+  & @Tm/Lam ~ (d e)
+  & @Tm/App ~ (b (c d))
+  & @Tm/App ~ (a (@IdTy b))
+  & @Tm/Var ~ (0 a)
+  & @Tm/Var ~ (0 c)
+  & @Tm/Pi ~ (@IdTy (@IdTy f))
+
+@Def__C18 = (?((@Def__C15 @Def__C16) a) a)
+
+@Def__C19 = ({a $([+0x0000005] c)} f)
+  & @Tm/Ann ~ (@Tm/Refl (e f))
+  & @EqN ~ (b (d e))
+  & @TwoTwo ~ (a b)
+  & @Num ~ (c d)
+
+@Def__C2 = b
+  & @Add ~ (a (@Tm/Zero b))
+  & @Tm/Var ~ (0 a)
+
+@Def__C20 = (?((@Def__C17 @Def__C18) a) a)
+
+@Def__C21 = ({a $([+0x0000004] c)} f)
+  & @Tm/Ann ~ (@Tm/Refl (e f))
+  & @EqN ~ (b (d e))
+  & @TwoTwo ~ (a b)
+  & @Num ~ (c d)
+
+@Def__C22 = (?((@Def__C19 @Def__C20) a) a)
+
+@Def__C23 = ({a $([+0x0000003] d)} g)
+  & @Tm/Ann ~ (@Tm/Refl (f g))
+  & @EqN ~ (c (e f))
+  & @Add ~ (b (@Def__C1 c))
+  & @Num ~ (a b)
+  & @Num ~ (d e)
+
+@Def__C24 = (?((@Def__C21 @Def__C22) a) a)
+
+@Def__C25 = ({a $([+0x0000002] d)} g)
+  & @Tm/Ann ~ (@Tm/Refl (f g))
+  & @EqN ~ (c (e f))
+  & @Add ~ (b (@Def__C0 c))
+  & @Num ~ (a b)
+  & @Num ~ (d e)
+
+@Def__C26 = (?((@Def__C23 @Def__C24) a) a)
+
+@Def__C27 = (* d)
+  & @Tm/Ann ~ (c (@IdTy d))
+  & @Tm/Lam ~ (b c)
+  & @Tm/Lam ~ (a b)
+  & @Tm/Var ~ (1 a)
+
+@Def__C28 = (?((@Def__C25 @Def__C26) a) a)
+
+@Def__C29 = (* d)
+  & @Tm/Ann ~ (c (@IdTy d))
+  & @Tm/Lam ~ (b c)
+  & @Tm/Lam ~ (a b)
+  & @Tm/Var ~ (0 a)
+
+@Def__C3 = b
+  & @EqN ~ (@Def__C2 (a b))
+  & @Tm/Var ~ (0 a)
+
+@Def__C30 = (?((@Def__C27 @Def__C28) a) a)
+
+@Def__C4 = a
+  & @Tm/Pi ~ (@Tm/Nat (@Def__C3 a))
+
+@Def__C5 = b
+  & @Tm/Ann ~ (a (@Def__C4 b))
+  & @Tm/Lam ~ (@Tm/Refl a)
+
+@Def__C6 = a
+  & @Tm/Var ~ (0 a)
+
+@Def__C7 = a
+  & @Tm/Var ~ (0 a)
+
+@Def__C8 = a
+  & @Tm/Lam ~ (@Tm/Refl a)
+
+@Def__C9 = ({a d} h)
+  & @Tm/Ann ~ (@Def__C8 (g h))
+  & @Tm/Pi ~ (@Tm/Nat (f g))
+  & @EqN ~ (c (e f))
+  & @Add ~ (b (@Def__C7 c))
+  & @Num ~ (a b)
+  & @Wrap ~ (d (@Def__C6 e))
+
+@EqN = a
+  & @Tm/Eq ~ (@Tm/Nat a)
+
+@EtaL = (c (h (i ({$([+0x0000001] b) {d j}} ({a g} m)))))
+  & @Conv ~ (a (b (f (l m))))
+  & @V/VApp ~ (c (e f))
+  & @V/VVar ~ (d e)
+  & @Beta ~ (g (h (i (k l))))
+  & @V/VVar ~ (j k)
+
+@Eval = ((@Eval__C22 a) a)
+
+@Eval__C0 = (* (* @V/VRefl))
+
+@Eval__C1 = (* (a (* b)))
+  & @Eval ~ (a b)
+
+@Eval__C10 = (* (* @V/VZero))
+
+@Eval__C11 = (?((@Eval__C8 @Eval__C9) a) a)
+
+@Eval__C12 = (a (b (c e)))
+  & @V/VSucc ~ (d e)
+  & @Eval ~ (a (b (c d)))
+
+@Eval__C13 = (?((@Eval__C10 @Eval__C11) a) a)
+
+@Eval__C14 = (a (f ({b e} (c g))))
+  & @V/VPi ~ (d (e (f g)))
+  & @Eval ~ (a (b (c d)))
+
+@Eval__C15 = (?((@Eval__C12 @Eval__C13) a) a)
+
+@Eval__C16 = (b (a (* c)))
+  & @V/VLam ~ (a (b c))
+
+@Eval__C17 = (?((@Eval__C14 @Eval__C15) a) a)
+
+@Eval__C18 = (a (e ({b f} ({c {g i}} j))))
+  & @VApply ~ (d (h (i j)))
+  &!@Eval ~ (a (b (c d)))
+  &!@Eval ~ (e (f (g h)))
+
+@Eval__C19 = (?((@Eval__C16 @Eval__C17) a) a)
+
+@Eval__C2 = (a (e (i ({b {f j}} ({c {g k}} m)))))
+  & @V/VEq ~ (d (h (l m)))
+  &!@Eval ~ (a (b (c d)))
+  &!@Eval ~ (e (f (g h)))
+  &!@Eval ~ (i (j (k l)))
+
+@Eval__C20 = (a (b (* c)))
+  & @Nth ~ (a (b c))
+
+@Eval__C21 = (?((@Eval__C18 @Eval__C19) a) a)
+
+@Eval__C22 = (?((@Eval__C20 @Eval__C21) a) a)
+
+@Eval__C3 = (?((@Eval__C0 @Eval__C1) a) a)
+
+@Eval__C4 = (e (i (m (a ({b {f {j n}}} ({c {g {k {o q}}}} r))))))
+  & @VRecur ~ (d (h (l (p (q r)))))
+  &!@Eval ~ (a (b (c d)))
+  &!@Eval ~ (e (f (g h)))
+  &!@Eval ~ (i (j (k l)))
+  &!@Eval ~ (m (n (o p)))
+
+@Eval__C5 = (?((@Eval__C2 @Eval__C3) a) a)
+
+@Eval__C6 = (* (* @V/VTyp))
+
+@Eval__C7 = (?((@Eval__C4 @Eval__C5) a) a)
+
+@Eval__C8 = (* (* @V/VNat))
+
+@Eval__C9 = (?((@Eval__C6 @Eval__C7) a) a)
+
+@IdTy = d
+  & @Tm/Pi ~ (@Tm/Typ (c d))
+  & @Tm/Pi ~ (a (b c))
+  & @Tm/Var ~ (0 a)
+  & @Tm/Var ~ (1 b)
+
+@InfAnn = (?((@InfAnn__C0 @InfAnn__C1) a) a)
+
+@InfAnn2 = ({b h} (a (c (d (e (f i))))))
+  & @When ~ (g (h i))
+  & @Check ~ (a (b (c (d (e (f g))))))
+
+@InfAnn__C0 = (* (* (* (* (* (* @R/No))))))
+
+@InfAnn__C1 = (* (e (a (f (g ({b h} ({c i} j)))))))
+  & @InfAnn2 ~ (d (e (f (g (h (i j))))))
+  & @Eval ~ (a (b (c d)))
+
+@InfApp = ((@InfApp__C2 a) a)
+
+@InfApp2 = ((@InfApp2__C22 a) a)
+
+@InfApp2__C0 = (* (* (* (* (* @R/No)))))
+
+@InfApp2__C1 = (* (* (* (* (* (* @R/No))))))
+
+@InfApp2__C10 = (* (* (* (* (* @R/No)))))
+
+@InfApp2__C11 = (?((@InfApp2__C8 @InfApp2__C9) a) a)
+
+@InfApp2__C12 = (* (* (* (* (* (* @R/No))))))
+
+@InfApp2__C13 = (?((@InfApp2__C10 @InfApp2__C11) a) a)
+
+@InfApp2__C14 = (b (i (j ({a h} (c (d ({e k} ({f l} m))))))))
+  & @InfApp3 ~ (g (h (i (j (k (l m))))))
+  & @Check ~ (a (b (c (d (e (f g))))))
+
+@InfApp2__C15 = (?((@InfApp2__C12 @InfApp2__C13) a) a)
+
+@InfApp2__C16 = (* (* (* (* (* (* (* @R/No)))))))
+
+@InfApp2__C17 = (?((@InfApp2__C14 @InfApp2__C15) a) a)
+
+@InfApp2__C18 = (* (* (* (* (* (* (* @R/No)))))))
+
+@InfApp2__C19 = (?((@InfApp2__C16 @InfApp2__C17) a) a)
+
+@InfApp2__C2 = (* (* (* (* (* (* (* (* @R/No))))))))
+
+@InfApp2__C20 = (* (* (* (* (* (* @R/No))))))
+
+@InfApp2__C21 = (?((@InfApp2__C18 @InfApp2__C19) a) a)
+
+@InfApp2__C22 = (?((@InfApp2__C20 @InfApp2__C21) a) a)
+
+@InfApp2__C3 = (?((@InfApp2__C0 @InfApp2__C1) a) a)
+
+@InfApp2__C4 = (* (* (* (* (* (* (* (* (* @R/No)))))))))
+
+@InfApp2__C5 = (?((@InfApp2__C2 @InfApp2__C3) a) a)
+
+@InfApp2__C6 = (* (* (* (* (* @R/No)))))
+
+@InfApp2__C7 = (?((@InfApp2__C4 @InfApp2__C5) a) a)
+
+@InfApp2__C8 = (* (* (* (* (* @R/No)))))
+
+@InfApp2__C9 = (?((@InfApp2__C6 @InfApp2__C7) a) a)
+
+@InfApp3 = (?((@InfApp3__C0 @InfApp3__C1) a) a)
+
+@InfApp3__C0 = (* (* (* (* (* @R/No)))))
+
+@InfApp3__C1 = (* (d (b (c (e ({a f} i))))))
+  & @R/Ok ~ (h i)
+  & @Beta ~ (a (b (c (g h))))
+  & @Eval ~ (d (e (f g)))
+
+@InfApp__C0 = a
+  & @InfApp2 ~ a
+
+@InfApp__C1 = (* (* (* (* (* (* @R/No))))))
+
+@InfApp__C2 = (?((@InfApp__C0 @InfApp__C1) a) a)
+
+@InfEq = (?((@InfEq__C0 @InfEq__C1) a) a)
+
+@InfEq2 = ({b h} (a (g ({c i} ({d j} ({e k} ({f l} o)))))))
+  & @When ~ (n (@V/VTyp o))
+  & @Check ~ (a (b (c (d (e (f $([&] $(m n))))))))
+  & @Check ~ (g (h (i (j (k (l m))))))
+
+@InfEq__C0 = (* (* (* (* (* (* (* @R/No)))))))
+
+@InfEq__C1 = (* (a (e (f (g (h ({b i} ({c j} k))))))))
+  & @InfEq2 ~ (d (e (f (g (h (i (j k)))))))
+  & @Eval ~ (a (b (c d)))
+
+@InfPi = (?((@InfPi__C0 @InfPi__C1) a) a)
+
+@InfPi__C0 = (* (* (* (* (* (* @R/No))))))
+
+@InfPi__C1 = (* (c (a ({$([+0x0000001] b) i} (g ({d k} ({e m} o)))))))
+  & @When ~ (n (@V/VTyp o))
+  & @Check ~ (a (@V/VTyp (b (h (l (m n))))))
+  & @L/C ~ (f (g h))
+  & @Eval ~ (c (d (e f)))
+  & @L/C ~ (j (k l))
+  & @V/VVar ~ (i j)
+
+@InfRec = (?((@InfRec__C0 @InfRec__C1) a) a)
+
+@InfRec2 = ({g {o y}} (f (n ({a z} ({b {j r}} ({c {k s}} ({d {l {t ab}}} ({e {h {m {u bb}}}} cb))))))))
+  & @InfRec3 ~ (x (y (z (ab (bb cb)))))
+  & @Check ~ (a (@V/VNat (b (c (d (e $([&] $(w x))))))))
+  & @Check ~ (f (i (j (k (l (m $([&] $(v w))))))))
+  & @VApply ~ (g (@V/VZero (h i)))
+  & @Check ~ (n (q (r (s (t (u v))))))
+  & @V/VPi ~ (@V/VNat (p (@StepTy q)))
+  & @L/C ~ (o (@L/N p))
+
+@InfRec3 = (?((@InfRec3__C0 @InfRec3__C1) a) a)
+
+@InfRec3__C0 = (* (* (* (* @R/No))))
+
+@InfRec3__C1 = (* (a (b (c ({d f} h)))))
+  & @R/Ok ~ (g h)
+  & @VApply ~ (a (e (f g)))
+  & @Eval ~ (b (c (d e)))
+
+@InfRec__C0 = (* (* (* (* (* (* (* (* @R/No))))))))
+
+@InfRec__C1 = (* (a (e (f (g (h (i ({b j} ({c k} l)))))))))
+  & @InfRec2 ~ (d (e (f (g (h (i (j (k l))))))))
+  & @Eval ~ (a (b (c d)))
+
+@Infer = ((@Infer__C25 a) a)
+
+@Infer__C0 = a
+  & @R/Ok ~ (@V/VNat a)
+
+@Infer__C1 = a
+  & @R/Ok ~ (@V/VTyp a)
+
+@Infer__C10 = (?((@Infer__C7 @Infer__C8) a) a)
+
+@Infer__C11 = (* (* (* (* @Infer__C1))))
+
+@Infer__C12 = (?((@Infer__C9 @Infer__C10) a) a)
+
+@Infer__C13 = (* (* (* (* @Infer__C0))))
+
+@Infer__C14 = (?((@Infer__C11 @Infer__C12) a) a)
+
+@Infer__C15 = (a (b (c (d (e g)))))
+  & @When ~ (f (@V/VNat g))
+  & @Check ~ (a (@V/VNat (b (c (d (e f))))))
+
+@Infer__C16 = (?((@Infer__C13 @Infer__C14) a) a)
+
+@Infer__C17 = ({a g} (h ({b i} ({c j} ({d k} ({e l} m))))))
+  & @InfPi ~ (f (g (h (i (j (k (l m)))))))
+  & @Check ~ (a (@V/VTyp (b (c (d (e f))))))
+
+@Infer__C18 = (?((@Infer__C15 @Infer__C16) a) a)
+
+@Infer__C19 = (* (* (* (* (* @R/No)))))
+
+@Infer__C2 = a
+  & @R/Ok ~ (@V/VTyp a)
+
+@Infer__C20 = (?((@Infer__C17 @Infer__C18) a) a)
+
+@Infer__C21 = (a (g ({b h} ({c i} ({d j} ({e k} l))))))
+  & @InfApp ~ (f (g (h (i (j (k l))))))
+  & @Infer ~ (a (b (c (d (e f)))))
+
+@Infer__C22 = (?((@Infer__C19 @Infer__C20) a) a)
+
+@Infer__C23 = (a (* (b (* (* d)))))
+  & @OkV ~ (c d)
+  & @Nth ~ (a (b c))
+
+@Infer__C24 = (?((@Infer__C21 @Infer__C22) a) a)
+
+@Infer__C25 = (?((@Infer__C23 @Infer__C24) a) a)
+
+@Infer__C3 = (* (* (* (* @R/No))))
+
+@Infer__C4 = (* (g ({a h} ({b i} ({c j} ({d k} ({e l} m)))))))
+  & @InfAnn ~ (f (g (h (i (j (k (l m)))))))
+  & @Check ~ (a (@V/VTyp (b (c (d (e f))))))
+
+@Infer__C5 = ({a g} (h (i ({b j} ({c k} ({d l} ({e m} n)))))))
+  & @InfEq ~ (f (g (h (i (j (k (l (m n))))))))
+  & @Check ~ (a (@V/VTyp (b (c (d (e f))))))
+
+@Infer__C6 = (?((@Infer__C3 @Infer__C4) a) a)
+
+@Infer__C7 = ({a g} (h (i (j ({b k} ({c l} ({d m} ({e n} o))))))))
+  & @InfRec ~ (f (g (h (i (j (k (l (m (n o)))))))))
+  & @Check ~ (a (@MotiveTy (b (c (d (e f))))))
+
+@Infer__C8 = (?((@Infer__C5 @Infer__C6) a) a)
+
+@Infer__C9 = (* (* (* (* @Infer__C2))))
+
+@IsOk = ((@IsOk__C0 a) a)
+
+@IsOk__C0 = (?(((* 1) (* 0)) a) a)
+
+@L/C = (a (b ((0 (a (b c))) c)))
+
+@L/N = ((1 a) a)
+
+@MotiveTy = a
+  & @V/VPi ~ (@V/VNat (@L/N (@Tm/Typ a)))
+
+@NN = a
+  & @Tm/Pi ~ (@Tm/Nat (@Tm/Nat a))
+
+@Nth = (a ((@Nth__C1 (a b)) b))
+
+@Nth2 = (?((@Nth2__C0 @Nth2__C1) a) a)
+
+@Nth2__C0 = (a (* a))
+
+@Nth2__C1 = (a (* b))
+  & @Nth ~ (a b)
+
+@Nth__C0 = (b (c (a d)))
+  & @Nth2 ~ (a (b (c d)))
+
+@Nth__C1 = (?((@Nth__C0 (* (* @V/VErr))) a) a)
+
+@Num = (?((@Tm/Zero @Num__C0) a) a)
+
+@Num__C0 = (a c)
+  & @Tm/Succ ~ (b c)
+  & @Num ~ (a b)
+
+@OkV = a
+  & @R/Ok ~ a
+
+@R/No = ((1 a) a)
+
+@R/Ok = (a ((0 (a b)) b))
+
+@RecStep = (?((@RecStep__C0 @RecStep__C1) a) a)
+
+@RecStep__C0 = (* (* (* (* @V/VErr))))
+
+@RecStep__C1 = ({c {i k}} ({b e} (f (g ({a h} l)))))
+  &!@VApply ~ (d (j (k l)))
+  &!@VApply ~ (a (b (c d)))
+  & @VRecur ~ (e (f (g (h (i j)))))
+
+@Run = (b ({$([>0x0000002] a) c} d))
+  & @RunGo ~ (a (b (c d)))
+
+@RunGo = (?((@RunGo__C0 @RunGo__C1) a) a)
+
+@RunGo__C0 = ({a $([+] $(c d))} ({$([-] $(e f)) $([:/0x0000002] {b {c e}})} h))
+  &!@Run ~ (a (b $([+] $(g h))))
+  &!@Run ~ (d (f g))
+
+@RunGo__C1 = (* (a (* b)))
+  & @Verdict ~ (a b)
+
+@StepTy = h
+  & @Tm/Pi ~ (c (g h))
+  & @Tm/App ~ (a (b c))
+  & @Tm/Var ~ (1 a)
+  & @Tm/Var ~ (0 b)
+  & @Tm/App ~ (d (f g))
+  & @Tm/Var ~ (2 d)
+  & @Tm/Succ ~ (e f)
+  & @Tm/Var ~ (1 e)
+
+@Tm/Ann = (a (b ((11 (a (b c))) c)))
+
+@Tm/App = (a (b ((1 (a (b c))) c)))
+
+@Tm/Eq = (a (b (c ((9 (a (b (c d)))) d))))
+
+@Tm/Lam = (a ((2 (a b)) b))
+
+@Tm/Nat = ((6 a) a)
+
+@Tm/Pi = (a (b ((3 (a (b c))) c)))
+
+@Tm/Rec = (a (b (c (d ((8 (a (b (c (d e))))) e)))))
+
+@Tm/Refl = ((10 a) a)
+
+@Tm/Succ = (a ((4 (a b)) b))
+
+@Tm/Typ = ((7 a) a)
+
+@Tm/Var = (a ((0 (a b)) b))
+
+@Tm/Zero = ((5 a) a)
+
+@Two = q
+  & @Tm/Ann ~ (h (p q))
+  & @Tm/Lam ~ (g h)
+  & @Tm/Lam ~ (f g)
+  & @Tm/Lam ~ (e f)
+  & @Tm/App ~ (a (d e))
+  & @Tm/Var ~ (1 a)
+  & @Tm/App ~ (b (c d))
+  & @Tm/Var ~ (1 b)
+  & @Tm/Var ~ (0 c)
+  & @Tm/Pi ~ (@Tm/Typ (o p))
+  & @Tm/Pi ~ (k (n o))
+  & @Tm/Pi ~ (i (j k))
+  & @Tm/Var ~ (0 i)
+  & @Tm/Var ~ (1 j)
+  & @Tm/Pi ~ (l (m n))
+  & @Tm/Var ~ (1 l)
+  & @Tm/Var ~ (2 m)
+
+@TwoTwo = (h j)
+  & @Tm/App ~ (g (i j))
+  & @Tm/App ~ (c (f g))
+  & @Tm/App ~ (a (b c))
+  & @Tm/App ~ (@Two (@NN a))
+  & @Tm/App ~ (@Two (@Tm/Nat b))
+  & @Tm/Lam ~ (e f)
+  & @Tm/Succ ~ (d e)
+  & @Tm/Var ~ (0 d)
+  & @Num ~ (h i)
+
+@V/VApp = (a (b ((1 (a (b c))) c)))
+
+@V/VEq = (a (b (c ((9 (a (b (c d)))) d))))
+
+@V/VErr = ((11 a) a)
+
+@V/VLam = (a (b ((2 (a (b c))) c)))
+
+@V/VNat = ((6 a) a)
+
+@V/VPi = (a (b (c ((3 (a (b (c d)))) d))))
+
+@V/VRec = (a (b (c (d ((8 (a (b (c (d e))))) e)))))
+
+@V/VRefl = ((10 a) a)
+
+@V/VSucc = (a ((4 (a b)) b))
+
+@V/VTyp = ((7 a) a)
+
+@V/VVar = (a ((0 (a b)) b))
+
+@V/VZero = ((5 a) a)
+
+@VApply = ((@VApply__C22 a) a)
+
+@VApply__C0 = (* (* @V/VErr))
+
+@VApply__C1 = (* (* (* @V/VErr)))
+
+@VApply__C10 = (* (* @V/VErr))
+
+@VApply__C11 = (?((@VApply__C8 @VApply__C9) a) a)
+
+@VApply__C12 = (* (* (* @V/VErr)))
+
+@VApply__C13 = (?((@VApply__C10 @VApply__C11) a) a)
+
+@VApply__C14 = (* (* (* (* (* @V/VErr)))))
+
+@VApply__C15 = (?((@VApply__C12 @VApply__C13) a) a)
+
+@VApply__C16 = (b (c (d (a e))))
+  & @Beta ~ (a (b (c (d e))))
+
+@VApply__C17 = (?((@VApply__C14 @VApply__C15) a) a)
+
+@VApply__C18 = (a (b (d (* e))))
+  & @V/VApp ~ (c (d e))
+  & @V/VApp ~ (a (b c))
+
+@VApply__C19 = (?((@VApply__C16 @VApply__C17) a) a)
+
+@VApply__C2 = (* (* (* (* (* @V/VErr)))))
+
+@VApply__C20 = (a (c (* d)))
+  & @V/VApp ~ (b (c d))
+  & @V/VVar ~ (a b)
+
+@VApply__C21 = (?((@VApply__C18 @VApply__C19) a) a)
+
+@VApply__C22 = (?((@VApply__C20 @VApply__C21) a) a)
+
+@VApply__C3 = (?((@VApply__C0 @VApply__C1) a) a)
+
+@VApply__C4 = (a (b (c (d (f (* g))))))
+  & @V/VApp ~ (e (f g))
+  & @V/VRec ~ (a (b (c (d e))))
+
+@VApply__C5 = (?((@VApply__C2 @VApply__C3) a) a)
+
+@VApply__C6 = (* (* @V/VErr))
+
+@VApply__C7 = (?((@VApply__C4 @VApply__C5) a) a)
+
+@VApply__C8 = (* (* @V/VErr))
+
+@VApply__C9 = (?((@VApply__C6 @VApply__C7) a) a)
+
+@VRecur = ((@VRecur__C22 a) a)
+
+@VRecur__C0 = (* (* (* (* @V/VErr))))
+
+@VRecur__C1 = (* (* (* (* (* @V/VErr)))))
+
+@VRecur__C10 = (* (a (* (* a))))
+
+@VRecur__C11 = (?((@VRecur__C8 @VRecur__C9) a) a)
+
+@VRecur__C12 = (b (c (d (e (a f)))))
+  & @RecStep ~ (a (b (c (d (e f)))))
+
+@VRecur__C13 = (?((@VRecur__C10 @VRecur__C11) a) a)
+
+@VRecur__C14 = (* (* (* (* (* (* (* @V/VErr)))))))
+
+@VRecur__C15 = (?((@VRecur__C12 @VRecur__C13) a) a)
+
+@VRecur__C16 = (* (* (* (* (* (* @V/VErr))))))
+
+@VRecur__C17 = (?((@VRecur__C14 @VRecur__C15) a) a)
+
+@VRecur__C18 = (d (e (a (b (c (* g))))))
+  & @V/VRec ~ (a (b (c (f g))))
+  & @V/VApp ~ (d (e f))
+
+@VRecur__C19 = (?((@VRecur__C16 @VRecur__C17) a) a)
+
+@VRecur__C2 = (* (* (* (* (* (* (* @V/VErr)))))))
+
+@VRecur__C20 = (d (a (b (c (* f)))))
+  & @V/VRec ~ (a (b (c (e f))))
+  & @V/VVar ~ (d e)
+
+@VRecur__C21 = (?((@VRecur__C18 @VRecur__C19) a) a)
+
+@VRecur__C22 = (?((@VRecur__C20 @VRecur__C21) a) a)
+
+@VRecur__C3 = (?((@VRecur__C0 @VRecur__C1) a) a)
+
+@VRecur__C4 = (d (e (f (g (a (b (c (* i))))))))
+  & @V/VRec ~ (a (b (c (h i))))
+  & @V/VRec ~ (d (e (f (g h))))
+
+@VRecur__C5 = (?((@VRecur__C2 @VRecur__C3) a) a)
+
+@VRecur__C6 = (* (* (* (* @V/VErr))))
+
+@VRecur__C7 = (?((@VRecur__C4 @VRecur__C5) a) a)
+
+@VRecur__C8 = (* (* (* (* @V/VErr))))
+
+@VRecur__C9 = (?((@VRecur__C6 @VRecur__C7) a) a)
+
+@Verdict = ({$([:%0x000000C] a) $([:/0x000000C] $([:%0x0000004] b))} f)
+  & @IsOk ~ (e f)
+  & @Infer ~ (d (0 (@L/N (@L/N (100 e)))))
+  & @Def ~ (a (c d))
+  & $(b c) ~ [+0x0000002]
+
+@When = (?((@When__C0 @When__C1) a) a)
+
+@When__C0 = (* @R/No)
+
+@When__C1 = (* a)
+  & @R/Ok ~ a
+
+@Wrap = (?(((a a) @Wrap__C0) b) b)
+
+@Wrap__C0 = (a (b d))
+  & @Tm/Succ ~ (c d)
+  & @Wrap ~ (a (b c))
+
+@main = a
+  & @Run ~ (0 (100000 a))
+
+

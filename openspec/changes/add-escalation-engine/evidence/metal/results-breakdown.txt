@@ -1,0 +1,10 @@
+device Apple M4 Pro, threadExecutionWidth 32, maxThreadsPerGroup 1024
+BREAKDOWN empty median us: submit->gpuStart 57.37 gpu 6.04 gpuEnd->return 49.63 total 115 (total min 84.67 p95 128)
+BREAKDOWN N=1000 median us: submit->gpuStart 44.12 gpu 53.63 gpuEnd->return 41.63 total 139 (total min 131 p95 169)
+BREAKDOWN N=20000 median us: submit->gpuStart 44.46 gpu 90.67 gpuEnd->return 44.63 total 180 (total min 173 p95 205)
+BREAKDOWN N=146000 median us: submit->gpuStart 44.71 gpu 335 gpuEnd->return 47.54 total 428 (total min 410 p95 483)
+device Apple M4 Pro, threadExecutionWidth 32, maxThreadsPerGroup 1024
+BREAKDOWN empty median us: submit->gpuStart 43.33 gpu 5.96 gpuEnd->return 32.54 total 82.04 (total min 76.29 p95 95.71)
+BREAKDOWN N=1000 median us: submit->gpuStart 45.92 gpu 53.46 gpuEnd->return 42.38 total 143 (total min 132 p95 166)
+BREAKDOWN N=20000 median us: submit->gpuStart 45.75 gpu 90.54 gpuEnd->return 42.33 total 178 (total min 170 p95 203)
+BREAKDOWN N=146000 median us: submit->gpuStart 45.71 gpu 338 gpuEnd->return 46.58 total 430 (total min 410 p95 452)

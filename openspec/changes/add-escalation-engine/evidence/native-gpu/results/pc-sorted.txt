@@ -1,0 +1,11 @@
+CUDA start 76 ms, stack 8192 bytes, arena 5120, threads 14336, block 128, queue 1, sort 1, arena2 0, rescue 0
+load0 N=100      CUDA kernel                min     0.223  median     0.226  max     0.239 ms  pass 58 gave up 0 wrong 0
+load0 N=100      CUDA with copies           min     0.271  median     0.278  max     0.310 ms  1st pass gave up 0, arena 4816 stack 1424; 2nd arena 0 stack 0, 2nd pass 0.00 ms; GPU memory 1614 MiB
+load0 N=1000     CUDA kernel                min     0.275  median     0.286  max     0.303 ms  pass 583 gave up 0 wrong 0
+load0 N=1000     CUDA with copies           min     0.332  median     0.357  max     0.379 ms  1st pass gave up 0, arena 4816 stack 1424; 2nd arena 0 stack 0, 2nd pass 0.00 ms; GPU memory 1614 MiB
+load0 N=10000    CUDA kernel                min     0.597  median     0.607  max     0.614 ms  pass 5833 gave up 0 wrong 0
+load0 N=10000    CUDA with copies           min     0.779  median     0.785  max     0.801 ms  1st pass gave up 0, arena 4816 stack 1424; 2nd arena 0 stack 0, 2nd pass 0.00 ms; GPU memory 1618 MiB
+load0 N=100000   CUDA kernel                min     2.854  median     2.905  max     2.985 ms  pass 58333 gave up 0 wrong 0
+load0 N=100000   CUDA with copies           min     4.037  median     4.097  max     4.188 ms  1st pass gave up 0, arena 4816 stack 1424; 2nd arena 0 stack 0, 2nd pass 0.00 ms; GPU memory 1638 MiB
+load0 N=1000000  CUDA kernel                min    27.320  median    27.772  max    30.736 ms  pass 583333 gave up 0 wrong 0
+load0 N=1000000  CUDA with copies           min    38.654  median    39.019  max    42.021 ms  1st pass gave up 0, arena 4816 stack 1424; 2nd arena 0 stack 0, 2nd pass 0.00 ms; GPU memory 1862 MiB

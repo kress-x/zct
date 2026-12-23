@@ -1,0 +1,244 @@
+ 1:01  up 23 days,  2:59, 1 user, load averages: 8.62 6.64 4.42
+=== PC HVM2/examples/sum_tree/main.hvm
+Result: 1048576
+- ITRS: 44040165
+- LEAK: 6373375
+- TIME: 0.028s
+- MIPS: 1572.86
+- WALL: 401ms (exit 0, 9835 MiB free and GPU 10% busy before)
+Result: 1048576
+- ITRS: 44040165
+- LEAK: 6373375
+- TIME: 0.026s
+- MIPS: 1693.85
+- WALL: 350ms (exit 0, 9836 MiB free and GPU 12% busy before)
+Result: 1048576
+- ITRS: 44040165
+- LEAK: 6373375
+- TIME: 0.026s
+- MIPS: 1693.85
+- WALL: 323ms (exit 0, 9836 MiB free and GPU 31% busy before)
+Result: 1048576
+- ITRS: 44040165
+- LEAK: 6373375
+- TIME: 0.024s
+- MIPS: 1835.01
+- WALL: 327ms (exit 0, 9836 MiB free and GPU 96% busy before)
+Result: 1048576
+- ITRS: 44040165
+- LEAK: 6373375
+- TIME: 0.026s
+- MIPS: 1693.85
+- WALL: 351ms (exit 0, 9836 MiB free and GPU 96% busy before)
+=== PC big/sum_tree_23.hvm
+Result: 8388608
+- ITRS: 352272357
+- LEAK: 17563647
+- TIME: 0.086s
+- MIPS: 4096.19
+- WALL: 483ms (exit 0, 9814 MiB free and GPU 10% busy before)
+Result: 8388608
+- ITRS: 352272357
+- LEAK: 17563647
+- TIME: 0.078s
+- MIPS: 4516.31
+- WALL: 401ms (exit 0, 9814 MiB free and GPU 31% busy before)
+Result: 8388608
+- ITRS: 352272357
+- LEAK: 17563647
+- TIME: 0.077s
+- MIPS: 4574.97
+- WALL: 400ms (exit 0, 9814 MiB free and GPU 2% busy before)
+Result: 8388608
+- ITRS: 352272357
+- LEAK: 17563647
+- TIME: 0.077s
+- MIPS: 4574.97
+- WALL: 410ms (exit 0, 9814 MiB free and GPU 26% busy before)
+Result: 8388608
+- ITRS: 352272357
+- LEAK: 17563647
+- TIME: 0.076s
+- MIPS: 4635.16
+- WALL: 390ms (exit 0, 9814 MiB free and GPU 66% busy before)
+=== PC HVM2/examples/sort_bitonic/main.hvm
+Result: 8386560
+- ITRS: 9478937
+- LEAK: 647531
+- TIME: 2.613s
+- MIPS: 3.63
+- WALL: 3374ms (exit 0, 9845 MiB free and GPU 16% busy before)
+Result: 8386560
+- ITRS: 9478937
+- LEAK: 647520
+- TIME: 2.260s
+- MIPS: 4.19
+- WALL: 2629ms (exit 0, 9971 MiB free and GPU 31% busy before)
+Result: 8386560
+- ITRS: 9478937
+- LEAK: 647625
+- TIME: 2.284s
+- MIPS: 4.15
+- WALL: 2594ms (exit 0, 10012 MiB free and GPU 95% busy before)
+Result: 8386560
+- ITRS: 9478937
+- LEAK: 647641
+- TIME: 2.458s
+- MIPS: 3.86
+- WALL: 2757ms (exit 0, 10051 MiB free and GPU 94% busy before)
+Result: 8386560
+- ITRS: 9478937
+- LEAK: 647658
+- TIME: 2.289s
+- MIPS: 4.14
+- WALL: 2596ms (exit 0, 10053 MiB free and GPU 68% busy before)
+=== MAC sum_tree t0 wall 206ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.18s
+- MIPS: 239.07
+=== MAC sum_tree t3 wall 85ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.07s
+- MIPS: 668.29
+=== MAC sum_tree_23 t0 wall 1738ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 1.46s
+- MIPS: 241.50
+=== MAC sum_tree_23 t3 wall 613ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 0.33s
+- MIPS: 1082.28
+=== MAC sort_bitonic t0 wall 83ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.07s
+- MIPS: 138.25
+=== MAC sort_bitonic t3 wall 33ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.02s
+- MIPS: 477.54
+=== MAC sum_tree t0 wall 185ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.18s
+- MIPS: 247.54
+=== MAC sum_tree t3 wall 49ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.04s
+- MIPS: 1063.52
+=== MAC sum_tree_23 t0 wall 1465ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 1.43s
+- MIPS: 246.07
+=== MAC sum_tree_23 t3 wall 341ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 0.30s
+- MIPS: 1174.33
+=== MAC sort_bitonic t0 wall 74ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.07s
+- MIPS: 135.90
+=== MAC sort_bitonic t3 wall 23ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.02s
+- MIPS: 537.70
+=== MAC sum_tree t0 wall 188ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.18s
+- MIPS: 243.60
+=== MAC sum_tree t3 wall 45ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.04s
+- MIPS: 1172.62
+=== MAC sum_tree_23 t0 wall 1477ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 1.45s
+- MIPS: 243.46
+=== MAC sum_tree_23 t3 wall 357ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 0.31s
+- MIPS: 1123.01
+=== MAC sort_bitonic t0 wall 77ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.07s
+- MIPS: 131.52
+=== MAC sort_bitonic t3 wall 25ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.02s
+- MIPS: 475.27
+=== MAC sum_tree t0 wall 182ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.17s
+- MIPS: 251.88
+=== MAC sum_tree t3 wall 52ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.04s
+- MIPS: 994.16
+=== MAC sum_tree_23 t0 wall 1510ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 1.48s
+- MIPS: 238.44
+=== MAC sum_tree_23 t3 wall 372ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 0.33s
+- MIPS: 1065.75
+=== MAC sort_bitonic t0 wall 74ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.07s
+- MIPS: 137.70
+=== MAC sort_bitonic t3 wall 25ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.02s
+- MIPS: 507.61
+=== MAC sum_tree t0 wall 184ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.18s
+- MIPS: 247.71
+=== MAC sum_tree t3 wall 55ms
+Result: 1048576
+- ITRS: 44040165
+- TIME: 0.05s
+- MIPS: 916.95
+=== MAC sum_tree_23 t0 wall 1526ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 1.50s
+- MIPS: 235.40
+=== MAC sum_tree_23 t3 wall 494ms
+Result: 8388608
+- ITRS: 352321509
+- TIME: 0.45s
+- MIPS: 778.97
+=== MAC sort_bitonic t0 wall 76ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.07s
+- MIPS: 133.00
+=== MAC sort_bitonic t3 wall 32ms
+Result: 8386560
+- ITRS: 9480165
+- TIME: 0.03s
+- MIPS: 355.12

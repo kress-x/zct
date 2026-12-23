@@ -1,0 +1,28 @@
+device Apple M4 Pro, threadExecutionWidth 32, maxThreadsPerGroup 1024
+EMPTY back-to-back us: median min 84.67 med 85.12 | p95 min 89.75 med 90.96 | gpu-side median 6.00
+EMPTY back-to-back, spinning on status instead of waitUntilCompleted, us: median min 82.42 med 82.88
+EMPTY after 1 ms idle us: median min 114 med 116 | p95 min 328 med 382
+EMPTY after 10 ms idle us: median min 475 med 479 | p95 min 528 med 537
+EMPTY after 50 ms idle us: median min 208 med 577 | p95 min 618 med 673
+N=100 nodes/item 10.82 betas0-3 [47, 26, 14, 13]% maxStackLeft 5 | us min/med: cpu 0.62/0.71 gpu 97.67/106 gpuExec 7.96/8.12 gpuAfter20msIdle 187/220 fill 0.21/0.21 alloc 16.96 | mismatches 0 reps 51
+N=1000 nodes/item 10.88 betas0-3 [37, 28, 21, 12]% maxStackLeft 5 | us min/med: cpu 5.25/7.46 gpu 122/159 gpuExec 12.54/39.21 gpuAfter20msIdle 131/222 fill 2.04/2.17 alloc 57.96 | mismatches 0 reps 51
+N=2000 nodes/item 10.85 betas0-3 [38, 28, 20, 12]% maxStackLeft 5 | us min/med: cpu 9.67/13.33 gpu 112/153 gpuExec 13.37/41.00 gpuAfter20msIdle 158/666 fill 4.96/5.08 alloc 63.50 | mismatches 0 reps 51
+N=3000 nodes/item 10.96 betas0-3 [37, 30, 19, 12]% maxStackLeft 5 | us min/med: cpu 14.88/16.21 gpu 130/145 gpuExec 12.88/13.33 gpuAfter20msIdle 642/660 fill 7.46/7.67 alloc 53.79 | mismatches 0 reps 51
+N=5000 nodes/item 10.98 betas0-3 [37, 28, 21, 12]% maxStackLeft 5 | us min/med: cpu 25.25/47.58 gpu 114/472 gpuExec 12.75/14.50 gpuAfter20msIdle 218/648 fill 12.50/12.54 alloc 55.96 | mismatches 0 reps 51
+N=7000 nodes/item 10.86 betas0-3 [37, 28, 20, 13]% maxStackLeft 5 | us min/med: cpu 39.12/62.17 gpu 93.71/106 gpuExec 13.42/15.75 gpuAfter20msIdle 231/654 fill 17.75/18.08 alloc 59.71 | mismatches 0 reps 51
+N=10000 nodes/item 10.91 betas0-3 [36, 29, 21, 12]% maxStackLeft 5 | us min/med: cpu 52.92/96.92 gpu 101/390 gpuExec 22.13/27.17 gpuAfter20msIdle 577/612 fill 25.00/25.42 alloc 56.62 | mismatches 0 reps 51
+N=20000 nodes/item 10.87 betas0-3 [38, 29, 20, 12]% maxStackLeft 5 | us min/med: cpu 190/250 gpu 196/208 gpuExec 91.08/93.38 gpuAfter20msIdle 601/629 fill 49.62/50.54 alloc 49.33 | mismatches 0 reps 51
+N=50000 nodes/item 10.90 betas0-3 [37, 29, 20, 12]% maxStackLeft 5 | us min/med: cpu 784/833 gpu 272/291 gpuExec 150/153 gpuAfter20msIdle 658/674 fill 122/125 alloc 59.29 | mismatches 0 reps 51
+N=146000 nodes/item 10.89 betas0-3 [37, 29, 20, 12]% maxStackLeft 5 | us min/med: cpu 2500/2550 gpu 716/756 gpuExec 327/331 gpuAfter20msIdle 855/876 fill 425/443 alloc 65.33 | mismatches 0 reps 15
+N=1000000 nodes/item 10.89 betas0-3 [37, 29, 20, 12]% maxStackLeft 5 | us min/med: cpu 17402/17563 gpu 2606/2647 gpuExec 2067/2074 gpuAfter20msIdle 2619/2655 fill 3465/3534 alloc 76.38 | mismatches 0 reps 15
+FRESH N=100 us min/med: cpu 1.67/2.04 gpu 148/159 | cpu ns/item med 20.42 mismatches 0 reps 45
+FRESH N=1000 us min/med: cpu 17.71/18.75 gpu 177/183 | cpu ns/item med 18.75 mismatches 0 reps 45
+FRESH N=3000 us min/med: cpu 51.29/55.33 gpu 167/183 | cpu ns/item med 18.44 mismatches 0 reps 45
+FRESH N=5000 us min/med: cpu 84.29/87.58 gpu 160/180 | cpu ns/item med 17.52 mismatches 0 reps 45
+FRESH N=7000 us min/med: cpu 120/123 gpu 163/170 | cpu ns/item med 17.54 mismatches 0 reps 45
+FRESH N=10000 us min/med: cpu 172/175 gpu 190/199 | cpu ns/item med 17.49 mismatches 0 reps 45
+FRESH N=15000 us min/med: cpu 256/262 gpu 163/185 | cpu ns/item med 17.46 mismatches 0 reps 45
+FRESH N=20000 us min/med: cpu 342/351 gpu 205/222 | cpu ns/item med 17.53 mismatches 0 reps 45
+FRESH N=30000 us min/med: cpu 522/529 gpu 220/232 | cpu ns/item med 17.64 mismatches 0 reps 19
+FRESH N=50000 us min/med: cpu 859/882 gpu 272/293 | cpu ns/item med 17.63 mismatches 0 reps 19
+FRESH N=146000 us min/med: cpu 2554/2572 gpu 729/762 | cpu ns/item med 17.62 mismatches 0 reps 6
