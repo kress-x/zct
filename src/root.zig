@@ -10,3 +10,4 @@ pub const timing = @import("timing.zig");
 pub const source = @import("source.zig");
 pub const annotations = @import("annotations.zig");
 pub const totality = @import("totality.zig");
+pub const inet = @import("inet.zig");

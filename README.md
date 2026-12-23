@@ -8,7 +8,9 @@ zct checks Zig code against rules written in Zig itself: the `assert` calls the 
 
 zct checks ordinary Zig: integers, slices, arrays, optionals, error unions, structs, tagged unions, pointers, loops, methods, generic functions, `defer`, several files that import each other, and calls into the standard library. It reads every file of Zig 0.17.1's own library without a crash or a hang, and checks its own source of about 16,000 lines in 2 seconds. Of its 695 functions there, 392 pass without any annotation, though they rest on about 1,500 calls and 390 operations that zct counts as unchecked. Most of the others need a precondition or an `ensures` that nobody has written yet.
 
-It also proves laws: claims about whole functions, such as that `count(xs, v)` is never more than `xs.len`, written as Zig functions that a test can run. And it checks who owns memory, without any annotation: it finds leaks, double frees, uses after a free, and pointers into a list or map that has moved its buffer since. See [Memory](#memory). The plan is the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/); what is left of it is a comparison with an interaction-net evaluator.
+It also proves laws: claims about whole functions, such as that `count(xs, v)` is never more than `xs.len`, written as Zig functions that a test can run. And it checks who owns memory, without any annotation: it finds leaks, double frees, uses after a free, and pointers into a list or map that has moved its buffer since. See [Memory](#memory). The plan is the OpenSpec change [`add-zct-v1`](openspec/changes/add-zct-v1/).
+
+zct evaluates types with an ordinary evaluator. The repository also holds one that reduces interaction nets, ported from Victor Taelin's [abstract-algorithm](https://github.com/VictorTaelin/abstract-algorithm), to compare the two on every term that the tests and the benchmark evaluate. [`docs/comparison.md`](docs/comparison.md) has the result: they agree wherever both finish, and the ordinary one is faster.
 
 ## Example
 
@@ -166,6 +168,7 @@ zig-out/bin/zct check <paths...>  # or: zig build run -- check <paths...>
 zig-out/bin/zct laws <paths...>   # prints what the laws digest covers
 zig build test                    # unit tests, cases and examples
 zig build bench                   # times zct, failing at one second
+zig build compare                 # rewrites docs/comparison.md, in about three minutes
 mise run ci                       # every check CI runs
 ```
 

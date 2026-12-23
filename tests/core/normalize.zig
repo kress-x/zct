@@ -10,6 +10,25 @@ fn expectNormal(c: *core.Core, t: core.Term, expected: []const u8) !void {
     defer out.deinit();
     try c.print(std.testing.allocator, &out.writer, normal);
     try std.testing.expectEqualStrings(expected, out.written());
+    try expectSameFromNet(c, t, normal);
+}
+
+/// Checks that the interaction-net evaluator reads `t` back as `normal`,
+/// with the same names, so that both print alike.
+pub fn expectSameFromNet(c: *core.Core, t: core.Term, normal: core.Term) !void {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var budget: zct.inet.net.Budget = .init(std.testing.io, .fromMilliseconds(2000));
+    const other = try zct.inet.terms.normalize(c, arena.allocator(), t, &budget);
+    var expected: std.Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    try c.print(gpa, &expected.writer, normal);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try c.print(gpa, &out.writer, other);
+    try std.testing.expectEqualStrings(expected.written(), out.written());
+    try std.testing.expect(zct.inet.terms.same(c, normal, other));
 }
 
 test "an applied lambda reduces" {
@@ -111,4 +130,14 @@ test "a recursive definition without a measure stays folded when applied" {
     const def = try c.rec("f", ty, null, try c.lambda("n", try c.app(try c.variable(1), try c.variable(0))));
     const t = try c.lambda("m", try c.app(def, try c.variable(0)));
     try expectNormal(&c, t, "|m| (rec f: Int -> Int = |n| f(n))(m)");
+}
+
+test "a copied function that uses one stuck value twice keeps its own variable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c: core.Core = .init(arena.allocator());
+    // An interaction net shares g(z) in both copies of the function, and
+    // has to tell the copies apart when it reads them back.
+    const t = try zct.syntax.parse(&c, "|g| (|h| g(h, h))(|z| (|w| g(w, w))(g(z)))");
+    try expectNormal(&c, t, "|g| g(|z| g(g(z), g(z)), |z| g(g(z), g(z)))");
 }

@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     // zct reads the standard library's source to know its types.
     const options = b.addOptions();
     options.addOptionPathUntracked("zig_lib_dir", .zig_lib);
+    options.addOption(?[]const u8, "record_dir", null);
     const build_options: std.Build.Module.Import = .{ .name = "build_options", .module = options.createModule() };
 
     const exe = b.addExecutable(.{
@@ -43,6 +44,47 @@ pub fn build(b: *std.Build) void {
         run.addArtifactArg(exe);
         run.addDirectoryArg(b.path(cases));
         test_step.dependOn(&run.step);
+    }
+
+    // `zig build compare` runs the tests and the benchmark again with a zct
+    // that records what its normalizer gets, normalizes that with both
+    // evaluators, and writes docs/comparison.md.
+    const limit_ms = b.option(u64, "limit-ms", "The time `zig build compare` gives an evaluator for a term, in milliseconds (default 100)") orelse 100;
+    // Absolute, since the case runner starts zct in the folder of the cases.
+    const recordings = b.pathJoin(&.{ absoluteRoot(b), ".zig-cache", "zct-terms" });
+    const recorded_tests: Recording = .create(b, target, b.pathJoin(&.{ recordings, "tests" }));
+    const recorded_bench: Recording = .create(b, target, b.pathJoin(&.{ recordings, "bench" }));
+    const compare = b.addExecutable(.{
+        .name = "compare",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/compare.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "zct", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{build_options},
+            }) }},
+        }),
+    });
+    const clean = b.addRunArtifact(compare);
+    clean.addArgs(&.{ "clean", recordings });
+    clean.has_side_effects = true;
+    const run_compare = b.addRunArtifact(compare);
+    run_compare.addArgs(&.{ "run", "zig-out/comparison.tsv", b.fmt("{d}", .{limit_ms}), recorded_tests.folder, recorded_bench.folder });
+    run_compare.has_side_effects = true;
+    const report = b.addRunArtifact(compare);
+    report.addArgs(&.{ "report", "zig-out/comparison.tsv", "docs/comparison.md" });
+    report.has_side_effects = true;
+    report.step.dependOn(&run_compare.step);
+    b.step("compare", "Compare the normalizer with the interaction-net evaluator, and write docs/comparison.md").dependOn(&report.step);
+    const record: RecordStep = .{ .clean = &clean.step, .compare = &run_compare.step };
+    for ([_][]const u8{ "tests/cases", "examples/bugs" }) |cases| {
+        const run = b.addRunArtifact(run_cases);
+        run.addArtifactArg(recorded_tests.exe);
+        run.addDirectoryArg(b.path(cases));
+        record.add(run);
     }
 
     // Test files reach the library as `@import("zct")`; a file outside src/
@@ -84,6 +126,20 @@ pub fn build(b: *std.Build) void {
             }) }},
         }),
     });
+    const record_bench = b.addRunArtifact(b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "zct", .module = recorded_bench.lib }},
+        }),
+    }));
+    // Recording takes longer than checking.
+    record_bench.addArg("60000");
+    record_bench.addFileArg(b.path("bench/generated.zig"));
+    record_bench.step.dependOn(&update_generated.step);
+    record.add(record_bench);
     const run_bench = b.addRunArtifact(bench);
     run_bench.has_side_effects = true;
     run_bench.step.dependOn(&update_generated.step);
@@ -130,10 +186,83 @@ pub fn build(b: *std.Build) void {
                 }),
             });
             test_step.dependOn(&b.addRunArtifact(file_test).step);
-            if (std.mem.eql(u8, dir_name, "examples")) run_bench.addFileArg(b.path(path));
+            if (std.mem.eql(u8, dir_name, "examples")) {
+                run_bench.addFileArg(b.path(path));
+                record_bench.addFileArg(b.path(path));
+            }
+            // The cases record when zct checks them, and tests/inet/ holds
+            // tests of the other evaluator.
+            if (std.mem.eql(u8, dir_name, "tests") and
+                !std.mem.startsWith(u8, entry.path, "cases") and !std.mem.startsWith(u8, entry.path, "inet"))
+            {
+                record.add(b.addRunArtifact(b.addTest(.{
+                    .name = std.fs.path.stem(b.dupe(entry.basename)),
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path(path),
+                        .target = target,
+                        .optimize = .ReleaseSafe,
+                        .imports = &.{
+                            .{ .name = "zct", .module = recorded_tests.lib },
+                            .{ .name = "readme", .module = readme },
+                        },
+                    }),
+                })));
+            }
         }
     }
 }
+
+fn absoluteRoot(b: *std.Build) []const u8 {
+    const io = b.graph.io;
+    var dir = b.root.openDir(io, ".", .{}) catch |err| std.process.fatal("cannot open the project: {t}", .{err});
+    defer dir.close(io);
+    return dir.realPathFileAlloc(io, ".", b.allocator) catch |err| std.process.fatal("cannot find the project's path: {t}", .{err});
+}
+
+/// zct built to record the terms its normalizer gets.
+const Recording = struct {
+    folder: []const u8,
+    exe: *std.Build.Step.Compile,
+    lib: *std.Build.Module,
+
+    fn create(b: *std.Build, target: std.Build.ResolvedTarget, folder: []const u8) Recording {
+        const options = b.addOptions();
+        options.addOptionPathUntracked("zig_lib_dir", .zig_lib);
+        options.addOption(?[]const u8, "record_dir", folder);
+        const build_options: std.Build.Module.Import = .{ .name = "build_options", .module = options.createModule() };
+        return .{
+            .folder = folder,
+            .exe = b.addExecutable(.{
+                .name = "zct",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/main.zig"),
+                    .target = target,
+                    .optimize = .ReleaseSafe,
+                    .imports = &.{build_options},
+                }),
+            }),
+            .lib = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+                .imports = &.{build_options},
+            }),
+        };
+    }
+};
+
+/// Puts a run that records after the old recordings are gone and before the
+/// comparison reads the new ones.
+const RecordStep = struct {
+    clean: *std.Build.Step,
+    compare: *std.Build.Step,
+
+    fn add(r: RecordStep, run: *std.Build.Step.Run) void {
+        run.has_side_effects = true;
+        run.step.dependOn(r.clean);
+        r.compare.dependOn(&run.step);
+    }
+};
 
 /// The folders Zig writes next to a build.zig, such as a sample project's.
 fn isZigOutput(name: []const u8) bool {

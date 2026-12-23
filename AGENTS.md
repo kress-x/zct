@@ -18,4 +18,4 @@ Every change to this repository starts as an OpenSpec change in `openspec/change
 
 ## Ported code
 
-Code ported from Victor Taelin's projects keeps a comment naming its source repository. abstract-algorithm, optlam, HVM4 and the Interaction Calculus list no license, so their code stays in this private repository.
+Code ported from Victor Taelin's projects keeps a comment naming its source repository. abstract-algorithm's `package.json` says MIT, without a license text. optlam, HVM4 and the Interaction Calculus list no license. Such code stays in this private repository.

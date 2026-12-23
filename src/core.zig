@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const recording = @import("inet/record.zig");
 
 /// The integers zct computes with: wide enough for a comparison of any two
 /// values of `u128` or `i128`, and for most products of them. A result that
@@ -227,6 +228,8 @@ pub const Core = struct {
     named_values: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
     /// What the procedure read each fact it met as.
     facts: std.AutoHashMapUnmanaged(*const anyopaque, *const anyopaque) = .empty,
+    /// Only for `zig build compare`.
+    recorded: recording.Known = if (recording.enabled) .empty else {},
 
     pub fn init(arena: Allocator) Core {
         return .{ .arena = arena };

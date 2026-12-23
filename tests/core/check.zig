@@ -5,6 +5,7 @@ const zct = @import("zct");
 const core = zct.core;
 const Core = core.Core;
 const Term = core.Term;
+const expectSameFromNet = @import("normalize.zig").expectSameFromNet;
 
 /// Checks that `t` is accepted with the type printed as `expected`.
 fn expectType(c: *Core, t: Term, expected: []const u8) !void {
@@ -13,6 +14,7 @@ fn expectType(c: *Core, t: Term, expected: []const u8) !void {
     defer out.deinit();
     try c.print(std.testing.allocator, &out.writer, ty);
     try std.testing.expectEqualStrings(expected, out.written());
+    try expectSameFromNet(c, t, try zct.normalize.normalize(c, t));
 }
 
 fn expectRejected(c: *Core, t: Term, expected: zct.check.Error) !void {

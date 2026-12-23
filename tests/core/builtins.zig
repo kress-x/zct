@@ -4,6 +4,7 @@
 const std = @import("std");
 const zct = @import("zct");
 const Core = zct.core.Core;
+const expectSameFromNet = @import("normalize.zig").expectSameFromNet;
 
 fn print(c: *Core, t: zct.core.Term, out: *std.Io.Writer.Allocating) !void {
     try c.print(std.testing.allocator, &out.writer, t);
@@ -14,11 +15,13 @@ fn expectAccepted(source: []const u8, expected: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
-    const ty = try zct.check.infer(&c, .empty, try zct.syntax.parse(&c, source));
+    const t = try zct.syntax.parse(&c, source);
+    const ty = try zct.check.infer(&c, .empty, t);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try print(&c, try zct.normalize.quote(&c, 0, ty), &out);
     try std.testing.expectEqualStrings(expected, out.written());
+    try expectSameFromNet(&c, t, try zct.normalize.normalize(&c, t));
 }
 
 fn expectRejected(source: []const u8, expected: zct.check.Error) !void {
@@ -35,8 +38,11 @@ fn expectNormal(source: []const u8, expected: []const u8) !void {
     var c: Core = .init(arena.allocator());
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try print(&c, try zct.normalize.normalize(&c, try zct.syntax.parse(&c, source)), &out);
+    const t = try zct.syntax.parse(&c, source);
+    const normal = try zct.normalize.normalize(&c, t);
+    try print(&c, normal, &out);
     try std.testing.expectEqualStrings(expected, out.written());
+    try expectSameFromNet(&c, t, normal);
 }
 
 test "every built-in's type is a type" {
@@ -431,4 +437,24 @@ test "stuck fields and switches are convertible when their parts are" {
     try expectConvertible(m, "|b| |c| switch (b, |_| Int) { .false => 0, .true => 2 }", false);
     try expectConvertible(m, "|b| |c| switch (b, |_| Int) { .false => 0 }", false);
     try expectConvertible(m, "|b| |c| b", false);
+}
+
+test "a built-in that lacks arguments reduces once it has them" {
+    try expectNormal("let f = pair(Int, Int); fst(Int, Int, f(1, 2))", "1");
+    try expectNormal("let f = pair(Int, Int); f(1)", "pair(Int, Int, 1)");
+    try expectNormal("let f = add(2); add(f(3), f(4))", "11");
+    try expectNormal("|x| let f = add(2); f(x)", "|x| add(2, x)");
+}
+
+test "records with the same fields in another order stay apart" {
+    try expectNormal(
+        "|x| .{ .p = .{ .a = 1, .b = 2 }.a, .q = .{ .b = 3, .a = x }.b, .r = .{ .b = 3, .a = x } }",
+        "|x| .{ .p = 1, .q = 3, .r = .{ .b = 3, .a = x } }",
+    );
+    try expectNormal("|x| switch (.b(x), |_| Int) { .b => |y| y, .a => 0 }", "|x| x");
+    try expectNormal("|x| switch (x, |_| Int) { .b => |y| switch (.a(y), |_| Int) { .a => |z| z, .b => 0 }, .a => 1 }", "|x| switch (x, |_| Int) { .b => |y| y, .a => 1 }");
+}
+
+test "a stuck value taken apart twice keeps both" {
+    try expectNormal("|p| fst(Int, Int, snd(Int, Int, p)).a.b", "|p| fst(Int, Int, snd(Int, Int, p)).a.b");
 }

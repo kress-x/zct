@@ -89,12 +89,17 @@ zct's own `src/`, with `//@ check` on top of each file, is the measure: at 4a1fd
 
 ## 6. M5: Interaction-net comparison
 
-- [ ] 6.1 Port an interaction-combinator evaluator into `src/inet/` from abstract-algorithm, the Interaction Calculus or HVM4, with a header naming the source and commit; verify reduction tests on Church-numeral arithmetic
-- [ ] 6.2 Translate core terms to nets and read results back, encoding built-in types as λ-terms; verify round trips match the normalizer on the M1 core tests
-- [ ] 6.3 Record every core term the normalizer sees while running `tests/` and `bench/`; verify the recorded count equals the normalizer's call count
-- [ ] 6.4 Add the comparison runner with a per-term time limit, recording matches, differences, failures, timeouts and times; verify on a term that copies a copy of itself that the run records the failure or timeout and continues
-- [ ] 6.5 Generate `docs/comparison.md` with the differences, total times, ten slowest terms per evaluator and the conclusion; verify regenerating it from the same run gives the same file
-- [ ] 6.6 Apply the switching rule from the evaluator-comparison spec, keeping the normalizer unless the report shows a clean gain; verify `zig build test` and `zig build bench` pass with whichever evaluator the checker uses
+- [x] 6.1 Port an interaction-combinator evaluator into `src/inet/` from abstract-algorithm, the Interaction Calculus or HVM4, with a header naming the source and commit; verify reduction tests on Church-numeral arithmetic
+  - Done with abstract-algorithm, the least code of the three (D12).
+- [x] 6.2 Translate core terms to nets and read results back, encoding built-in types as λ-terms; verify round trips match the normalizer on the M1 core tests
+  - Every term that the helpers in `tests/core/` normalize or type-check goes through both evaluators.
+- [x] 6.3 Record every core term the normalizer sees while running `tests/` and `bench/`; verify the recorded count equals the normalizer's call count
+  - Recorded are the files in `tests/` except `tests/inet/`, whose terms test the other evaluator, the cases in `examples/bugs/`, and the benchmark. Unit tests inside `src/` are left out. The recordings held 1,206,134 calls, as many as the normalizer counted, and a separate counter from before the recorder existed gave the same numbers for the cases and the generated file.
+- [x] 6.4 Add the comparison runner with a per-term time limit, recording matches, differences, failures, timeouts and times; verify on a term that copies a copy of itself that the run records the failure or timeout and continues
+  - The report counts 406 terms whose normal form neither evaluator finishes in 100 ms, all from tests of functions with many paths. The checker never asks for these normal forms.
+- [x] 6.5 Generate `docs/comparison.md` with the differences, total times, ten slowest terms per evaluator and the conclusion; verify regenerating it from the same run gives the same file
+- [x] 6.6 Apply the switching rule from the evaluator-comparison spec, keeping the normalizer unless the report shows a clean gain; verify `zig build test` and `zig build bench` pass with whichever evaluator the checker uses
+  - The normalizer stays: the net is slower on the benchmark.
 
 ## 7. v1 integration checks
 

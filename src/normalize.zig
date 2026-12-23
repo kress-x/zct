@@ -20,6 +20,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
+const record = @import("inet/record.zig");
 const syntax = @import("syntax.zig");
 const timing = @import("timing.zig");
 const Core = core.Core;
@@ -80,6 +81,9 @@ pub fn normalize(c: *Core, t: Term) Allocator.Error!Term {
 pub fn eval(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
     const outer = timing.enter(.normalize);
     defer timing.leave(outer);
+    const recorded = record.begin();
+    defer record.end(recorded);
+    if (recorded) record.evaluation(c, env, t);
     return switch (c.get(t)) {
         .sort => |s| make(c, .{ .sort = s }),
         .variable => |i| lookup(env, i),
@@ -165,6 +169,9 @@ fn definitionSource(b: core.Builtin) ?[]const u8 {
 pub fn apply(c: *Core, func: *const Value, arg: *const Value) Allocator.Error!*const Value {
     const outer = timing.enter(.normalize);
     defer timing.leave(outer);
+    const recorded = record.begin();
+    defer record.end(recorded);
+    if (recorded) record.application(c, func, arg);
     return switch (func.*) {
         .lambda => |l| instantiate(c, l.body, arg),
         .neutral => |n| {
@@ -252,6 +259,9 @@ pub fn unfold(c: *Core, r: Closure) Allocator.Error!*const Value {
 pub fn quote(c: *Core, depth: u32, v: *const Value) Allocator.Error!Term {
     const outer = timing.enter(.normalize);
     defer timing.leave(outer);
+    const recorded = record.begin();
+    defer record.end(recorded);
+    if (recorded) record.quotation(c, v);
     return switch (v.*) {
         .sort => |s| c.sort(s),
         .int => |n| c.int(n),
