@@ -10533,9 +10533,9 @@ pub const Translation = struct {
     /// memory (`writesMemory`): an element of a mutable slice, whose index
     /// must be in bounds as for a read, or what a mutable pointer points
     /// at, or a field of a struct in one of them. The memory of the value
-    /// written takes a new version. The integer fields beside the path keep
-    /// their values, and an integer written is known: other facts about
-    /// memory of that type are lost.
+    /// written takes a new version. The fields beside the path keep their
+    /// values, and an integer written is known, and the length of a slice:
+    /// other facts about memory of that type are lost.
     fn memoryWrite(t: *Translation, node: Node.Index, lhs: Node.Index, rhs: Node.Index, op: ?Op) Error!void {
         const tree = t.source.tree;
         var names: std.ArrayList([]const u8) = .empty;
@@ -10592,7 +10592,7 @@ pub const Translation = struct {
         const value = if (array != null) try t.elementAssigned(node, lhs, rhs, op, ty) else if (op) |o| value: {
             // Zig reads the old value before it evaluates `rhs`.
             const leaf = t.remembered(lhs, false) orelse leaf: {
-                var leaf = try t.unpack(old, root_ty);
+                var leaf = if (place == .pointer) try t.pointee(place.pointer) else try t.unpack(old, root_ty);
                 for (names.items, structs) |name, st| leaf = try t.fieldOf(leaf, name, memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
                 break :leaf leaf;
             };
@@ -10606,24 +10606,51 @@ pub const Translation = struct {
         // The root before and after the write, once the value is known:
         // evaluating it may write too.
         const at = t.offset(tree.firstToken(lhs));
-        var before: Value = if (names.items.len > 0) try t.unpack(try t.placeRead(place, at), root_ty) else undefined;
+        var before: Value = if (names.items.len > 0) try t.placeValue(place, root_ty, at) else undefined;
         try t.writtenAt(ty, switch (place) {
             .element => |x| x.base.operand,
             .pointer => |p| p.operand,
         });
-        var after = try t.unpack(try t.placeRead(place, at), root_ty);
+        var after = try t.placeValue(place, root_ty, at);
         for (names.items, structs, 0..) |name, st, k| {
             for (try t.membersOf(.{ .structure = st })) |f| {
-                if (std.mem.eql(u8, f.name, name) or f.ty.* != .int) continue;
-                const a = try t.unpack(try t.c.field(try t.ref(after.operand), f.name), f.ty.*);
-                const b = try t.unpack(try t.c.field(try t.ref(before.operand), f.name), f.ty.*);
-                try t.fact(at, try t.intEq(try t.ref(a.operand), try t.ref(b.operand)));
+                if (std.mem.eql(u8, f.name, name)) continue;
+                // The other fields are the values they were.
+                if (t.partRead(before.operand, .{ .field = f.name })) |same| {
+                    _ = try t.notePart(after.operand, .{ .field = f.name }, same);
+                    continue;
+                }
+                // Of a slice behind a pointer that the code has not read,
+                // nothing is known. An element is read anew each time.
+                if (f.ty.* == .slice and place == .pointer) continue;
+                if (try t.fieldSize(after.operand, f)) |a| {
+                    try t.fact(at, try t.intEq(a, (try t.fieldSize(before.operand, f)).?));
+                }
             }
             const next = memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*;
-            after = try t.unpack(try t.c.field(try t.ref(after.operand), name), next);
-            if (k + 1 < names.items.len) before = try t.unpack(try t.c.field(try t.ref(before.operand), name), next);
+            after = try t.fieldOf(after, name, next);
+            if (k + 1 < names.items.len) before = try t.fieldOf(before, name, next);
         }
-        if (ty == .int) try t.fact(at, try t.intEq(try t.ref(after.operand), try t.ref(value.operand)));
+        if (try t.size(ty, try t.ref(after.operand))) |a| try t.fact(at, try t.intEq(a, (try t.size(ty, try t.ref(value.operand))).?));
+    }
+
+    /// `size` of the field `f` of `s`. This binds nothing: where the code
+    /// reads the field, it learns its range, and most fields it never reads.
+    /// Provisional name.
+    fn fieldSize(t: *Translation, s: Operand, f: Type.Member) Allocator.Error!?Term {
+        const p = try t.predicate(f.ty.*) orelse return null;
+        const field = try t.c.field(try t.ref(s), f.name);
+        return t.size(f.ty.*, try t.call(.value, &.{ try t.coreType(f.ty.*), p, field }));
+    }
+
+    /// `v` of `ty` itself, if it is an integer, or its length, if it is a
+    /// slice. Provisional name.
+    fn size(t: *Translation, ty: Type, v: Term) Allocator.Error!?Term {
+        return switch (ty) {
+            .int => v,
+            .slice => |slice| try t.call(.len, &.{ try t.refined(slice.elem.*), v }),
+            else => null,
+        };
     }
 
     /// The assignment of `rhs`, or of an operation on it, to a part of a
@@ -10641,6 +10668,15 @@ pub const Translation = struct {
         return switch (place) {
             .element => |e| t.call(.at, &.{ try t.refined(e.base.ty.slice.elem.*), try t.ref(e.base.operand), try t.memoryOf(e.base.ty.slice.elem.*, e.base.operand), try t.ref(e.index.operand), try t.assumedHole(at), try t.assumedHole(at) }),
             .pointer => |p| t.call(.load, &.{ try t.refined(p.ty.pointer.child.*), try t.ref(p.operand), try t.memoryOf(p.ty.pointer.child.*, p.operand) }),
+        };
+    }
+
+    /// The value at `place` in memory now, whose type is `ty`. Provisional
+    /// name.
+    fn placeValue(t: *Translation, place: MemoryPlace, ty: Type, at: usize) Allocator.Error!Value {
+        return switch (place) {
+            .element => t.unpack(try t.placeRead(place, at), ty),
+            .pointer => |p| t.pointee(p),
         };
     }
 

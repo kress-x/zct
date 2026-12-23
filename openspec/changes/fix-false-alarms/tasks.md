@@ -15,9 +15,9 @@
 
 ## 3. Field writes
 
-- [ ] 3.1 Keep the lengths of the slices beside a written field (design D4); verify with cases for each scenario of the spec
-- [ ] 3.2 Make it cheap (design D4); verify by five runs before and after that zct's own source takes at most 5% more, `std/crypto/aes/soft.zig` at most 10% and `std/zig/parser_generated_oracle.zig` at most 1.5 times as long, all three fixes included. If that fails, leave this fix out and say so in the spec and to Chris
-- [ ] 3.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 3.1 Keep the lengths of the slices beside a written field (design D4); verify with cases for each scenario of the spec
+- [x] 3.2 Make it cheap (design D4); verify by five runs before and after that zct's own source takes at most 5% more, `std/crypto/aes/soft.zig` at most 10% and `std/zig/parser_generated_oracle.zig` at most 1.5 times as long, all three fixes included. If that fails, leave this fix out and say so in the spec and to Chris
+- [x] 3.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 4. Integration
 

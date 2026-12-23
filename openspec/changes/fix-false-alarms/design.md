@@ -49,11 +49,19 @@ Checking all facts for every failure made zct 15% slower on its own source. zct 
 
 This is not part of `prove`, since its tests and the spec say that unrelated facts play no role there.
 
-### D4. A field write keeps the slice lengths beside it
+### D4. A field write keeps the fields beside it
 
-`memoryWrite` already states that the integer fields beside the one written keep their values. It now says the same of the lengths of slice fields. The fields of one struct do not overlap, so this is as sound as it is for integers. What the slices point at follows the existing rules.
+The fields of one struct do not overlap, so after `self.len += 1` the field `self.buf` is the value it was. `memoryWrite` used to state that as a fact for each integer field. The prototype did the same for the lengths of slices, with seven or so binders each, and was too slow.
 
-The prototype adds these facts at every field write, and that is too slow: a file of Zig's library went from 5.30 to 5.81 s, and `std/zig/parser_generated_oracle.zig` from 0.64 to 1.12 s. The real version must do less. ⚠️ Two ways, neither tried: one fact for each slice instead of the seven or so binders that unpacking it makes, and adding the fact only when a later read of the field needs it. If neither meets the limits below, this fix is left out and the other two ship.
+zct already remembers what it has read through a pointer, for each version of memory. So `memoryWrite` now hands over what it remembers of each field that was not written, whatever its type: the later read gives the same value, and no fact is needed. Two cases still need one: an integer field that the code has not read, and the fields of a struct in a slice, `xs[i].n = 0`, which zct reads anew each time. Such a fact is now one binder. For a slice written, zct knows the length of the value it was given, as it does for an integer.
+
+User time in seconds, one thread, five runs each, all three fixes included:
+
+| Code | Before | Facts, one binder each | Remembered |
+|---|---|---|---|
+| zct's own source | 2.80 to 2.86 | 2.77 to 2.85 | 2.70 to 2.77 |
+| `std/crypto/aes/soft.zig` | 4.99 to 5.02 | 5.48 to 5.50 | 5.09 to 5.13 |
+| `std/zig/parser_generated_oracle.zig` | 0.61 to 0.63 | 0.91 | 0.55 to 0.56 |
 
 ## Risks / Trade-offs
 
