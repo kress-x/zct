@@ -9,7 +9,7 @@
 
 ## 2. Impossible paths
 
-- [ ] 2.1 Look for a contradiction after a failed goal (design D3); verify with cases for each scenario of the spec, among them an error after an unproven index
+- [x] 2.1 Look for a contradiction after a failed goal (design D3); verify with cases for each scenario of the spec, among them an error after an unproven index
 - [ ] 2.2 List each path that zct calls impossible on its own source and in Zig's library, and read a sample of 30; verify that each is, and write the result into design.md
 - [ ] 2.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 

@@ -422,21 +422,27 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 facts[ctx.depth - 1 - i] = cell.?.value;
                 cell = cell.?.next;
             }
-            const verdict = arith.prove(c, c.arena, ctx.depth, facts, ty, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.GaveUp => {
-                    const out = ctx.unfilled orelse return error.GaveUp;
-                    const scope = try c.arena.dupe(*const Value, facts);
-                    const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, scope, ty), .values = null };
-                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = scope, .claims = try claims(c, ctx), .why = why, .gave_up = true });
-                },
-            };
-            const why = switch (verdict) {
+            const why: ?arith.Unproven = if (arith.prove(c, c.arena, ctx.depth, facts, ty, .{})) |verdict| switch (verdict) {
                 .proven => return,
                 .unproven => |why| why,
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.GaveUp => null,
             };
-            const out = ctx.unfilled orelse return error.UnfilledHole;
-            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = try c.arena.dupe(*const Value, facts), .claims = try claims(c, ctx), .why = why });
+            // Whatever is claimed holds where no run gets.
+            const claimed = try claims(c, ctx);
+            if (try arith.contradictory(c, c.arena, ctx.depth, facts, claimed, .{})) return;
+            const out = ctx.unfilled orelse return if (why == null) error.GaveUp else error.UnfilledHole;
+            const scope = try c.arena.dupe(*const Value, facts);
+            try out.append(c.arena, .{
+                .hole = number,
+                .goal = ty,
+                .depth = ctx.depth,
+                .scope = scope,
+                .claims = claimed,
+                .why = why orelse .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, scope, ty), .values = null },
+                .gave_up = why == null,
+            });
         },
         .record => |fields| {
             const record = try expose(c, ty);

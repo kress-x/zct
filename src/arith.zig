@@ -186,6 +186,42 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     return unproven(c, facts, tried, null);
 }
 
+/// Whether the facts of `facts` that are not `claims`, which may be false,
+/// contradict each other, so that no run reaches this place, whatever is
+/// claimed there. False at a limit. Only facts after those that the last
+/// call for them found to agree start a search. Provisional name.
+pub fn contradictory(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, claims: []const bool, limits: Limits) Allocator.Error!bool {
+    const outer = timing.enter(.arith);
+    defer timing.leave(outer);
+    var scratch: Scratch = .init(c, gpa);
+    defer scratch.deinit();
+    var p: Prover = .{ .c = c, .arena = scratch.allocator(), .depth = depth };
+    var graph = p.connections(facts) catch |err| switch (err) {
+        error.GaveUp => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer graph.unmark();
+    const tried = try p.arena.dupe(bool, claims);
+    var parts: std.ArrayList(Formula) = .empty;
+    for (c.fact_index.consistent..facts.len) |seed| {
+        if (tried[seed] or vacuous(graph.facts[seed].formula)) continue;
+        graph.unmark();
+        // A claim counts as taken, so that no search takes it.
+        @memcpy(graph.taken, claims);
+        parts.clearRetainingCapacity();
+        try graph.take(seed, &parts);
+        try graph.connect(&parts);
+        for (tried, graph.taken) |*t, taken| t.* = t.* or taken;
+        const outcome = p.decide(parts.items, graph.related.items, limits) catch |err| switch (err) {
+            error.GaveUp => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (outcome == .refuted) return true;
+    }
+    c.fact_index.consistent = facts.len;
+    return false;
+}
+
 /// The facts of `facts` that share an atom with `goal`, or with the
 /// operands of a product, quotient or shift in it, directly or through
 /// other facts, in the order given: those `prove` would have listed, for a
@@ -476,6 +512,7 @@ const Prover = struct {
                 }
             }
         }
+        m.consistent = @min(m.consistent, shared);
         m.types.shrinkRetainingCapacity(shared);
         m.facts.shrinkRetainingCapacity(shared);
         for (types[shared..], shared..) |ty, i| {

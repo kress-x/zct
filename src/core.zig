@@ -222,6 +222,9 @@ pub const FactIndex = struct {
     /// The type of each fact and what it says, as `Core.facts` has it.
     types: std.ArrayList(*const anyopaque) = .empty,
     facts: std.ArrayList(*const anyopaque) = .empty,
+    /// How many of the first facts are known not to contradict each other,
+    /// the claims of the program among them aside. Provisional name.
+    consistent: usize = 0,
     /// The first and last link of each atom's list, in the order of the
     /// facts. An atom past the end has none.
     lists: std.ArrayList(?struct { first: u32, last: u32 }) = .empty,
