@@ -106,6 +106,26 @@ test "a product of two non-literals is one atom, and a product with a literal is
     try expectProven("(a: Int) -> (b: Int) -> le(a, b) -> le(sub(a, b), 0)");
 }
 
+test "a product is the same however it is written" {
+    const xy = "(x: Int) -> (y: Int) -> (z: Int) -> ";
+    try expectProven(xy ++ "le(mul(y, x), mul(x, y))");
+    try expectUnproven(xy ++ "le(mul(y, x), mul(x, z))");
+    try expectProven(xy ++ "Eq(Int, mul(add(x, 1), y), add(mul(x, y), y))");
+    try expectUnproven(xy ++ "Eq(Int, mul(add(x, 1), y), add(mul(x, y), x))");
+    try expectProven(xy ++ "Eq(Int, mul(sub(x, y), add(x, y)), sub(mul(x, x), mul(y, y)))");
+    try expectUnproven(xy ++ "Eq(Int, mul(sub(x, y), add(x, y)), add(mul(x, x), mul(y, y)))");
+    try expectProven("(a: Int) -> (b: Int) -> (f: (n: Int) -> Int) -> le(f(mul(a, add(b, 1))), f(add(a, mul(b, a))))");
+}
+
+test "a product that would give more than 16 parts is one atom" {
+    const vars = "(a: Int) -> (b: Int) -> (c: Int) -> (d: Int) -> (e: Int) -> (x: Int) -> (y: Int) -> (z: Int) -> (w: Int) -> ";
+    const five = "add(a, add(b, add(c, add(d, e))))";
+    const four = "add(x, add(y, add(z, w)))";
+    const product = "mul(" ++ five ++ ", " ++ four ++ ")";
+    try expectProven(vars ++ "le(" ++ product ++ ", 100) -> le(add(" ++ product ++ ", 1), 101)");
+    try expectUnproven(vars ++ "le(" ++ product ++ ", 100) -> le(add(" ++ product ++ ", 1), 100)");
+}
+
 test "an equality on Int holds in both directions, as a fact and as a goal" {
     try expectProven("(x: Int) -> (y: Int) -> Eq(Int, x, y) -> le(y, x)");
     try expectProven("(x: Int) -> le(x, 3) -> le(3, x) -> Eq(Int, x, 3)");

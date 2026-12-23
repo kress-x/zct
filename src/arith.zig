@@ -8,9 +8,9 @@
 //! cannot be proven.
 //!
 //! An `Int` term is linear in its atoms. Atoms are every term that is not a
-//! literal, `add`, `sub` or a `mul` with a literal side: variables,
-//! `len(T, xs)`, a product of two non-literals such as `mul(a, b)`, and so
-//! on. Two atoms are the same when they are convertible.
+//! literal, `add`, `sub` or a `mul` that can be multiplied out: variables,
+//! `len(T, xs)`, a product of two atoms such as `mul(a, b)`, and so on. Two
+//! atoms are the same when they are convertible.
 //!
 //! The goal is proven when the facts and the negated goal have no solution.
 //! Their disjunctions split into cases, each a set of constraints
@@ -392,11 +392,21 @@ const Linear = struct {
     constant: Number = 0,
 };
 
+/// The atom that `sum` is, if it is one.
+fn loneAtom(sum: Linear) ?u32 {
+    const coefs = sum.coefs.items;
+    return if (sum.constant == 0 and coefs.len == 1 and coefs[0].value == 1) coefs[0].atom else null;
+}
+
 /// A leaf with one coefficient per column.
 const Row = struct { coefs: []Number, bound: Number };
 
 /// One elimination step: the rows before it, and the column it eliminated.
 const Step = struct { rows: []const Row, column: usize };
+
+/// The most products of two atoms that a product is multiplied out into.
+/// Provisional name.
+const max_monomials = 16;
 
 const Prover = struct {
     c: *Core,
@@ -528,10 +538,11 @@ const Prover = struct {
         try sum.coefs.append(p.arena, .{ .atom = atom, .value = k });
     }
 
-    /// The linear form of `v`, if it is a sum, a difference, a product by a
-    /// number or the length of `s[a..b]`, which is `b - a`. It is kept for the function's other obligations: values
-    /// share their parts, and `x` twice in each `y = x +% x` of a chain
-    /// would take exponential time to read as a tree.
+    /// The linear form of `v`, if it is a sum, a difference, a product that
+    /// is not an atom itself or the length of `s[a..b]`, which is `b - a`.
+    /// It is kept for the function's other obligations: values share their
+    /// parts, and `x` twice in each `y = x +% x` of a chain would take
+    /// exponential time to read as a tree.
     fn form(p: *Prover, v: *const Value) Error!?*const Linear {
         if (v.* != .neutral or v.neutral.head != .builtin) return null;
         switch (v.neutral.head.builtin) {
@@ -549,6 +560,8 @@ const Prover = struct {
             try kept.linear(&sum, a[1], -1);
         } else if (scaled(v)) |a| {
             try kept.linear(&sum, a.of, a.by);
+        } else if (builtinArgs(v, .mul, 2)) |a| {
+            if (!try kept.product(&sum, a[0], a[1])) return null;
         } else if (builtinArgs(v, .len, 2)) |a| {
             const s = slicing(a[1]) orelse return null;
             try kept.linear(&sum, s[3], 1);
@@ -558,6 +571,38 @@ const Prover = struct {
         f.* = sum;
         try p.c.linear.put(p.c.arena, v, f);
         return f;
+    }
+
+    /// Adds `a * b` to `sum`, multiplied out: `(x + 1) * y` is `x * y + y`.
+    /// False if it is an atom as it stands: a product of two atoms in the
+    /// order of their numbers, or one with too many parts (design D1 of
+    /// fix-false-alarms). Provisional name.
+    fn product(p: *Prover, sum: *Linear, a: *const Value, b: *const Value) Error!bool {
+        var x: Linear = .{};
+        var y: Linear = .{};
+        try p.linear(&x, a, 1);
+        try p.linear(&y, b, 1);
+        if (loneAtom(x)) |m| if (loneAtom(y)) |n| if (m <= n) return false;
+        if (x.coefs.items.len * y.coefs.items.len > max_monomials) return false;
+        try p.multiply(sum, x, y, 1);
+        return true;
+    }
+
+    /// Adds `k * x * y` to `sum`. Provisional name.
+    fn multiply(p: *Prover, sum: *Linear, x: Linear, y: Linear, k: Number) Error!void {
+        sum.constant = try add(sum.constant, try mul(k, try mul(x.constant, y.constant)));
+        for (x.coefs.items) |cx| {
+            if (y.constant != 0) try p.term(sum, cx.atom, try mul(k, try mul(cx.value, y.constant)));
+            for (y.coefs.items) |cy| try p.term(sum, try p.monomial(cx.atom, cy.atom), try mul(k, try mul(cx.value, cy.value)));
+        }
+        if (x.constant != 0) for (y.coefs.items) |cy| try p.term(sum, cy.atom, try mul(k, try mul(cy.value, x.constant)));
+    }
+
+    /// The atom that is the product of the atoms `a` and `b`. Provisional
+    /// name.
+    fn monomial(p: *Prover, a: u32, b: u32) Error!u32 {
+        const times = try normalize.eval(p.c, null, try p.c.builtin(.mul));
+        return p.number(try normalize.apply(p.c, try normalize.apply(p.c, times, p.value(@min(a, b))), p.value(@max(a, b))));
     }
 
     /// `sameSums`.
@@ -1094,8 +1139,9 @@ fn junction(parts: []const Formula, conjunction: bool) Formula {
 /// A number that is the same for values that are convertible, and seldom for
 /// others: what the value is a variable of, a field of or a call of. Most
 /// atoms differ there, and comparing them in full takes most of the time.
-/// The number of a sum is the sum of those of its terms, so that every way
-/// to write it has the same.
+/// The number of a sum is the sum of those of its terms, and that of a
+/// product their product, scaled, so that every way to write one has the
+/// same.
 fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
     switch (v.*) {
         .int => |n| return literalShape(n.*),
@@ -1112,7 +1158,14 @@ fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
 }
 
 fn literalShape(n: Number) u64 {
-    return @as(u64, @truncate(@as(u256, @bitCast(n)))) *% 0xd6e8feb86659fd93;
+    return @as(u64, @truncate(@as(u256, @bitCast(n)))) *% shape_of_one;
+}
+
+const shape_of_one: u64 = 0xd6e8feb86659fd93;
+/// Its inverse, so that a product by 1 has the shape of the other factor.
+const inverse_of_one: u64 = 14982988110149298331;
+comptime {
+    std.debug.assert(shape_of_one *% inverse_of_one == 1);
 }
 
 /// The shape of the value that `Span.of(v)` is a part of, and how far into
@@ -1142,7 +1195,7 @@ fn builtinShape(b: core.Builtin, args: []const u64) u64 {
 fn shapeOf(c: *Core, v: *const Value) Allocator.Error!u64 {
     if (builtinArgs(v, .add, 2)) |a| return try shape(c, a[0]) +% try shape(c, a[1]);
     if (builtinArgs(v, .sub, 2)) |a| return try shape(c, a[0]) -% try shape(c, a[1]);
-    if (scaled(v)) |a| return @as(u64, @truncate(@as(u256, @bitCast(a.by)))) *% try shape(c, a.of);
+    if (builtinArgs(v, .mul, 2)) |a| return try shape(c, a[0]) *% try shape(c, a[1]) *% inverse_of_one;
     if (builtinArgs(v, .len, 2)) |a| if (slicing(a[1])) |s| return try shape(c, s[3]) -% try shape(c, s[2]);
     if (builtinArgs(v, .at, 6)) |a| {
         const span = try spanShape(c, a[1]);
