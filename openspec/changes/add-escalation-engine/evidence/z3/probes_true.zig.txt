@@ -1,0 +1,67 @@
+const assert = @import("std").debug.assert;
+//@ check
+fn mask(x: u8) void {
+    
+    const y = x & 7;
+    assert(y <= 7);
+}
+//@ check
+fn xorSelf(x: u8) void {
+    
+    const y = x ^ x;
+    assert(y == 0);
+}
+//@ check
+fn mod(x: u32) void {
+    
+    const y = x % 8;
+    assert(y < 8);
+}
+//@ check
+fn shift(x: u32) void {
+    
+    const y = x >> 4;
+    assert(y <= x);
+}
+//@ check
+fn lowBit(x: u8) void {
+    assert(x > 0);
+    const y = x & (x - 1);
+    assert(y < x);
+}
+//@ check
+fn orBound(x: u8, z: u8) void {
+    assert(x <= 15 and z <= 15);
+    const y = x | z;
+    assert(y <= 15);
+}
+//@ check
+fn parity(x: i32, z: i32) void {
+    assert(x >= 0 and x < 1000 and z >= 0 and z < 1000);
+    const y = 2 * x;
+    assert(y != 2 * z + 1);
+}
+//@ check
+fn middle(lo: usize, hi: usize) void {
+    assert(lo <= hi);
+    const y = lo + (hi - lo) / 2;
+    assert(lo <= y and y <= hi);
+}
+//@ check
+fn square(a: u32, b: u32) void {
+    assert(a <= b and b <= 1000);
+    const y: u64 = @as(u64, a) * a;
+    assert(y <= @as(u64, b) * b);
+}
+//@ check
+fn product(a: u16, b: u16) void {
+    assert(a <= 100 and b <= 100);
+    const y = @as(u32, a) * b;
+    assert(y <= 10000);
+}
+//@ check
+fn deadPath(a: usize, b: u8) void {
+    
+    if (a < 2 or a > 3) return;
+    assert(a >= 2 and b <= 255);
+}

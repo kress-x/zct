@@ -1,0 +1,239 @@
+diff -ru a/src/arith.zig b/src/arith.zig
+--- a/src/arith.zig	2026-12-23 07:11:36
++++ b/src/arith.zig	2026-12-23 08:33:28
+@@ -116,6 +116,204 @@
+ /// The procedure's own data is in `Core.scratch`, or from `gpa` without one,
+ /// until it returns; what it returns is allocated from the core's arena.
+ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
++    const m = z3.mode();
++    if (m == 0) return proveInner(c, gpa, depth, facts, goal, limits);
++    z3.taken = null;
++    const from = z3.mach_absolute_time();
++    const v = proveInner(c, gpa, depth, facts, goal, limits);
++    const ticks = z3.mach_absolute_time() - from;
++    const letter: u8 = if (v) |x| (if (x == .proven) 'P' else if (x.unproven.values != null) 'V' else 'U') else |e| (if (e == error.GaveUp) 'G' else return v);
++    if (m == 1) z3.print("{c} {d}\n", .{ letter, ticks }) else try z3.dump(c, depth, facts, goal, letter);
++    if (z3.taken) |t| std.heap.smp_allocator.free(t);
++    z3.taken = null;
++    return v;
++}
++
++const z3 = struct {
++    extern "c" fn mach_absolute_time() u64;
++    extern "c" fn getenv([*:0]const u8) ?[*:0]const u8;
++    extern "c" fn fopen([*:0]const u8, [*:0]const u8) ?*anyopaque;
++    extern "c" fn fwrite([*]const u8, usize, usize, *anyopaque) usize;
++    var file: ?*anyopaque = null;
++    var known: ?u8 = null;
++    var taken: ?[]bool = null;
++    var last: u64 = 0;
++    var cores: usize = 0;
++    var sigs: std.AutoHashMapUnmanaged(u32, void) = .empty;
++    var leaves: std.ArrayList(*const Value) = .empty;
++
++    fn mode() u8 {
++        if (known) |k| return k;
++        const text = getenv("ZCT_MODE") orelse {
++            known = 0;
++            return 0;
++        };
++        file = fopen(getenv("ZCT_OUT").?, "w").?;
++        known = text[0] - '0';
++        return known.?;
++    }
++    fn print(comptime f: []const u8, args: anytype) void {
++        var b: [512]u8 = undefined;
++        const t = std.fmt.bufPrint(&b, f, args) catch unreachable;
++        _ = fwrite(t.ptr, 1, t.len, file.?);
++    }
++    fn keepTaken(t: []const bool) void {
++        if (known.? != 2) return;
++        if (taken) |old| std.heap.smp_allocator.free(old);
++        taken = std.heap.smp_allocator.dupe(bool, t) catch unreachable;
++    }
++    /// The class of values convertible to `v`.
++    fn leaf(p: *Prover, v: *const Value) Allocator.Error!usize {
++        for (leaves.items, 0..) |l, i| if (try p.equal(l, v)) return i;
++        try leaves.append(std.heap.smp_allocator, v);
++        return leaves.items.len - 1;
++    }
++    const Sig = struct { h: std.hash.Wyhash = .init(7), ints: std.ArrayList(Linear) = .empty };
++    fn mix(s: *Sig, x: u64) void {
++        s.h.update(std.mem.asBytes(&x));
++    }
++    fn arg(p: *Prover, s: *Sig, v: *const Value, top: bool) Error!void {
++        if (!top and try p.isInt(v)) {
++            var sum: Linear = .{};
++            try p.linear(&sum, v, 1);
++            mix(s, 1);
++            return s.ints.append(p.arena, sum);
++        }
++        if (v.* == .record) {
++            mix(s, 2);
++            mix(s, v.record.len);
++            for (v.record) |e| {
++                s.h.update(e.name);
++                try arg(p, s, e.value, false);
++            }
++            return;
++        }
++        if (v.* == .inject) {
++            mix(s, 3);
++            s.h.update(v.inject.name);
++            return arg(p, s, v.inject.payload, false);
++        }
++        if (v.* != .neutral) {
++            mix(s, 4);
++            return mix(s, try leaf(p, v));
++        }
++        if (builtinArgs(v, .at, 6)) |x| {
++            var span: Span = try .of(p, x[1]);
++            mix(s, 5);
++            try arg(p, s, span.base, false);
++            mix(s, try leaf(p, x[2]));
++            try p.linear(&span.start, x[3], 1);
++            return s.ints.append(p.arena, span.start);
++        }
++        if (builtinArgs(v, .load, 3)) |x| {
++            mix(s, 6);
++            mix(s, try leaf(p, x[2]));
++            return arg(p, s, x[1], false);
++        }
++        var skip: usize = 0;
++        switch (v.neutral.head) {
++            .level => |l| {
++                mix(s, 7);
++                mix(s, l);
++            },
++            .builtin => |b| {
++                mix(s, 8);
++                mix(s, @backingInt(check.untagged(b)));
++                skip = check.proofs(b).count;
++            },
++            .field => |f| {
++                mix(s, 9);
++                s.h.update(f.name);
++                try arg(p, s, f.record, false);
++            },
++            .hole, .rec, .match => {
++                mix(s, 10);
++                return mix(s, try leaf(p, v));
++            },
++        }
++        var spine = v.neutral.spine;
++        for (0..skip) |_| spine = (spine orelse break).next;
++        while (spine) |cell| : (spine = cell.next) {
++            mix(s, 11);
++            try arg(p, s, cell.value, false);
++        }
++    }
++    fn define(p: *Prover, atom: u32) Error!void {
++        if (sigs.contains(atom)) return;
++        try sigs.put(std.heap.smp_allocator, atom, {});
++        const v = p.value(atom);
++        var s: Sig = .{};
++        const product = builtinArgs(v, .mul, 2) != null;
++        try arg(p, &s, v, true);
++        for (s.ints.items) |l| for (l.coefs.items) |cf| if (cf.value != 0) try define(p, cf.atom);
++        print("A {d} {s} {x} {d}", .{ atom, if (product) "m" else "f", s.h.final(), s.ints.items.len });
++        for (s.ints.items) |l| {
++            print(" {d}", .{l.constant});
++            coefs(l.coefs.items);
++        }
++        print("\n", .{});
++    }
++    fn coefs(cs: []const Coef) void {
++        var n: usize = 0;
++        for (cs) |cf| n += @intFromBool(cf.value != 0);
++        print(" {d}", .{n});
++        for (cs) |cf| if (cf.value != 0) print(" {d} {d}", .{ cf.atom, cf.value });
++    }
++    fn defs(p: *Prover, f: Formula) Error!void {
++        switch (f) {
++            .leaf => |l| for (l.coefs) |cf| if (cf.value != 0) try define(p, cf.atom),
++            .all, .any => |ps| for (ps) |x| try defs(p, x),
++        }
++    }
++    fn write(f: Formula) void {
++        switch (f) {
++            .leaf => |l| {
++                print(" L {d}", .{l.bound});
++                coefs(l.coefs);
++            },
++            .all, .any => |ps| {
++                print(" {s} {d}", .{ if (f == .all) "&" else "|", ps.len });
++                for (ps) |x| write(x);
++            },
++        }
++    }
++    var types: std.ArrayList(*const Value) = .empty;
++    fn dump(c: *Core, depth: u32, facts: []const *const Value, goal: *const Value, letter: u8) Error!void {
++        // A core that is used again starts with fewer atoms.
++        if (last != c.serial) {
++            print("N\n", .{});
++            sigs.clearRetainingCapacity();
++            leaves.clearRetainingCapacity();
++            types.clearRetainingCapacity();
++            last = c.serial;
++        }
++        var p: Prover = .{ .c = c, .arena = c.arena, .depth = depth };
++        var shared: usize = 0;
++        while (shared < facts.len and shared < types.items.len and facts[shared] == types.items[shared]) shared += 1;
++        types.shrinkRetainingCapacity(shared);
++        try types.appendSlice(std.heap.smp_allocator, facts[shared..]);
++        for (facts[shared..]) |ty| try defs(&p, (try p.fact(ty)).formula);
++        const negated = try p.formula(goal, false);
++        try defs(&p, negated);
++        print("G {c} {d} {d}\n", .{ letter, shared, facts.len });
++        for (facts[shared..]) |ty| {
++            print("F", .{});
++            write((try p.fact(ty)).formula);
++            print("\n", .{});
++        }
++        print("Q", .{});
++        write(negated);
++        var n: usize = 0;
++        if (taken) |t| for (t) |x| {
++            n += @intFromBool(x);
++        };
++        print("\nT {d}", .{n});
++        if (taken) |t| for (t, 0..) |x, i| if (x) print(" {d}", .{i});
++        print("\n", .{});
++    }
++};
++
++fn proveInner(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
+     const outer = timing.enter(.arith);
+     defer timing.leave(outer);
+     var scratch: Scratch = .init(c, gpa);
+@@ -125,6 +323,7 @@
+     const negated = try p.formula(goal, false);
+     var graph = try p.connections(facts);
+     defer graph.unmark();
++    defer if (z3.known.? != 0) z3.keepTaken(graph.taken);
+ 
+     // The negated goal comes first, and the facts connected to it follow.
+     var parts: std.ArrayList(Formula) = .empty;
+diff -ru a/src/core.zig b/src/core.zig
+--- a/src/core.zig	2026-12-23 07:11:36
++++ b/src/core.zig	2026-12-23 08:33:28
+@@ -253,6 +253,7 @@
+     like: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+     /// The first value of each number.
+     atoms: std.ArrayList(*const anyopaque) = .empty,
++    serial: u64 = 0,
+     /// What each number's value has in common with those that differ from it
+     /// only in integers, if it has such parts, and the numbers of each such
+     /// group that the facts in `fact_index` mention, in order. Provisional
+@@ -289,8 +290,10 @@
+     scratch: ?*std.heap.ArenaAllocator = null,
+ 
+     pub fn init(arena: Allocator) Core {
+-        return .{ .arena = arena };
++        made += 1;
++        return .{ .arena = arena, .serial = made };
+     }
++    pub var made: u64 = 0;
+ 
+     pub fn get(c: *const Core, t: Term) Node {
+         return c.nodes.items[@backingInt(t)];
