@@ -33,7 +33,8 @@ pub const Block = struct {
     start: usize,
     /// The token of the file's tree that the block annotates.
     token: Ast.TokenIndex,
-    /// The name an `ensures` or `invariant` captures, as `r` in `|r|`.
+    /// The name an `ensures` or `invariant` captures, as `r` in `|r|`. The
+    /// `invariant` of a struct always has one.
     capture: ?[]const u8 = null,
     /// The expression after `ensures`, `invariant` or `decreases`, or the
     /// ghost code. Null for the other words and when the text did not parse.
@@ -78,6 +79,19 @@ pub fn functionAround(tree: Ast, token: Ast.TokenIndex) ?Ast.Node.Index {
         found = node;
     }
     return found;
+}
+
+/// The `struct` token of the declaration `const Name = struct {` that starts
+/// at `token` of `tree`, if one does.
+pub fn structAt(tree: Ast, token: Ast.TokenIndex) ?Ast.TokenIndex {
+    var t = token;
+    if (tree.tokenTag(t) == .keyword_pub) t += 1;
+    for ([_]std.zig.Token.Tag{ .keyword_const, .identifier, .equal }) |tag| {
+        if (tree.tokenTag(t) != tag) return null;
+        t += 1;
+    }
+    if (tree.tokenTag(t) == .keyword_extern or tree.tokenTag(t) == .keyword_packed) t += 1;
+    return if (tree.tokenTag(t) == .keyword_struct) t else null;
 }
 
 /// Zig text from a block: an expression after a word, or ghost code as a
@@ -167,6 +181,7 @@ pub fn status(tree: Ast, blocks: []const Block, file_wide: bool, node: Ast.Node.
 }
 
 /// A `//@` comment: where it starts, and the range of its text after `//@`.
+//@ invariant |l| l.comment <= l.text and l.text <= l.end
 const Line = struct { comment: usize, text: usize, end: usize };
 
 const Scanner = struct {
@@ -265,9 +280,15 @@ const Scanner = struct {
                 .check => s.fail(word_start, "'check' must be at the top of a file or before a function", .{}),
                 .trusted, .ensures, .law, .lemma, .spec => s.fail(word_start, "'{t}' must come before a function", .{word}),
                 .decreases => s.fail(word_start, "'decreases' must come before a function or a loop", .{}),
-                .invariant => s.fail(word_start, "'invariant' must come before a loop", .{}),
+                .invariant => if (try s.unreadStruct(target)) |why|
+                    s.fail(word_start, "zct reads no rule there: {s}", .{why})
+                else
+                    s.fail(word_start, "'invariant' must come before a loop or a struct", .{}),
                 .ignore => s.fail(word_start, "'ignore' must come before a statement", .{}),
             };
+        }
+        if (word == .invariant and block.capture == null and !s.isLoop(target)) {
+            return s.fail(word_start, "the rule of a struct needs a name for the value, as in '//@ invariant |s| s.len <= s.buf.len'", .{});
         }
         block.file_wide = word == .check and s.at_top;
         try s.blocks.append(s.arena, block);
@@ -379,7 +400,7 @@ const Scanner = struct {
             .check => at_top or s.isFunction(target),
             .trusted, .ensures, .law, .lemma, .spec => s.isFunction(target),
             .decreases => s.isFunction(target) or s.isLoop(target),
-            .invariant => s.isLoop(target),
+            .invariant => s.isLoop(target) or structAt(s.tree, target) != null and !try s.inFunction(target),
             .ignore => s.isStatement(target),
         };
     }
@@ -398,6 +419,24 @@ const Scanner = struct {
         if (s.tree.tokenTag(t) == .identifier and s.tree.tokenTag(t + 1) == .colon) t += 2;
         if (s.tree.tokenTag(t) == .keyword_inline) t += 1;
         return s.tree.tokenTag(t) == .keyword_while or s.tree.tokenTag(t) == .keyword_for;
+    }
+
+    /// Why zct reads no rule of the type declared at `target`, or null if
+    /// none is. Provisional name.
+    fn unreadStruct(s: *Scanner, target: Ast.TokenIndex) Allocator.Error!?[]const u8 {
+        const tree = s.tree;
+        if (tree.tokenTag(target) != .keyword_return and structAt(tree, target) != null) return "the struct is declared in a function";
+        var t = target;
+        while (true) : (t += 1) switch (tree.tokenTag(t)) {
+            .keyword_pub, .keyword_const, .keyword_var, .identifier, .equal, .keyword_return, .keyword_extern, .keyword_packed => {},
+            .keyword_struct => return "only a struct that a 'const' names can have a rule",
+            .keyword_enum, .keyword_union, .keyword_opaque => return "only a struct can have a rule",
+            else => return null,
+        };
+    }
+
+    fn inFunction(s: *Scanner, token: Ast.TokenIndex) Allocator.Error!bool {
+        return functionAround(s.tree, token) != null;
     }
 
     fn isStatement(s: *Scanner, token: Ast.TokenIndex) Allocator.Error!bool {

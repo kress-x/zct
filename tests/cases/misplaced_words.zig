@@ -2,7 +2,7 @@
 //! code where no statement can go.
 const std = @import("std");
 
-// expect: 6:5: error: 'invariant' must come before a loop
+// expect: 6:5: error: 'invariant' must come before a loop or a struct
 //@ invariant |n| n >= 0
 fn one() u8 {
     // expect: 9:9: error: 'ensures' must come before a function

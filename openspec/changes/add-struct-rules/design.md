@@ -25,17 +25,30 @@ This design is less certain than those of `fix-false-alarms` and `help-write-rul
 
 `//@ invariant |s| P` before the struct reads like `//@ ensures |r| P` before a function, and adds no word. Alternatives: a new word such as `where`; the rule inside the struct, where `self` has no meaning outside a method; and a method `fn invariant(self)`, which Zig would compile although nothing calls it.
 
-### D2. The rule is part of the type
+### D2. The rule is a fact about each value that code gets
 
-In the core, an integer of type `u8` is already a value with a proof of its range (`refined`), and every place that makes an unknown value takes the range from there. The rule becomes one more part of that proof for a struct. So parameters, results, fields, loop variables and memory all get it from one place, and forgetting a place can only cost a false alarm.
+The plan was to make the rule part of the struct's type in the core, as the range of a `u8` is part of its type. As built, it is a fact that zct adds where a value enters a function: when a parameter comes in, when a call returns, when code reads a field or memory, and at the start of a loop. Contracts and loop invariants already work like that. The behaviour is the one the spec asks for, and the core stays as it was. The plan's version would have asked for a proof at every place that makes a struct in the core, which zct also does for its own copies while a value is being changed.
 
-The other half, proving it, does not come for free: a struct literal and a field write need a claim of their own.
+The other half is a claim, `struct rule`, where code makes or changes a value:
 
-### D3. A changed value is open until something else can see it
+- a struct literal, and a constant or variable that a checked file declares
+- an assignment to a field that the rule names, whether the value is a local, an element, in memory or in a variable of a file. A value inside another one is claimed first, then the one around it
+- the return of a call that got the address of a field that the rule names. zct knows of that field only what the callee's `ensures` says, and proves the rule from that, also when the callee returned an error. This holds for a trusted callee with an `ensures` too: what it says may contradict the rule, and zct would then prove anything after the call. A call that gets both such an address and a pointer to the whole value is an error, since the callee would rely on a rule that the address lets it break. So is an address that code keeps, as in `const n = &s.len;`
 
-After a field write, zct marks the value as open and does not use its rule. It closes the value, and proves the rule, before the next statement that is no assignment to a field of the same value. The alternatives were to prove it after each assignment, which rejects `self.buf = new; self.len = 0;`, and only at the end of the function, which would let a method it calls see a broken value.
+An `undefined` local is claimed where code first uses it for more than assigning its fields. Until then zct relies on nothing about it. If code never assigned a field of it, there is no claim either: zct does not look for reads of undefined memory, here or anywhere else.
 
-While a value is open, another pointer may lead to the same value. zct therefore also closes it before it reads another value of the type from memory.
+### D3. While a value is open, zct relies on no rule
+
+After an assignment to a field, the value is open if the next statement assigns another field of the same value; the items of a destructuring count like statements. The rule is claimed at the last assignment of such a run. The alternatives were to prove it after each assignment, which rejects `self.buf = new; self.len = 0;`, and only at the end of the function, which would let a method it calls see a broken value.
+
+While a value is open, another pointer may lead to it. The plan was to close it before each read of another value of its type. As built, zct relies on no rule at all while any value is open, so it does not have to know which pointers may be equal.
+
+A run goes on only where nothing else can happen in between, which zct tells from the next statement alone:
+
+- What it assigns runs no other code: no call, `&`, `if`, `switch`, `orelse`, `catch`, `try`, `and`, `or` or block.
+- The path to the value goes through no pointer that is itself in memory. In `l.next.low = 9; l.next.next = other; l.next.high = 20;`, `l.next` may be `l`, and then the last line changes `other` and leaves `l` broken.
+
+The second condition was wrong at first: it did not look at a value reached by such a pointer directly. The random test had not found it, since its random values never made the last line satisfy the rule of the other node. It does now, and so does a case. The extended test then found the second hole, the trusted callee above.
 
 ### D4. The caller's side comes first
 
@@ -49,13 +62,26 @@ How it was built (task group 1):
 - The hand-written stack has `ensures self.len <= self.buf.len` on `pop() ?u8`, and its caller ignores the result. This only works if that line holds of a `null` too, so an `ensures` without a capture now does, and is claimed at `return null`. The `contracts` delta says so.
 - An `ensures` and a loop's `invariant` now know that the length of a slice in a field is at least 0, as a precondition did. `s.len <= s.buf.len` failed right after `s.len = 0` without it.
 
+### Rules on zct's own source
+
+Two structs got a rule: `Parser` in `src/syntax.zig` (`p.pos <= p.src.len`) and `Line` in `src/annotations.zig` (`l.comment <= l.text and l.text <= l.end`). On a copy of the source with every file checked, 10 errors went away and 6 came, 1,219 to 1,215 in all:
+
+| Struct | Gone | Added |
+|---|---|---|
+| `Parser` | 6 | 3 |
+| `Line` | 4 | 3 |
+
+Each of the 6 is where the code makes or changes a value. In `Parser` they are two resets, `p.pos = start` after a call, and `p.pos += token.len` after `std.mem.startsWith`, of which zct knows nothing. The gain is small because most errors on this source are about indexes that one value holds into a list of another, such as `index < t.locals.items.len`, which no rule of one struct can state.
+
 ## Risks / Trade-offs
 
 - [The caller's side is harder than it looks] → Task 1.3 decides. If the stack written by hand does not pass after the first group, the rest is not built, and the plan comes back to Chris.
-- [An open value is missed, and a broken rule passes] → Mutation tests for D3, and a buggy twin for each case, which must also fail when Zig runs it.
+- [An open value is missed, and a broken rule passes] → Mutation tests for D3, a buggy twin for each case, which must also fail when Zig runs it, and random functions that must keep every rule when they run ([`evidence/`](evidence/README.md)).
+- [Code that zct assumes keeps the rule breaks it] → The README lists it: unchecked and trusted code, and the standard library, such as `std.mem.swap(usize, &a.len, &b.len)`.
+- [An assignment to a variable of a file is proven on its own] → `state.buf = new; state.len = 0;` is an error at the first line. Copy the value into a local, change that, and assign it back.
 - [Slower, since each struct value carries more facts] → At most 5% more time on zct's own source without struct rules.
 - [Unchecked code breaks the rule] → A note names each unchecked function that writes such a field, as for calls from unchecked code today.
 
 ## Provisional names
 
-The change `add-struct-rules`, the capability `struct-rules`, `invariant` as the word before a struct, "open" and "close" for a changed value, and the wording of the new errors and notes.
+The change `add-struct-rules`, the capability `struct-rules`, `invariant` as the word before a struct, "open" for a changed value, "run" for assignments that count as one change, and the wording of the new errors and notes.

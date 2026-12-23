@@ -29,6 +29,7 @@ pub fn parse(c: *Core, source: []const u8) Error!Term {
     return t;
 }
 
+//@ invariant |p| p.pos <= p.src.len
 const Parser = struct {
     core: *Core,
     src: []const u8,

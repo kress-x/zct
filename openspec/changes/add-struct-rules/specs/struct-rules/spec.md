@@ -33,7 +33,7 @@ zct SHALL take the rule as a fact about each value of the type that a checked fu
 - **THEN** zct reports no error
 
 ### Requirement: Where zct proves the rule
-zct SHALL prove the rule for each value of the type that checked code makes, with a struct literal or a default value, and after code assigns a field of one. An unproven rule SHALL be an error at the literal or the assignment, with a note that points at the rule.
+zct SHALL prove the rule for each value of the type that checked code makes with a struct literal, for each constant and variable that a checked file declares, and after code assigns a field that the rule names. An unproven rule SHALL be an error at the literal or the assignment, with a note that points at the rule.
 
 #### Scenario: Step too large
 - **WHEN** `push` runs `self.len += 2` after it tested `self.len < self.buf.len`
@@ -43,8 +43,23 @@ zct SHALL prove the rule for each value of the type that checked code makes, wit
 - **WHEN** checked code writes `Stack{ .buf = &.{}, .len = 1 }`
 - **THEN** zct reports the rule at the literal
 
+#### Scenario: Constant that breaks the rule
+- **WHEN** a checked file declares `const bad: Stack = .{ .buf = &.{}, .len = 1 };` and no function uses it
+- **THEN** zct reports the rule at the literal
+
+### Requirement: Address of a field that a rule names
+When code passes the address of a field that the rule names to a checked function, or to a `trusted` one with an `ensures`, zct SHALL prove the rule after the call from what the callee's `ensures` says of the field, also on the path where the callee returned an error. zct SHALL report as unsupported such an address that code keeps, and a call that gets both the address and a pointer to the whole value.
+
+#### Scenario: Address of a field
+- **WHEN** a method calls `zero(&self.len)`, and `zero` has `//@ ensures n.* == 0`
+- **THEN** zct proves `self.len <= self.buf.len` after the call, and reports the rule at the call when `zero` has no `ensures`
+
+#### Scenario: Kept address
+- **WHEN** a method runs `const n = &self.len;`
+- **THEN** zct reports an unsupported construct at the address
+
 ### Requirement: Fields that change together
-Consecutive assignments to fields of the same value SHALL count as one change, after which zct proves the rule once, at the last of them. The statements between MAY read the value's own fields.
+Assignments to fields of the same value that follow each other directly SHALL count as one change, after which zct proves the rule once, at the last of them. The same SHALL hold for the items of a destructuring. What they assign MAY read any value, but an assignment that runs other code or has more than one path SHALL NOT join the ones before it, and neither SHALL one to a value that is reached through a pointer in memory.
 
 #### Scenario: Two fields that change together
 - **WHEN** a method runs `self.buf = new;` and then `self.len = 0;`, and the rule holds only after both
@@ -54,8 +69,12 @@ Consecutive assignments to fields of the same value SHALL count as one change, a
 - **WHEN** code declares `var s: Stack = undefined;` and assigns every field before it passes `&s`
 - **THEN** zct proves the rule at the call, and not at the declaration
 
+#### Scenario: Pointer that the change can move
+- **WHEN** code runs `l.next.low = 9;`, `l.next.next = other;` and `l.next.high = 20;`, and the rule is `n.low <= n.high`
+- **THEN** zct reports the rule at the first line, since `l.next` may be `l`
+
 ### Requirement: No one else sees a broken rule
-zct SHALL prove the rule of a changed value before a call, a return, an error return, the end of the block or of a loop's body, and a read of another value of the type through a pointer.
+zct SHALL prove the rule of a changed value before a call, a return, an error return, the end of the block or of a loop's body, and a read of another value of the type through a pointer, or SHALL NOT rely on the rule of any value there.
 
 #### Scenario: Early return between two changes
 - **WHEN** a `try` that may return an error stands between two assignments that only together keep the rule
@@ -63,7 +82,7 @@ zct SHALL prove the rule of a changed value before a call, a return, an error re
 
 #### Scenario: Two pointers to one value
 - **WHEN** a function with parameters `a: *Stack` and `b: *Stack` breaks the rule of `a.*` and then reads `b.buf[0..b.len]`
-- **THEN** zct reports the rule as broken before that read
+- **THEN** zct reports the rule as broken at the assignment, before that read
 
 ### Requirement: Code that zct does not check
 zct SHALL assume that unchecked and `trusted` code keeps the rule. For each unchecked function in the files given that assigns a field the rule names, zct SHALL print a note, and the summary SHALL count these functions when there are any.

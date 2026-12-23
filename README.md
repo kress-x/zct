@@ -63,6 +63,8 @@ A function is checked when its file starts with `//@ check`, or when an annotati
 
 Before a `while` or `for` loop, `//@ invariant P` states what holds at the start of each iteration, and `//@ decreases m` gives the loop's measure. A `while` loop needs a `decreases` for zct to prove that it ends, and so does a `for` over an open range such as `0..`.
 
+Before a struct, `//@ invariant |s| P` states what holds for each of its values. See [Struct rules](#struct-rules).
+
 Before a statement, `//@ ignore borrow "why"` hides a borrow conflict in it. See [Memory](#memory).
 
 In a checked function:
@@ -92,6 +94,46 @@ fn digit(digits: [10]u8, i: u8) u8 {
 ```
 
 Here the test lets 10 through. After an `if` whose paths know different things, there is a note for each path. A fact may name a value that has changed since, which then reads `n (earlier)`. An operation zct cannot read, such as `a -| b`, prints as its source, with the values it had then. As in Zig, a compile log is an error, so that none stays in the code, but it changes nothing else that zct reports. [`tests/cases/compile_log.zig`](tests/cases/compile_log.zig) has more.
+
+### Struct rules
+
+`//@ invariant |s| P` before a struct says that `P` holds for every value `s` of it. Then no method has to assert it:
+
+```zig
+//@ check
+//@ invariant |s| s.len <= s.buf.len
+const Stack = struct {
+    buf: []u8,
+    len: usize,
+
+    fn items(self: *const Stack) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn reset(self: *Stack, buf: []u8) void {
+        self.buf = buf;
+        self.len = 0;
+    }
+
+    fn shrink(self: *Stack, max: usize) void {
+        // expect: 19:9: error: cannot prove self.len <= self.buf.len (struct rule)
+        if (max >= self.buf.len) return;
+        self.buf = self.buf[0..max];
+    }
+};
+```
+
+`items` may rely on the rule, and `reset` breaks it only between its two assignments. `shrink` leaves `len` as it was, and zct prints values for which that is wrong: `the facts allow max = 0, self.*.len = 1, self.*.buf.len = 1`.
+
+- zct relies on the rule for each value that checked code gets: a parameter, what a pointer or a slice leads to, a field, the result of a call, and a value in memory after a call that may have changed it.
+- zct proves the rule where checked code makes or changes a value: at a struct literal, at an assignment to a field that the rule names, and after a call that got the address of such a field. A constant or variable of a checked file is held to it too.
+- Assignments to fields of one value that follow each other directly count as one change, and so do the items of a destructuring such as `s.len, s.buf = .{ 0, new };`. zct proves the rule at the last. What they assign may be any expression without a call, `&` or a choice such as `if`. Each assignment is a change of its own when the value is behind a pointer that is itself in memory, as in `self.next.len = 0;`, since the first could change where `self.next` leads.
+- A local declared as `undefined` meets its rule where code first uses it for more than assigning its fields.
+- The capture is needed, since the value has no other name. `P` may use its fields, those of structs in it, the lengths of its slices, constants, and calls that zct can evaluate. It may not name a `var`, an element of a slice, or what a pointer leads to. Several lines must all hold.
+- Only a struct that a `const` names at the top level or in another such type can have a rule, not an enum, a union or the struct that a generic function returns.
+- zct assumes that code it does not check keeps the rule, `trusted` functions included. It still proves the rule after a call that gives a `trusted` function the address of a field, from what its `ensures` says, if it has one. A note names each unchecked function that assigns a field the rule names, and the summary line counts them.
+
+[`tests/cases/struct_rules.zig`](tests/cases/struct_rules.zig) and [`struct_rules_broken.zig`](tests/cases/struct_rules_broken.zig) have more, and [`struct_rule_words.zig`](tests/cases/struct_rule_words.zig) shows what a rule cannot say.
 
 ## Laws
 
@@ -134,6 +176,7 @@ An agent that cannot prove a law could weaken it instead. The laws digest is a h
 - each `//@ check` line, and each `trusted` function with its contract,
 - each law, without its ghost code, and each spec function,
 - the signature, leading asserts and `ensures` lines of each `pub` or `export` function that zct checks,
+- the rule of each struct, with the struct's name,
 - each `//@ ignore` comment, with its reason and the code it covers.
 
 Lemmas, proof steps, function bodies and private contracts are left out, so writing a proof or changing an implementation keeps the digest. Comments and formatting do not change it either.
@@ -274,6 +317,7 @@ A passing run proves less than it seems in these cases:
 - Of memory that a value reaches only through an element of a list, a slice or a map, zct does not know who owns it. Such memory is neither a leak nor a double free. The same holds for memory stored where zct has no name for the place.
 - Assigning a field behind a pointer, as in `self.buf = try gpa.alloc(u8, n);`, does not report what the field owned before as a leak.
 - An allocator whose name contains `arena` counts as an arena, so memory that a general allocator of that name makes can leak unseen.
+- zct assumes that code it does not check, `trusted` code and the standard library keep the rule of a struct. So it misses a `std.mem.swap(usize, &a.len, &b.len)` that breaks one. Its notes name the unchecked functions that assign a field of a value directly, but not one that does so through a capture such as `|*s|`.
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()`, calls through an alias such as `const fetch = get;` and paths of more than two names such as `mod.Type.f(...)`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
 - zct takes `usize` and `isize` as 64 bits wide.

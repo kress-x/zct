@@ -11,16 +11,16 @@ Built after `fix-false-alarms`, whose field writes it needs.
 
 ## 2. Struct rules
 
-- [ ] 2.1 Read `invariant` before a struct, with its errors for a missing capture and for a struct zct reads no rule for; verify with cases
-- [ ] 2.2 Add the rule to the struct's type (design D2); verify with cases for each scenario on relying on it
-- [ ] 2.3 Prove the rule for literals and after field writes (design D3); verify with cases for each scenario, each with a buggy twin that also fails when Zig runs it
-- [ ] 2.4 Break the closing of an open value in at least 10 ways on purpose; verify that a test notices each one that lets a broken value pass
-- [ ] 2.5 Name unchecked functions that assign a field of the rule; verify with a case and the summary line
-- [ ] 2.6 Cover the rules in the laws digest and in `zct laws`; verify with the digest tests
-- [ ] 2.7 Describe struct rules in the README with an example that a case checks, and add a buggy and a fixed file to `examples/bugs/`; verify that `mise run ci` passes
+- [x] 2.1 Read `invariant` before a struct, with its errors for a missing capture and for a struct zct reads no rule for; verify with cases
+- [x] 2.2 Add the rule to the struct's type (design D2); verify with cases for each scenario on relying on it
+- [x] 2.3 Prove the rule for literals and after field writes (design D3); verify with cases for each scenario, each with a buggy twin that also fails when Zig runs it
+- [x] 2.4 Break the closing of an open value in at least 10 ways on purpose; verify that a test notices each one that lets a broken value pass
+- [x] 2.5 Name unchecked functions that assign a field of the rule; verify with a case and the summary line
+- [x] 2.6 Cover the rules in the laws digest and in `zct laws`; verify with the digest tests
+- [x] 2.7 Describe struct rules in the README with an example that a case checks, and add a buggy and a fixed file to `examples/bugs/`; verify that `mise run ci` passes
 
 ## 3. Integration
 
-- [ ] 3.1 Put rules on two structs of zct's own source; verify that they remove more errors than they add, and write the numbers into design.md
-- [ ] 3.2 Measure zct's own source without struct rules, five runs before and after; verify that it takes at most 5% more time
+- [x] 3.1 Put rules on two structs of zct's own source; verify that they remove more errors than they add, and write the numbers into design.md
+- [x] 3.2 Measure zct's own source without struct rules, five runs before and after; verify that it takes at most 5% more time
 - [ ] 3.3 Verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan

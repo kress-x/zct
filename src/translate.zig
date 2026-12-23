@@ -114,6 +114,8 @@ pub const Unit = struct {
     /// is, as `operatorsOf` finds them. zct translates no body of the
     /// standard library, whose files have none here. Provisional name.
     operators: []const Node.OptionalIndex = &.{},
+    /// The rules of its structs, as `rulesIn` finds them.
+    rules: []const StructRule = &.{},
     imports: []const Import = &.{},
     /// For a file of the standard library, its path from `lib/std`, such as
     /// `mem.zig`.
@@ -214,6 +216,69 @@ pub const Units = struct {
         return @intCast(units.list.items.len + opened.items.len - 1);
     }
 };
+
+/// A line `//@ invariant |s| P` before the struct `node`: what holds of
+/// every value of it that code can see. Provisional name.
+pub const StructRule = struct {
+    node: Node.Index,
+    name: []const u8,
+    capture: []const u8,
+    expr: Expr,
+    /// The parts of the value that `expr` names, each as the fields to go
+    /// through, such as `buf`, `len`.
+    parts: []const []const []const u8,
+
+    /// Whether an assignment to the field at the path `names` of a value may
+    /// change whether the rule holds of it.
+    fn names(rule: StructRule, path: []const []const u8) bool {
+        for (rule.parts) |part| {
+            const n = @min(part.len, path.len);
+            for (part[0..n], path[0..n]) |a, b| {
+                if (!std.mem.eql(u8, a, b)) break;
+            } else return true;
+        }
+        return false;
+    }
+};
+
+/// The rules of the structs of `tree`, the file `unit`, in source order.
+/// Provisional name.
+pub fn rulesIn(arena: Allocator, tree: Ast, blocks: []const Block, unit: u32) Allocator.Error![]const StructRule {
+    var rules: std.ArrayList(StructRule) = .empty;
+    for (blocks) |block| {
+        if (block.word != .invariant) continue;
+        const keyword = annotations.structAt(tree, block.token) orelse continue;
+        const text = block.text orelse continue;
+        const node = for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            var buffer: [2]Node.Index = undefined;
+            const full = tree.fullContainerDecl(&buffer, node) orelse continue;
+            if (node != .root and full.ast.main_token == keyword) break node;
+        } else unreachable;
+        const capture = totality.plainName(block.capture.?);
+        var parts: std.ArrayList([]const []const u8) = .empty;
+        const last = text.tree.lastToken(text.node);
+        var token = text.tree.firstToken(text.node);
+        while (token <= last) : (token += 1) {
+            if (text.tree.tokenTag(token) != .identifier or !std.mem.eql(u8, totality.plainName(text.tree.tokenSlice(token)), capture)) continue;
+            if (token > 0 and text.tree.tokenTag(token - 1) == .period) continue;
+            var part: std.ArrayList([]const u8) = .empty;
+            while (token + 2 <= last and text.tree.tokenTag(token + 1) == .period and text.tree.tokenTag(token + 2) == .identifier) {
+                token += 2;
+                try part.append(arena, text.tree.tokenSlice(token));
+            }
+            try parts.append(arena, part.items);
+        }
+        try rules.append(arena, .{
+            .node = node,
+            .name = tree.tokenSlice(keyword - @as(u32, if (tree.tokenTag(keyword - 1) == .equal) 2 else 3)),
+            .capture = capture,
+            .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = unit },
+            .parts = parts.items,
+        });
+    }
+    return rules.items;
+}
 
 /// A struct, enum, union or opaque that a file declares. Provisional name.
 pub const ContainerDecl = struct {
@@ -347,9 +412,13 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
         };
     }
     try round.run(escalation);
+    var warm: Warm = .init(gpa);
+    defer warm.deinit();
     for (files, outputs) |file, *output| {
         var visits: Visits = .{ .arena = arena };
-        try (try fileAt(gpa, arena, units, file.unit, output, &visits)).bodiless();
+        const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
+        try f.bodiless();
+        try f.checkRules(&warm);
     }
     // Checking an instance may queue more, which are the next round.
     const queued = try arena.alloc(usize, files.len);
@@ -875,9 +944,13 @@ pub const Summary = struct {
     /// The operations on values of types zct cannot read that checked code
     /// makes and that Zig may trap, each counted once. Provisional name.
     unchecked_operations: u32 = 0,
+    /// The unchecked functions that assign a field that the rule of a struct
+    /// names. Provisional name.
+    rule_writers: u32 = 0,
     /// One note per trusted function, per generic function that no
-    /// checked code calls and per unchecked function that checked code
-    /// calls, at its `fn` token, in the order of the file.
+    /// checked code calls, per unchecked function that checked code calls
+    /// and per one that assigns a field of a struct's rule, at its `fn`
+    /// token, in the order of the file.
     notes: std.ArrayList(Message) = .empty,
 };
 
@@ -1591,6 +1664,62 @@ const File = struct {
             try f.fail(f.tree.tokenStart(token), "cannot prove the spec function '{s}' ends: each loop and recursion in it, and in what it calls, needs a 'decreases'", .{name});
         } else if (!f.functions[index].pure) {
             try f.fail(f.tree.tokenStart(token), "the spec function '{s}' may have side effects, or give two calls two results", .{name});
+        }
+    }
+
+    /// Reports each condition of a struct's rule that zct cannot state, and
+    /// notes each unchecked function that assigns a field one names. Reports,
+    /// if the file is checked, each constant or variable of it or of one of
+    /// its types that is declared with a value that breaks its rule.
+    /// Provisional name.
+    fn checkRules(f: File, warm: *Warm) Allocator.Error!void {
+        const tree = f.tree;
+        const unit_ = f.unitAt(f.index);
+        for (unit_.rules) |rule| {
+            var c = warm.lend();
+            defer warm.take(&c);
+            var t: Translation = .{ .file = f, .c = &c, .index = 0, .root = f.index, .node = rule.node, .container = &.{}, .start = 0, .end = tree.source.len, .bare = true };
+            t.stateRule(rule) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Split => unreachable,
+                error.Unsupported => {},
+            };
+        }
+        var ruled = false;
+        for (f.units.list.items) |u| ruled = ruled or u.rules.len > 0;
+        if (!ruled) return;
+        for (f.functions, 0..) |function, index| if (function.status == .unchecked and !f.generic(function.node)) {
+            var c = warm.lend();
+            defer warm.take(&c);
+            var t: Translation = .{ .file = f, .c = &c, .index = @intCast(index), .root = f.index, .node = function.node, .container = function.container, .start = 0, .end = tree.source.len, .quiet = true, .bare = true };
+            const field = t.assignsRuled() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Split, error.Unsupported => continue,
+            } orelse continue;
+            f.output.summary.rule_writers += 1;
+            const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked and assigns '{s}': zct assumes that it keeps the rule of '{s}'", .{ function.name, nodeText(tree, field.node), field.of });
+            var buffer: [1]Node.Index = undefined;
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = tree.tokenStart(tree.fullFnProto(&buffer, function.node).?.ast.fn_token), .text = text });
+        };
+        if (!f.file_wide) return;
+        for (unit_.containers) |container| {
+            if (container.outer != null) continue;
+            var buffer: [2]Node.Index = undefined;
+            const members = if (container.node == .root) tree.rootDecls() else tree.fullContainerDecl(&buffer, container.node).?.ast.members;
+            for (members) |member| {
+                const decl = tree.fullVarDecl(member) orelse continue;
+                if (decl.ast.init_node == .none) continue;
+                var c = warm.lend();
+                defer warm.take(&c);
+                const first = tree.tokenStart(tree.firstToken(member));
+                var t: Translation = .{ .file = f, .c = &c, .index = 0, .root = f.index, .node = member, .container = members, .start = first, .end = tree.source.len, .quiet = true };
+                t.declaredRules(decl) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Zig evaluates it, and what zct cannot follow it assumes
+                    // to keep the rule.
+                    error.Split, error.Unsupported => {},
+                };
+            }
         }
     }
 
@@ -2654,6 +2783,8 @@ const Address = struct {
     mutable: bool,
     /// Null if zct does not follow it, as for `&xs[i]`.
     path: ?Path,
+    /// The expression that it is the address of.
+    operand: Node.Index,
 
     /// The fields to go through from the local, or from what the pointer
     /// `root` points at, to what the address points at. Provisional name.
@@ -2805,6 +2936,9 @@ const Obligation = struct {
     origin_unit: ?u32 = null,
     origin_kind: []const u8 = "precondition",
     callee: []const u8 = "",
+    /// Whether it is about what the assignment it is at makes, while the
+    /// notes give what was there before. Provisional name.
+    after: bool = false,
     /// For the failing path of an `assert`, or of a ghost `switch` with no
     /// prong for some value, the depth where the path began: the facts from
     /// there up deny the claim, so the notes leave them out and give values
@@ -2879,6 +3013,10 @@ pub const Local = struct {
     /// as its value is. Null when zct cannot tell, such as for a capture.
     /// Provisional name.
     known: ?bool = null,
+    /// For a local declared as `undefined` that no code used yet, whether
+    /// code assigned a field of it: zct proves its rule at its first use.
+    /// Provisional name.
+    unset: ?enum { whole, part } = null,
 };
 
 /// An allocation that only the `const` local `name` points at, which is
@@ -2973,7 +3111,25 @@ const Escape = struct { local: usize, name: []const u8, k: Number };
 
 /// A call's callee, and its arguments: as the callee's parameters, as the
 /// source spells them, and the locals whose addresses they are.
-const Arguments = struct { callee: *Callee, scope: []const Local, texts: []const []const u8, addressed: []const ?Address };
+const Arguments = struct {
+    callee: *Callee,
+    scope: []const Local,
+    texts: []const []const u8,
+    addressed: []const ?Address,
+    /// The first mutable address among them of a field that a rule names,
+    /// if zct does not follow it. Provisional name.
+    lost: ?RuledField = null,
+};
+
+/// The operand `node` of `&`: a field that the rule of the struct `of`
+/// names. Provisional name.
+const RuledField = struct { node: Node.Index, of: []const u8 };
+
+/// A call that gets the address of a field that a rule names: `olds` are the
+/// values, before the call, of the structs on the way to the field, whose
+/// types are `structs`, and `names` are the fields to go through. The callee
+/// knows nothing of the rule, so its caller proves it. Provisional name.
+const Lent = struct { address: Address, structs: []const Type.Container, names: []const []const u8, olds: []const Value };
 
 /// A call: its callee and arguments, or its value where zct has no contract
 /// for the callee. Provisional name.
@@ -3107,7 +3263,7 @@ const Visit = struct {
 /// The call that the split `y` is at, `whole` its value as a term that calls
 /// the callee, and `versions` those of the memory that the callee reads,
 /// while a visit unfolds it. Provisional name.
-const Unfolding = struct { y: *const Yield, args: Arguments, versions: []const Operand, whole: Value };
+const Unfolding = struct { y: *const Yield, args: Arguments, versions: []const Operand, whole: Value, lent: []const Lent = &.{} };
 
 /// The value that unfolding gave an earlier call on this path, under the
 /// first `depth` binders. Provisional name.
@@ -3309,6 +3465,7 @@ const K = union(enum) {
     /// Go on after the unfolded call with the value its body returned.
     /// Provisional names.
     returned: struct { call: *const Unfolding, value: Value },
+    handed: struct { call: *const Unfolding, value: Value },
     linked: struct { call: *const Unfolding, value: Value },
     /// Return from a visited function with this bool, from the statement
     /// before `rest`. Provisional name.
@@ -3545,28 +3702,50 @@ pub const Translation = struct {
     unfoldings: std.ArrayList(Unfolded) = .empty,
     /// What `error.Split` splits the current statement at.
     split: Split = undefined,
+    /// Whether a struct of the run's files has a rule: without one, zct
+    /// spends no time on them. Provisional name.
+    ruled: bool = false,
+    /// The values whose rules may not hold now, by their source: those that
+    /// the next statement changes too, or that a call changed. While there
+    /// is one, zct relies on no rule, since any pointer may lead to it.
+    /// Provisional name.
+    open: []const []const u8 = &.{},
+    /// Whether zct relies on no rule for another reason. Provisional name.
+    bare: bool = false,
+    /// Whether propositions use what the code read of a value (`parts`), as
+    /// those of a rule do.
+    reading: bool = false,
+    /// What a destructuring assigns after the current item: each target and
+    /// its value.
+    following: []const [2]Node.Index = &.{},
 
     /// `Unsupported` means the error is reported and the translation ends.
     /// `Split` means that the current statement goes on once for each path
     /// of `split` (`guard`).
     const Error = Allocator.Error || error{ Unsupported, Split };
 
-    fn run(t: *Translation) Error!void {
-        const tree = t.file.tree;
+    /// Reads what each translation needs of the file.
+    fn begin(t: *Translation) Error!void {
         const file_source = try t.c.arena.create(Source);
-        file_source.* = .{ .tree = tree, .base = 0, .ghost = false, .unit = t.file.index };
+        file_source.* = .{ .tree = t.file.tree, .base = 0, .ghost = false, .unit = t.file.index };
         t.real = file_source;
         try t.unit_sources.put(t.c.arena, t.file.index, file_source);
         t.source = file_source;
         const table_source = try t.c.arena.create(Source);
         table_source.* = .{ .tree = t.file.table.tree, .base = 0, .ghost = false, .unit = Table.std_unit };
         t.table_source = table_source;
+        for (t.file.units.list.items) |unit_| t.ruled = t.ruled or unit_.rules.len > 0;
+        try t.scanConstants();
+    }
+
+    fn run(t: *Translation) Error!void {
+        const tree = t.file.tree;
+        try t.begin();
         var proto_buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buffer, t.node).?;
         t.fn_token = proto.ast.fn_token;
         t.contract = try t.file.contract(t.c.arena, t.node);
         const body = tree.nodeData(t.node).node_and_node[1];
-        try t.scanConstants();
         var params = proto.iterate(&tree);
         while (params.next()) |param| try t.parameter(param);
         t.params = try t.c.arena.dupe(Local, t.locals.items);
@@ -4468,6 +4647,7 @@ pub const Translation = struct {
         const x: Operand = .{ .level = level };
         try t.locals.append(t.c.arena, .{ .name = name, .value = .{ .operand = x, .ty = ty }, .mutable = false, .known = if (param.comptime_noalias == null) false else null });
         try t.rangeFacts(x, ty);
+        try t.ruleFacts(.{ .operand = x, .ty = ty }, .lambda);
     }
 
     /// Binds two erased lambdas whose types are the bounds of the value `x`
@@ -4583,12 +4763,376 @@ pub const Translation = struct {
     /// `post`, with the callee's names of `scope`, and its value and proof.
     fn unpackBy(t: *Translation, term: Term, ty: Type, post: []const Ensures, scope: []const Local) Error!Value {
         const s: Operand = .{ .level = try t.bind(.let, .many, "_", term) };
-        const for_proof = try t.resultPredicate(ty, post, scope, t.depth()) orelse return .{ .operand = s, .ty = ty };
+        const for_proof = try t.resultPredicate(ty, post, scope, t.depth()) orelse {
+            try t.ruleFacts(.{ .operand = s, .ty = ty }, .let);
+            return .{ .operand = s, .ty = ty };
+        };
         const a = try t.coreType(ty);
         _ = try t.bind(.let, .zero, "_", try t.call(.proof, &.{ a, for_proof, try t.ref(s) }));
         const for_value = (try t.resultPredicate(ty, post, scope, t.depth())).?;
         const v = try t.bind(.let, .many, "_", try t.call(.value, &.{ a, for_value, try t.ref(s) }));
-        return .{ .operand = .{ .level = v }, .ty = ty };
+        const value: Value = .{ .operand = .{ .level = v }, .ty = ty };
+        try t.ruleFacts(value, .let);
+        return value;
+    }
+
+    /// The rules that the declaration of `ty` gives its values.
+    fn rulesOf(t: *Translation, ty: Type) []const StructRule {
+        if (!t.ruled or ty != .structure or ty.structure.table()) return &.{};
+        const rules = t.file.unitAt(ty.structure.unit).rules;
+        for (rules, 0..) |rule, i| {
+            if (rule.node != ty.structure.node) continue;
+            var end = i + 1;
+            while (end < rules.len and rules[end].node == rule.node) end += 1;
+            return rules[i..end];
+        }
+        return &.{};
+    }
+
+    /// Binds the rules of `value` as facts, or as hypotheses if `kind` is
+    /// `lambda`. Each value that the code gets comes through here: the
+    /// code that made it, or changed it last, proved them. Provisional name.
+    fn ruleFacts(t: *Translation, value: Value, kind: @FieldType(Binder, "kind")) Allocator.Error!void {
+        if (t.bare or t.open.len > 0) return;
+        for (t.rulesOf(value.ty)) |rule| {
+            const holds = try t.ruleHolds(rule, value, kind) orelse continue;
+            if (kind == .let) try t.fact(t.start, holds) else _ = try t.bind(.lambda, .zero, "_", holds);
+        }
+    }
+
+    /// The proposition that `rule` holds of `value`, or null if zct cannot
+    /// state it, which `File.checkRules` reports. It binds what it reads of
+    /// `value`, or its ranges as hypotheses if `kind` is `lambda`.
+    /// Provisional name.
+    fn ruleHolds(t: *Translation, rule: StructRule, value: Value, kind: @FieldType(Binder, "kind")) Allocator.Error!?Term {
+        const scope = [_]Local{.{ .name = rule.capture, .value = value, .mutable = false }};
+        if (kind == .let) {
+            for (rule.parts) |part| try t.readPart(value, part);
+        } else try t.fieldFacts(rule.expr, &scope, kind);
+        const quiet = t.quiet;
+        const reading = t.reading;
+        defer {
+            t.quiet = quiet;
+            t.reading = reading;
+        }
+        t.quiet = true;
+        t.reading = kind == .let;
+        return t.proposition(rule.expr, &scope, t.depth()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Split => unreachable,
+            error.Unsupported => null,
+        };
+    }
+
+    /// States `rule` of any value, for the errors of what zct cannot state.
+    /// Provisional name.
+    fn stateRule(t: *Translation, rule: StructRule) Error!void {
+        try t.begin();
+        const ty: Type = .{ .structure = .{ .name = rule.name, .unit = t.file.index, .node = rule.node } };
+        const scope = [_]Local{.{ .name = rule.capture, .value = try t.anyValue(ty, rule.capture), .mutable = false }};
+        _ = try t.proposition(rule.expr, &scope, t.depth());
+    }
+
+    /// The first field that the function assigns and that a rule names, as
+    /// far as the types of its parameters and declarations tell: it reads
+    /// the body without translating it. Provisional name.
+    fn assignsRuled(t: *Translation) Error!?RuledField {
+        const tree = t.file.tree;
+        try t.begin();
+        var buffer: [1]Node.Index = undefined;
+        var params = tree.fullFnProto(&buffer, t.node).?.iterate(&tree);
+        while (params.next()) |param| t.parameter(param) catch |err| if (err != error.Unsupported) return err;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            const token = tree.nodeMainToken(node);
+            if (token < tree.firstToken(t.node) or token > tree.lastToken(t.node)) continue;
+            if (tree.fullVarDecl(node)) |decl| {
+                const init = decl.ast.init_node.unwrap() orelse continue;
+                const ty = if (decl.ast.type_node.unwrap()) |type_node| try t.typeOf(type_node) else try t.staticType(init) orelse try t.literalType(init) orelse continue;
+                try t.locals.append(t.c.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .value = .{ .operand = .{ .int = 0 }, .ty = ty }, .mutable = true });
+            } else if (tree.nodeTag(node) == .assign_destructure) {
+                for (tree.assignDestructure(node).ast.variables) |target| if (try t.ruledField(target)) |field| return field;
+            } else if (isAssignmentNode(tree.nodeTag(node))) {
+                if (try t.ruledField(tree.nodeData(node).node_and_node[0])) |field| return field;
+            }
+        }
+        return null;
+    }
+
+    /// Claims the rules of the value that the declaration `decl` of a file
+    /// or type starts with. Provisional name.
+    fn declaredRules(t: *Translation, decl: Ast.full.VarDecl) Error!void {
+        const init = decl.ast.init_node.unwrap().?;
+        try t.begin();
+        const mark = t.binders.items.len;
+        const ty = (if (decl.ast.type_node.unwrap()) |type_node| try t.typeOf(type_node) else try t.literalType(init)) orelse return;
+        if (!try t.holdsRuled(ty)) return;
+        t.return_type = .void;
+        t.return_motive = try t.coreType(.void);
+        t.step.s = .{ .node = init, .source = t.source };
+        _ = try t.expressionAs(init, ty, .plain);
+        // Zig checks the rest when it evaluates the value.
+        for (t.obligations.items) |*o| if (!std.mem.eql(u8, o.kind, "struct rule")) {
+            o.assumed = true;
+        };
+        try t.finish(try t.close(mark, try t.unit()));
+    }
+
+    /// Reads the part of `value` at the path `names`, as far as it goes
+    /// through structs.
+    fn readPart(t: *Translation, value: Value, names: []const []const u8) Allocator.Error!void {
+        var v = value;
+        for (names) |name| {
+            if (v.ty != .structure) return;
+            const m = memberNamed(try t.membersOf(v.ty), name) orelse return;
+            v = try t.fieldOf(v, name, m.ty.*);
+        }
+    }
+
+    /// Claims at `token` that `value`, which the code names `source`, meets
+    /// the rules of its type: `after` the assignment there, if it made it.
+    /// Provisional name.
+    fn claimRules(t: *Translation, token: Ast.TokenIndex, value: Value, source: ?[]const u8, after: bool) Error!void {
+        for (t.rulesOf(value.ty)) |rule| {
+            const holds = try t.ruleHolds(rule, value, .let) orelse continue;
+            const claim = if (source) |text_| try substitute(t.file.arena, rule.expr, &.{rule.capture}, &.{text_}) else rule.expr.text();
+            const h = try t.holeAt(token, "{s}", .{claim}, "struct rule");
+            const o = &t.obligations.items[t.obligations.items.len - 1];
+            o.origin = rule.expr.base;
+            o.origin_unit = t.file.unitOf(rule.expr.unit);
+            o.origin_kind = "rule";
+            o.callee = rule.name;
+            o.after = after;
+            _ = try t.bind(.let, .zero, "_", try t.c.ann(h, holds));
+        }
+    }
+
+    /// `claimRules` for `value` and each struct in it, the innermost first.
+    /// Provisional name.
+    fn claimAll(t: *Translation, token: Ast.TokenIndex, value: Value, source: []const u8) Error!void {
+        if (value.ty != .structure or value.ty.structure.table()) return;
+        for (try t.membersOf(value.ty)) |m| {
+            if (!try t.holdsRuled(m.ty.*)) continue;
+            try t.claimAll(token, try t.fieldOf(value, m.name, m.ty.*), try std.fmt.allocPrint(t.file.arena, "{s}.{s}", .{ source, m.name }));
+        }
+        return t.claimRules(token, value, source, false);
+    }
+
+    /// Whether a value of type `ty` has a rule, or is a struct with a field
+    /// that does.
+    fn holdsRuled(t: *Translation, ty: Type) Allocator.Error!bool {
+        if (!t.ruled or ty != .structure or ty.structure.table()) return false;
+        if (t.rulesOf(ty).len > 0) return true;
+        for (try t.membersOf(ty)) |m| if (try t.holdsRuled(m.ty.*)) return true;
+        return false;
+    }
+
+    /// Whether one of `structs`, the structs that an assignment to a field
+    /// goes through, has a rule.
+    fn anyRuled(t: *Translation, structs: []const Type.Container) bool {
+        if (!t.ruled) return false;
+        for (structs) |st| if (t.rulesOf(.{ .structure = st }).len > 0) return true;
+        return false;
+    }
+
+    /// The value `old`, of the struct `structs[0]`, with the field at the
+    /// path `names` holding `value`, whose term of its type is `leaf`. `lhs`
+    /// names that field, and the structs on the way are `structs`. Claims
+    /// at the assignment `node` the rule of each of them that names the
+    /// field, unless the code goes on to change the same struct (design D3)
+    /// or `claims` is false. Provisional name.
+    fn changed(t: *Translation, node: Node.Index, lhs: Node.Index, old: Value, structs: []const Type.Container, names: []const []const u8, value: Value, leaf: Term, claims_: bool) Error!Value {
+        const tree = t.source.tree;
+        const olds = try t.c.arena.alloc(Value, names.len);
+        var ty: Type = undefined;
+        var term: Operand = .{ .level = try t.bind(.let, .many, "_", leaf) };
+        for (structs, names, olds, 0..) |st, name, *o, k| {
+            o.* = if (k == 0) old else try t.fieldOf(olds[k - 1], names[k - 1], ty);
+            ty = memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*;
+            // What the rule needs of the fields that stay as they are.
+            for (t.rulesOf(.{ .structure = st })) |rule| for (rule.parts) |part| try t.readPart(o.*, part);
+        }
+        var new = value;
+        var inner = lhs;
+        var k = names.len;
+        while (k > 0) {
+            k -= 1;
+            inner = tree.nodeData(inner).node_and_token[0];
+            const st: Type = .{ .structure = structs[k] };
+            const members = try t.membersOf(st);
+            const fields = try t.c.arena.alloc(core.Field, members.len);
+            for (members, fields) |m, *field| field.* = .{
+                .name = m.name,
+                .term = if (std.mem.eql(u8, m.name, names[k])) try t.ref(term) else try t.c.field(try t.ref(olds[k].operand), m.name),
+            };
+            term = .{ .level = try t.bind(.let, .many, "_", try t.c.ann(try t.c.record(fields), try t.coreType(st))) };
+            for (members) |m| {
+                const part = if (std.mem.eql(u8, m.name, names[k])) new else t.partRead(olds[k].operand, .{ .field = m.name }) orelse continue;
+                _ = try t.notePart(term, .{ .field = m.name }, part);
+            }
+            new = .{ .operand = term, .ty = st };
+            if (!claims_) continue;
+            const source = t.text(inner);
+            const was_open = for (t.open) |other| {
+                if (std.mem.eql(u8, other, source)) break true;
+            } else false;
+            const named = for (t.rulesOf(st)) |rule| {
+                if (rule.names(names[k..])) break true;
+            } else false;
+            if (!named and !was_open) continue;
+            if (try t.goesOn(node, inner)) {
+                if (!was_open) t.open = try std.mem.concat(t.c.arena, []const u8, &.{ t.open, &.{source} });
+                continue;
+            }
+            if (was_open) {
+                var left: std.ArrayList([]const u8) = .empty;
+                for (t.open) |other| if (!std.mem.eql(u8, other, source)) try left.append(t.c.arena, other);
+                t.open = left.items;
+            }
+            try t.claimRules(tree.firstToken(lhs), new, source, true);
+        }
+        return new;
+    }
+
+    /// The path of the assignment to `lhs` from the local, element or
+    /// pointer that it goes through last: the value there, its structs and
+    /// its fields. Null if no struct on it has a rule. Provisional name.
+    fn ruledPath(t: *Translation, lhs: Node.Index) Error!?struct { old: Value, root: Node.Index, structs: []const Type.Container, names: []const []const u8 } {
+        const tree = t.source.tree;
+        if (!t.ruled) return null;
+        var structs: std.ArrayList(Type.Container) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var root = lhs;
+        var pointer = false;
+        while (!pointer and tree.nodeTag(root) == .field_access) {
+            const inner, const field = tree.nodeData(root).node_and_token;
+            var ty = try t.typeAt(inner) orelse break;
+            pointer = ty == .pointer;
+            if (pointer) ty = ty.pointer.child.*;
+            if (ty != .structure) break;
+            try structs.append(t.c.arena, ty.structure);
+            try names.append(t.c.arena, tree.tokenSlice(field));
+            root = inner;
+        }
+        if (!t.anyRuled(structs.items)) return null;
+        std.mem.reverse(Type.Container, structs.items);
+        std.mem.reverse([]const u8, names.items);
+        const at = try t.expression(root);
+        return .{ .old = if (pointer) try t.pointee(at) else at, .root = root, .structs = structs.items, .names = names.items };
+    }
+
+    /// The type of the place `node`, which may be in a variable of a file or
+    /// type, unlike for `staticType`. Null if zct cannot tell, or `node`
+    /// names a type. Provisional name.
+    fn typeAt(t: *Translation, node: Node.Index) Error!?Type {
+        if (try t.staticType(node)) |ty| return ty;
+        switch (t.source.tree.nodeTag(node)) {
+            .identifier, .field_access => {},
+            else => return null,
+        }
+        if (try t.namedContainer(node) != null) return null;
+        const quiet = t.quiet;
+        defer t.quiet = quiet;
+        t.quiet = true;
+        const value = t.expression(node) catch |err| return if (err == error.Unsupported) null else err;
+        return value.ty;
+    }
+
+    /// Whether the code after the assignment `node`, to a field of `whole`,
+    /// assigns another field of it before anything else can see it: the next
+    /// item of a destructuring, or the next statement, if evaluating what it
+    /// assigns runs no other code and has one path (design D3). Provisional
+    /// name.
+    fn goesOn(t: *Translation, node: Node.Index, whole: Node.Index) Error!bool {
+        const tree = t.source.tree;
+        if (t.step.s.node != node or t.step.s.role != .own) return false;
+        // The next assignment must not change what `whole` names, which it can
+        // when `whole` goes through a pointer that is in memory.
+        var root = whole;
+        while (tree.nodeTag(root) == .field_access or tree.nodeTag(root) == .array_access) {
+            const ty = try t.staticType(root) orelse return false;
+            if (ty == .pointer) return false;
+            if (tree.nodeTag(root) == .array_access) break;
+            root = tree.nodeData(root).node_and_token[0];
+        }
+        switch (tree.nodeTag(root)) {
+            .identifier => {},
+            .deref => root = tree.nodeData(root).node,
+            .array_access => {
+                root, const index = tree.nodeData(root).node_and_node;
+                switch (tree.nodeTag(index)) {
+                    .identifier, .number_literal => {},
+                    else => return false,
+                }
+            },
+            else => return false,
+        }
+        if (tree.nodeTag(root) != .identifier or t.localIndex(tree.tokenSlice(tree.nodeMainToken(root))) == null) return false;
+        const target, const rhs = if (tree.nodeTag(node) == .assign_destructure) next: {
+            if (t.following.len == 0) return false;
+            break :next t.following[0];
+        } else next: {
+            const after = t.step.rest.statements;
+            if (after.len == 0 or after[0].source != t.source or after[0].role != .own or !isAssignmentNode(tree.nodeTag(after[0].node))) return false;
+            break :next tree.nodeData(after[0].node).node_and_node;
+        };
+        if (!t.runsNoCode(rhs)) return false;
+        var part = target;
+        while (tree.nodeTag(part) == .field_access) {
+            part = tree.nodeData(part).node_and_token[0];
+            if (std.mem.eql(u8, t.text(part), t.text(whole))) return true;
+            const ty = try t.staticType(part) orelse return false;
+            if (ty == .pointer) return false;
+        }
+        return false;
+    }
+
+    /// Whether evaluating `node` calls nothing, takes no address and has one
+    /// path. Provisional name.
+    fn runsNoCode(t: *Translation, node: Node.Index) bool {
+        const tree = t.source.tree;
+        const operators = t.file.unitAt(t.source.unit).operators;
+        var token = tree.firstToken(node);
+        while (token <= tree.lastToken(node)) : (token += 1) switch (tree.tokenTag(token)) {
+            .keyword_if, .keyword_switch, .keyword_orelse, .keyword_catch, .keyword_try, .keyword_and, .keyword_or, .keyword_for, .keyword_while, .keyword_return, .keyword_break, .keyword_continue, .keyword_unreachable, .keyword_asm, .keyword_comptime => return false,
+            .l_paren => if (token >= operators.len or operators[token] != .none) return false,
+            .ampersand => if ((token >= operators.len or operators[token] != .none) and tree.tokenTag(token + 1) != .period) return false,
+            // A labeled block.
+            .colon => if (tree.tokenTag(token + 1) == .l_brace) return false,
+            else => {},
+        };
+        return true;
+    }
+
+    /// Before the statement `node`: the first use of a local declared as
+    /// `undefined`, other than an assignment to a field of it, is where what
+    /// code assigned must meet its rule. Provisional name.
+    fn firstUses(t: *Translation, node: Node.Index) Error!void {
+        const tree = t.source.tree;
+        for (t.base..t.locals.items.len) |i| {
+            const unset = t.locals.items[i].unset orelse continue;
+            const name = t.locals.items[i].name;
+            const token = usedAt(tree, node, name) orelse continue;
+            if (unset == .part) try t.claimAll(token, t.locals.items[i].value, name);
+            t.locals.items[i].unset = null;
+        }
+    }
+
+    /// The first token of the statement `node` that uses the local `name`
+    /// for more than to assign a field of it, from its other fields or
+    /// from other values.
+    fn usedAt(tree: Ast, node: Node.Index, name: []const u8) ?Ast.TokenIndex {
+        const assigns = isAssignmentNode(tree.nodeTag(node)) and tree.nodeTag(tree.nodeData(node).node_and_node[0]) == .field_access;
+        var token = tree.firstToken(node);
+        while (token <= tree.lastToken(node)) : (token += 1) {
+            if (tree.tokenTag(token) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
+            if (token > 0 and tree.tokenTag(token - 1) == .period) continue;
+            if (!assigns or tree.tokenTag(token + 1) != .period) return token;
+            var end = token;
+            while (tree.tokenTag(end + 1) == .period and tree.tokenTag(end + 2) == .identifier) end += 2;
+            if (tree.tokenTag(end + 1) == .l_paren or (token > 0 and tree.tokenTag(token - 1) == .ampersand)) return token;
+        }
+        return null;
     }
 
     /// The contract expression `e` as a proposition under `at` binders,
@@ -4702,13 +5246,13 @@ pub const Translation = struct {
     /// if it is a parameter, or a field of a struct that is one or part of
     /// one: not behind a pointer, since writes change what is there.
     /// Provisional name.
-    fn placeIn(t: *Translation, e: Expr, scope: []const Local, at: u32) Allocator.Error!?struct { term: Term, ty: Type } {
+    fn placeIn(t: *Translation, e: Expr, scope: []const Local, at: u32) Allocator.Error!?struct { term: Term, ty: Type, operand: ?Operand = null } {
         const tree = e.tree;
         switch (tree.nodeTag(e.node)) {
             .grouped_expression => return t.placeIn(e.at(tree.nodeData(e.node).node_and_token[0]), scope, at),
             .identifier => {
                 const v = try t.lookupIn(e, tree.nodeMainToken(e.node), scope) orelse return null;
-                return .{ .term = try t.refAt(v.operand, at), .ty = v.ty };
+                return .{ .term = try t.refAt(v.operand, at), .ty = v.ty, .operand = v.operand };
             },
             .field_access => {
                 const lhs, const field = tree.nodeData(e.node).node_and_token;
@@ -4716,6 +5260,9 @@ pub const Translation = struct {
                 if (outer.ty != .structure) return null;
                 const name = tree.tokenSlice(field);
                 const m = memberNamed(try t.membersOf(outer.ty), name) orelse return null;
+                if (t.reading) if (outer.operand) |of| if (t.partRead(of, .{ .field = name })) |v| {
+                    return .{ .term = try t.refAt(v.operand, at), .ty = v.ty, .operand = v.operand };
+                };
                 const term = try t.c.field(outer.term, name);
                 const p = try t.predicate(m.ty.*) orelse return .{ .term = term, .ty = m.ty.* };
                 return .{ .term = try t.call(.value, &.{ try t.coreType(m.ty.*), p, term }), .ty = m.ty.* };
@@ -5322,6 +5869,7 @@ pub const Translation = struct {
             else => false,
         };
         if (!ghost and !loop_tag) try t.noBlockAt(tree.firstToken(node));
+        if (!ghost and t.ruled) try t.firstUses(node);
         switch (tag) {
             .@"return" => {
                 const token = tree.nodeMainToken(node);
@@ -5388,7 +5936,7 @@ pub const Translation = struct {
                     t.binders.items[level].name = name;
                 };
                 const known = if (mutable) false else try t.comptimeKnown(init);
-                try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = mutable, .ghost = ghost, .known = known });
+                try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = mutable, .ghost = ghost, .known = known, .unset = if (mutable and isUndefined(tree, init) and try t.holdsRuled(value.ty)) .whole else null });
                 if (!mutable and !ghost) try t.ownMemory(name, value, init);
                 return null;
             },
@@ -5575,6 +6123,7 @@ pub const Translation = struct {
             const decl = tree.fullVarDecl(target);
             const ty: ?Type = if (decl) |d| if (d.ast.type_node.unwrap()) |type_node| try t.typeOf(type_node) else null else null;
             if (items) |list| if (decl == null) {
+                t.following = if (i + 1 < targets.len) try t.c.arena.dupe([2]Node.Index, &.{.{ targets[i + 1], list[i + 1] }}) else &.{};
                 try t.assign(node, target, list[i]);
                 continue;
             };
@@ -5650,6 +6199,10 @@ pub const Translation = struct {
             if (!local.mutable and local.value.ty == .unknown and !t.source.ghost) return t.unreadWrite(tree.firstToken(lhs), rhs, local.value.ty);
         };
         const index = try t.assignee(root);
+        const bare = t.bare;
+        defer t.bare = bare;
+        const unset = t.locals.items[index].unset != null;
+        t.bare = bare or unset;
         const structs = try t.c.arena.alloc(Type.Container, names.items.len);
         var ty = t.locals.items[index].value.ty;
         for (names.items, fields.items, structs, 0..) |name, field, *st, k| {
@@ -5681,10 +6234,13 @@ pub const Translation = struct {
             t.locals.items[index].narrowed = &.{};
             return t.localWritten(index);
         }
-        const record = try t.rebuilt(try t.ref(old.operand), structs, names.items, leaf);
-        const level = try t.bind(.let, .many, "_", try t.c.ann(record, try t.coreType(old.ty)));
+        const new: Value = if (array == null and t.anyRuled(structs)) try t.changed(node, lhs, old, structs, names.items, value, leaf, !unset) else .{
+            .operand = .{ .level = try t.bind(.let, .many, "_", try t.c.ann(try t.rebuilt(try t.ref(old.operand), structs, names.items, leaf), try t.coreType(old.ty))) },
+            .ty = old.ty,
+        };
         const local = &t.locals.items[index];
-        local.value = .{ .operand = .{ .level = level }, .ty = old.ty };
+        local.value = new;
+        if (unset) local.unset = .part;
         if (names.items.len == 1) _ = try t.notePart(local.value.operand, .{ .field = names.items[0] }, value);
         // What tests showed about the fields assigned no longer holds, but
         // a known payload or variant of the value assigned does.
@@ -5731,9 +6287,11 @@ pub const Translation = struct {
     fn globalWrite(t: *Translation, node: Node.Index, lhs: Node.Index, rhs: Node.Index, op: ?Op) Error!void {
         // For its claims, such as that an index is in bounds.
         const old = try t.expression(lhs);
-        if (op) |o| {
-            _ = try t.assignedAs(node, try t.operationOn(node, o, old, lhs, rhs, try t.compoundText(node, lhs, rhs)), old.ty);
-        } else _ = try t.expressionAs(rhs, old.ty, .plain);
+        const value = if (op) |o|
+            try t.assignedAs(node, try t.operationOn(node, o, old, lhs, rhs, try t.compoundText(node, lhs, rhs)), old.ty)
+        else
+            try t.expressionAs(rhs, old.ty, .plain);
+        if (try t.ruledPath(lhs)) |w| _ = try t.changed(node, lhs, w.old, w.structs, w.names, value, try t.refineValue(if (op == null) rhs else lhs, value, old.ty), true);
         try t.written(old.ty);
     }
 
@@ -5784,7 +6342,13 @@ pub const Translation = struct {
             const claim = try t.compoundText(node, lhs, rhs);
             break :value try t.assignedAs(node, try t.operationOn(node, o, old, lhs, rhs, claim), old.ty);
         } else try t.expressionAs(rhs, old.ty, .plain);
+        const whole = try t.ruledPath(lhs);
+        const item = if (whole) |w| try t.changed(node, lhs, w.old, w.structs, w.names, value, try t.refineValue(if (op == null) rhs else lhs, value, old.ty), true) else null;
         const array = try t.anyValue(ty, "_");
+        if (whole) |w| if (tree.nodeTag(w.root) == .array_access and item.?.ty.same(ty.array.elem.*)) {
+            const i = try t.expressionAs(tree.nodeData(w.root).node_and_node[1], .{ .int = usize_type }, .plain);
+            _ = try t.notePart(array.operand, .{ .element = .{ .version = null, .index = i.operand } }, item.?);
+        };
         if (tree.nodeTag(lhs) == .array_access and old.ty.same(ty.array.elem.*)) {
             const i = try t.expressionAs(tree.nodeData(lhs).node_and_node[1], .{ .int = usize_type }, .plain);
             _ = try t.notePart(array.operand, .{ .element = .{ .version = null, .index = i.operand } }, value);
@@ -6057,6 +6621,7 @@ pub const Translation = struct {
         const self = try t.bind(.lambda, .many, name, loop_ty);
         const head_counter = try t.loopParams(vars.items, count, bounds, invariants.items, counter_text);
         const params_end = t.binders.items.len;
+        try t.assignedRules(vars.items);
         try t.invariantFacts(invariants.items);
         const end = t.offset(last);
         const l = try t.c.arena.create(Loop);
@@ -7015,6 +7580,7 @@ pub const Translation = struct {
             .refuted => |x| t.refuted(x.claimed, x.floor, motive),
             .calling => |y| t.callMade(y),
             .returned => |x| t.resumed(x.call, x.value),
+            .handed => |x| t.handed(x.call, x.value),
             .linked => |x| t.unfolded(x.call, x.value),
             .decided => |d| {
                 const value: Value = .{ .operand = .{ .boolean = d.value }, .ty = .bool };
@@ -7068,13 +7634,18 @@ pub const Translation = struct {
         const body = switch (to) {
             .frame => |frame| frame: {
                 _ = try t.bind(.lambda, .many, "_", try t.c.recordType(&.{}));
-                break :frame try t.sequence(frame.*);
+                const inner = t.binders.items.len;
+                try t.assignedRules(vars.items);
+                break :frame try t.close(inner, try t.sequence(frame.*));
             },
             .yield => |y| yield: {
                 const ty = y.of.ty.?;
                 const x: Operand = .{ .level = try t.bind(.lambda, .many, "_", try t.coreType(ty)) };
                 try t.rangeFacts(x, ty);
-                break :yield try t.close(t.binders.items.len, try t.yielded(.{ .operand = x, .ty = ty }, y));
+                const inner = t.binders.items.len;
+                try t.assignedRules(vars.items);
+                try t.ruleFacts(.{ .operand = x, .ty = ty }, .let);
+                break :yield try t.close(inner, try t.yielded(.{ .operand = x, .ty = ty }, y));
             },
         };
         std.debug.assert(t.binders.items.len > params);
@@ -7117,6 +7688,12 @@ pub const Translation = struct {
             local.narrowed = &.{};
             try t.rangeFacts(x, local.value.ty);
         }
+    }
+
+    /// The rules of those locals, once each has its parameter: where they
+    /// change, zct proves them. Provisional name.
+    fn assignedRules(t: *Translation, vars: []const usize) Allocator.Error!void {
+        for (vars) |index| if (t.locals.items[index].memory == null) try t.ruleFacts(t.locals.items[index].value, .let);
     }
 
     /// The arguments for such a parameter: the value and its range.
@@ -8707,8 +9284,14 @@ pub const Translation = struct {
             t.source = from;
             field.* = .{ .name = f.name, .term = try t.refineValue(init, v.?, f.ty.*) };
         }
+        t.source = source;
         const term = try t.c.ann(try t.c.record(fields), try t.coreType(ty));
-        return .{ .operand = .{ .level = try t.bind(.let, .many, "_", term) }, .ty = ty };
+        const value: Value = .{ .operand = .{ .level = try t.bind(.let, .many, "_", term) }, .ty = ty };
+        if (t.rulesOf(ty).len > 0) {
+            for (members, values) |f, v| _ = try t.notePart(value.operand, .{ .field = f.name }, v.?);
+            try t.claimRules(tree.firstToken(node), value, null, false);
+        }
+        return value;
     }
 
     /// The union literal that makes the variant at `token` of `u` active,
@@ -9181,7 +9764,12 @@ pub const Translation = struct {
         }
         if (t.visit == null and f.unstated_pre.len > 0) try t.unclaimed(node, f);
         const value = try t.callResult(node, args, null);
+        const lent = try t.lentBy(node, args);
         if (!t.freesOwn(args)) try t.called(f.params, args.addressed);
+        if (lent.len > 0) {
+            try t.keepRest(args, lent);
+            try t.claimLent(node, lent);
+        }
         return value;
     }
 
@@ -9394,9 +9982,155 @@ pub const Translation = struct {
             if (f.kind.proof()) return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose claims zct cannot translate", .{f.name});
             f.unfoldable = false;
         }
+        call_.lent = try t.lentBy(node, args);
         if (!t.freesOwn(args)) try t.called(f.params, args.addressed);
+        if (call_.lent.len > 0) try t.keepRest(args, call_.lent);
         try t.pointAt(args);
         return t.resumed(call_, whole);
+    }
+
+    /// The addresses among the arguments `args` of the call `node` that the
+    /// callee may change a rule's field through. zct relies on no rule from
+    /// here until the caller proved theirs (`claimLent`). Unchecked and
+    /// trusted code keeps the rule, but what a trusted function ensures may
+    /// contradict it. Provisional name.
+    fn lentBy(t: *Translation, node: Node.Index, args: Arguments) Error![]const Lent {
+        if (!t.ruled or t.visit != null) return &.{};
+        const stated = args.callee.status == .checked or args.callee.contract.post.len + args.callee.unstated_post.len > 0;
+        if (!stated) return &.{};
+        if (args.lost) |field| return t.lostField(field);
+        var lent: std.ArrayList(Lent) = .empty;
+        for (args.addressed, 0..) |a, i| {
+            const address = a orelse continue;
+            if (!address.mutable or address.child == .array) continue;
+            const field = try t.ruledField(address.operand) orelse continue;
+            const path = address.path orelse return t.lostField(field);
+            const n = path.names.len;
+            const structs = try t.c.arena.alloc(Type.Container, n);
+            const olds = try t.c.arena.alloc(Value, n);
+            var value = if (address.local) |l| t.locals.items[l.index].value else try t.pointee(path.root.?);
+            for (path.names, structs, olds) |name, *st, *old| {
+                if (value.ty != .structure) return t.lostField(field);
+                st.* = value.ty.structure;
+                old.* = value;
+                for (t.rulesOf(value.ty)) |rule| for (rule.parts) |part| try t.readPart(value, part);
+                value = try t.fieldOf(value, name, memberNamed(try t.membersOf(value.ty), name).?.ty.*);
+            }
+            // The callee may rely on the rule of a value that it gets too.
+            for (args.callee.params, 0..) |ty, j| if (i != j) for (structs) |st| {
+                if (t.rulesOf(.{ .structure = st }).len > 0 and try t.reaches(ty, .{ .structure = st }))
+                    return t.unsupportedAt(t.source.tree.firstToken(node), "call that gets both a '{s}' and a pointer to '{s}', which its rule names", .{ st.name, t.text(address.operand) });
+            };
+            try lent.append(t.c.arena, .{ .address = address, .structs = structs, .names = path.names, .olds = olds });
+        }
+        if (lent.items.len > 0) t.open = &.{"(call)"};
+        return lent.items;
+    }
+
+    /// Whether code given a value of type `ty` may read a value of type `of`
+    /// from it, or from what it leads to.
+    fn reaches(t: *Translation, ty: Type, of: Type) Allocator.Error!bool {
+        if (alike(ty, of) or try t.contains(ty, of, 0)) return true;
+        var seen: std.ArrayList(Type) = .empty;
+        var out: std.ArrayList(Type) = .empty;
+        _ = try t.readable(ty, &seen, &out);
+        for (out.items) |x| if (x != .unknown and (alike(x, of) or try t.contains(x, of, 0))) return true;
+        return false;
+    }
+
+    /// After the call that `lent` is about: the fields beside those that the
+    /// callee got the address of are what they were, if the callee cannot
+    /// write to one as another part of its arguments. Provisional name.
+    fn keepRest(t: *Translation, args: Arguments, lent: []const Lent) Allocator.Error!void {
+        const at = t.offset(t.source.tree.firstToken(t.step.s.node));
+        for (lent) |x| {
+            // What `x` points at is no part of the fields beside it.
+            var seen: std.ArrayList(Type) = .empty;
+            var types: std.ArrayList(Type) = .empty;
+            for (args.callee.params, args.addressed) |ty, a| {
+                const own = if (a) |address| address.operand == x.address.operand else false;
+                try t.writable(if (own) x.address.child else ty, &seen, &types);
+            }
+            var value = if (x.address.local) |l| t.locals.items[l.index].value else try t.pointee(x.address.path.?.root.?);
+            for (x.structs, x.names, x.olds) |st, name, old| {
+                const members = try t.membersOf(.{ .structure = st });
+                for (members) |m| {
+                    if (std.mem.eql(u8, m.name, name)) continue;
+                    const same = t.partRead(old.operand, .{ .field = m.name }) orelse continue;
+                    const written_ = for (types.items) |ty| {
+                        // A value of `ty` holds the field, or is part of it.
+                        if (ty == .unknown or alike(ty, m.ty.*) or alike(ty, .{ .structure = st })) break true;
+                        if (try t.contains(m.ty.*, ty, 0) or try t.contains(ty, .{ .structure = st }, 0)) break true;
+                    } else false;
+                    if (written_) continue;
+                    _ = try t.notePart(value.operand, .{ .field = m.name }, same);
+                    if (try t.fieldSize(value.operand, m)) |a| try t.fact(at, try t.intEq(a, (try t.fieldSize(old.operand, m)).?));
+                }
+                value = try t.fieldOf(value, name, memberNamed(members, name).?.ty.*);
+            }
+        }
+    }
+
+    /// Claims at the call `node` the rules of the structs of `lent`, the
+    /// innermost first. Provisional name.
+    fn claimLent(t: *Translation, node: Node.Index, lent: []const Lent) Error!void {
+        const tree = t.source.tree;
+        for (lent) |x| {
+            const values = try t.c.arena.alloc(Value, x.names.len);
+            var value = if (x.address.local) |l| t.locals.items[l.index].value else try t.pointee(x.address.path.?.root.?);
+            for (values, x.structs, x.names) |*v, st, name| {
+                v.* = value;
+                value = try t.fieldOf(value, name, memberNamed(try t.membersOf(.{ .structure = st }), name).?.ty.*);
+            }
+            var inner = x.address.operand;
+            var k = values.len;
+            while (k > 0) {
+                k -= 1;
+                while (tree.nodeTag(inner) == .grouped_expression) inner = tree.nodeData(inner).node_and_token[0];
+                inner = tree.nodeData(inner).node_and_token[0];
+                try t.claimRules(tree.firstToken(node), values[k], t.text(inner), false);
+            }
+        }
+        t.open = &.{};
+    }
+
+    /// Goes on after the call `call_` with its value, once what the callee
+    /// ensures is known. Provisional name.
+    fn handed(t: *Translation, call_: *const Unfolding, value: Value) Error!Term {
+        if (call_.lent.len == 0) return t.yielded(value, call_.y);
+        const mark = t.binders.items.len;
+        const source = t.source;
+        t.source = call_.y.step.s.source;
+        const claimed_ = t.claimLent(call_.y.of.node, call_.lent);
+        t.source = source;
+        try claimed_;
+        return t.close(mark, try t.yielded(value, call_.y));
+    }
+
+    /// The field that `node` names, if a struct on the way to it from the
+    /// last pointer or element has a rule that names it. Provisional name.
+    fn ruledField(t: *Translation, node: Node.Index) Error!?RuledField {
+        const tree = t.source.tree;
+        if (!t.ruled) return null;
+        var names: std.ArrayList([]const u8) = .empty;
+        var inner = node;
+        while (true) switch (tree.nodeTag(inner)) {
+            .grouped_expression => inner = tree.nodeData(inner).node_and_token[0],
+            .field_access => {
+                inner, const field = tree.nodeData(inner).node_and_token;
+                try names.insert(t.c.arena, 0, tree.tokenSlice(field));
+                const ty = try t.typeAt(inner) orelse return null;
+                for (t.rulesOf(if (ty == .pointer) ty.pointer.child.* else ty)) |rule| {
+                    if (rule.names(names.items)) return .{ .node = node, .of = rule.name };
+                }
+                if (ty == .pointer) return null;
+            },
+            else => return null,
+        };
+    }
+
+    fn lostField(t: *Translation, field: RuledField) Error {
+        return t.unsupportedAt(t.source.tree.firstToken(field.node), "pointer to '{s}', which the rule of '{s}' names", .{ t.text(field.node), field.of });
     }
 
     /// Notes what the addresses among the arguments `args` point at now: the
@@ -9529,11 +10263,11 @@ pub const Translation = struct {
     fn resumed(t: *Translation, call_: *const Unfolding, value: Value) Error!Term {
         const f = call_.args.callee;
         try t.unfoldings.append(t.c.arena, .{ .call = call_, .value = value, .depth = t.binders.items.len });
-        if (t.visit != null or f.unstated_post.len == 0 or !f.held) return t.yielded(value, call_.y);
+        if (t.visit != null or f.unstated_post.len == 0 or !f.held) return t.handed(call_, value);
         if (f.ret != .error_union) return t.ensured(call_, value, value);
         const payload_ty = f.ret.error_union.payload.*;
         if (value.variant) |variant| {
-            if (std.mem.eql(u8, variant, "err")) return t.yielded(value, call_.y);
+            if (std.mem.eql(u8, variant, "err")) return t.handed(call_, value);
             return t.ensured(call_, value, .{ .operand = value.payload.?, .ty = payload_ty, .promised = value.promised });
         }
         // The postcondition says nothing of an error, so the paths part here
@@ -9544,7 +10278,7 @@ pub const Translation = struct {
             var err = value;
             err.variant = "err";
             err.payload = .{ .level = level };
-            const body = try t.yielded(err, call_.y);
+            const body = try t.handed(call_, err);
             t.pop();
             try t.restore(locals);
             break :failed body;
@@ -9606,8 +10340,8 @@ pub const Translation = struct {
     /// `ensured`, where the captures name `named`, or those with one say
     /// nothing. Provisional name.
     fn ensuredOf(t: *Translation, call_: *const Unfolding, value: Value, named: ?Value) Error!Term {
-        const k = try t.kPointer(.{ .yield = .{ .value = value, .to = call_.y } });
-        return try t.visited(call_.args, .{ .k = k }, .{ .post = named }) orelse t.yielded(value, call_.y);
+        const k = try t.kPointer(.{ .handed = .{ .call = call_, .value = value } });
+        return try t.visited(call_.args, .{ .k = k }, .{ .post = named }) orelse t.handed(call_, value);
     }
 
     /// The hole of the path that denies the claim `claimed_`, whose
@@ -9826,6 +10560,7 @@ pub const Translation = struct {
         var addressed: std.ArrayList(?Address) = .empty;
         var it = proto.iterate(&decl_tree);
         var i: usize = 0;
+        var lost: ?RuledField = null;
         while (it.next()) |param| : (i += 1) {
             if (i == args.len) return t.unsupported(node);
             if (param.comptime_noalias != null and !table and !typeParameter(decl_tree, param)) {
@@ -9862,9 +10597,14 @@ pub const Translation = struct {
             try scope.append(t.c.arena, .{ .name = param_name, .value = .{ .operand = value.operand, .ty = ty }, .mutable = false });
             try texts.append(t.c.arena, try operandText(t.file.arena, tree, arg));
             try addressed.append(t.c.arena, address);
+            if (t.ruled and lost == null and address == null and ty == .pointer and ty.pointer.mutable and ty.pointer.child.* != .array) {
+                if (receiver != null and i == 0) {
+                    if (receiver.?.ty != .pointer) lost = try t.ruledField(arg);
+                } else if (tree.nodeTag(arg) == .address_of) lost = try t.ruledField(tree.nodeData(arg).node);
+            }
         }
         if (i != args.len) return t.unsupported(node);
-        const result: Arguments = .{ .callee = undefined, .scope = scope.items, .texts = texts.items, .addressed = addressed.items };
+        const result: Arguments = .{ .callee = undefined, .scope = scope.items, .texts = texts.items, .addressed = addressed.items, .lost = lost };
         for (t.callees.items) |known| {
             if (known.decl.unit != f.unit or known.decl.decl != f.decl or known.key.len != key.items.len or !sameBindings(known.key, key.items)) continue;
             var same = result;
@@ -10086,13 +10826,13 @@ pub const Translation = struct {
             try t.addresses.put(t.c.arena, whole, t.locals.items[index].name);
             const k = if (tree.nodeTag(operand) == .identifier) whole else t.newVersion();
             try t.addresses.put(t.c.arena, k, source);
-            address.* = .{ .local = .{ .index = index, .k = whole }, .child = child, .mutable = writes, .path = try t.pathTo(operand) };
+            address.* = .{ .local = .{ .index = index, .k = whole }, .child = child, .mutable = writes, .path = try t.pathTo(operand), .operand = operand };
             const p = try t.call(.addr, &.{ try t.refined(child), try t.c.int(k) });
             break :value .{ .operand = .{ .level = try t.bind(.let, .many, "_", p) }, .ty = pointer };
         } else value: {
             const path = try t.pathTo(operand);
             if (path) |p| if (p.root != null) {
-                address.* = .{ .local = null, .child = child, .mutable = writes, .path = path };
+                address.* = .{ .local = null, .child = child, .mutable = writes, .path = path, .operand = operand };
             };
             break :value try t.anyValue(pointer, try std.fmt.allocPrint(t.file.arena, "&{s}", .{source}));
         };
@@ -10108,6 +10848,10 @@ pub const Translation = struct {
         var address: ?Address = null;
         const value = try t.addressOf(operand, node, null, &address);
         if (address) |a| try t.escaped(a);
+        // zct would not see what is written through it.
+        if (value.ty != .pointer or value.ty.pointer.mutable and value.ty.pointer.child.* != .array) {
+            if (try t.ruledField(operand)) |field| return t.lostField(field);
+        }
         return value;
     }
 
@@ -11307,6 +12051,8 @@ pub const Translation = struct {
         // evaluating it may write too.
         const at = t.offset(tree.firstToken(lhs));
         var before: Value = if (names.items.len > 0) try t.placeValue(place, root_ty, at) else undefined;
+        const ruled = array == null and t.anyRuled(structs);
+        if (ruled) _ = try t.changed(node, lhs, before, structs, names.items, value, try t.refineValue(if (op == null) rhs else lhs, value, ty), true);
         try t.writtenAt(ty, switch (place) {
             .element => |x| x.base.operand,
             .pointer => |p| p.operand,
@@ -11318,11 +12064,11 @@ pub const Translation = struct {
                 // The other fields are the values they were.
                 if (t.partRead(before.operand, .{ .field = f.name })) |same| {
                     _ = try t.notePart(after.operand, .{ .field = f.name }, same);
-                    continue;
+                    if (!ruled) continue;
                 }
                 // Of a slice behind a pointer that the code has not read,
                 // nothing is known. An element is read anew each time.
-                if (f.ty.* == .slice and place == .pointer) continue;
+                if (!ruled and f.ty.* == .slice and place == .pointer) continue;
                 if (try t.fieldSize(after.operand, f)) |a| {
                     try t.fact(at, try t.intEq(a, (try t.fieldSize(before.operand, f)).?));
                 }
@@ -11855,6 +12601,7 @@ pub const Translation = struct {
             }
             try t.file.note(o.offset, "the facts allow {s}", .{try std.mem.join(arena, ", ", parts.keys())});
         };
+        if (o.after) try t.file.note(o.offset, "these facts are from before the assignment, and the claim is about the values after it", .{});
         if (o.origin) |origin| try t.file.noteIn(o.origin_unit, origin, "{s} of '{s}' declared here", .{ o.origin_kind, o.callee });
         // Inside a loop, the facts may be missing for want of an invariant.
         const in_loop = o.in_loop;
@@ -12119,16 +12866,17 @@ pub const Translation = struct {
     fn save(t: *Translation) Allocator.Error!Saved {
         const at = t.saved.items.len;
         try t.saved.appendSlice(t.c.arena, t.locals.items);
-        return .{ .at = at, .len = t.locals.items.len };
+        return .{ .at = at, .len = t.locals.items.len, .open = t.open };
     }
 
     fn restore(t: *Translation, s: Saved) Allocator.Error!void {
         t.locals.clearRetainingCapacity();
         try t.locals.appendSlice(t.c.arena, t.saved.items[s.at..][0..s.len]);
         t.saved.shrinkRetainingCapacity(s.at);
+        t.open = s.open;
     }
 
-    const Saved = struct { at: usize, len: usize };
+    const Saved = struct { at: usize, len: usize, open: []const []const u8 };
 
     /// Removes the binder of a prong.
     fn pop(t: *Translation) void {

@@ -5,8 +5,9 @@
 //!
 //! It covers each `//@ check`, each law and spec function, the contract of
 //! each `pub` or `export` function that zct checks, that of each `trusted`
-//! one, and each `//@ ignore` with the code it covers. The hash is of the tokens, so neither `zig fmt` nor a
-//! comment changes it, and `zct laws` prints the source of the same tokens.
+//! one, the rule of each struct, and each `//@ ignore` with the code it
+//! covers. The hash is of the tokens, so neither `zig fmt` nor a comment
+//! changes it, and `zct laws` prints the source of the same tokens.
 //! A constant or a function that a covered item names is not covered.
 
 const std = @import("std");
@@ -85,17 +86,31 @@ const Writer = struct {
         // Both are in source order.
         var next: usize = 0;
         for (stated) |s| {
-            next = try w.ignores(next, w.tree.firstToken(s.node));
+            next = try w.others(next, w.tree.firstToken(s.node));
             try w.function(s, file_wide);
         }
-        _ = try w.ignores(next, @intCast(w.tree.tokens.len));
+        _ = try w.others(next, @intCast(w.tree.tokens.len));
     }
 
-    /// Writes each `ignore` comment before the token `end`, from the block
-    /// `start` on, and returns the block to go on from.
-    fn ignores(w: *Writer, start: usize, end: Ast.TokenIndex) Allocator.Error!usize {
+    /// Writes each `ignore` comment and each struct's rule before the token
+    /// `end`, from the block `start` on, and returns the block to go on
+    /// from.
+    fn others(w: *Writer, start: usize, end: Ast.TokenIndex) Allocator.Error!usize {
         for (w.unit.blocks[start..], start..) |block, i| {
             if (block.token >= end) return i;
+            if (block.word == .invariant) if (annotations.structAt(w.tree, block.token)) |keyword| {
+                const text = block.text orelse continue;
+                // A struct's lines are one item.
+                if (i == 0 or w.unit.blocks[i - 1].token != block.token) {
+                    try w.item(try w.around(block.token));
+                    w.margin = w.indent(block.token);
+                }
+                const before = try std.fmt.allocPrint(w.arena, "//@ invariant |{s}| ", .{block.capture.?});
+                try w.tokens(before, text.tree, text.tree.firstToken(text.node), text.tree.lastToken(text.node), "\n");
+                const last = i + 1 == w.unit.blocks.len or w.unit.blocks[i + 1].token != block.token;
+                if (last) try w.tokens("", w.tree, block.token, keyword, "\n");
+                continue;
+            };
             const ignore = block.ignore orelse continue;
             var container = try w.around(block.token);
             if (annotations.functionAround(w.tree, block.token)) |node| {

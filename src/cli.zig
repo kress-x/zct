@@ -213,7 +213,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
         }
         const blocks = try annotations.scan(arena, loaded.tree, &loaded.messages);
         loaded.unit = @intCast(units.list.items.len);
-        try units.list.append(arena, .{ .tree = loaded.tree, .blocks = blocks, .containers = try translate.containersOf(arena, loaded.tree), .operators = try translate.operatorsOf(arena, loaded.tree) });
+        try units.list.append(arena, .{ .tree = loaded.tree, .blocks = blocks, .containers = try translate.containersOf(arena, loaded.tree), .operators = try translate.operatorsOf(arena, loaded.tree), .rules = try translate.rulesIn(arena, loaded.tree, blocks, loaded.unit.?) });
         try unit_files.append(arena, file);
         const tree = loaded.tree;
         for (0..tree.tokens.len -| 3) |t_| {
@@ -280,6 +280,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     var unchecked_calls: u32 = 0;
     var calls_from_unchecked: u32 = 0;
     var unchecked_operations: u32 = 0;
+    var rule_writers: u32 = 0;
     // The summary notes of every file, such as each trusted function,
     // printed after all other messages, each once: two files may name the
     // same unchecked function of a third.
@@ -305,6 +306,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
         unchecked_calls += summary.unchecked_calls;
         calls_from_unchecked += summary.calls_from_unchecked;
         unchecked_operations += summary.unchecked_operations;
+        rule_writers += summary.rule_writers;
         for (summary.notes.items) |message| {
             const in: u32 = if (message.unit) |u| unit_files.items[u] else own;
             const key = try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ in, message.offset, message.text });
@@ -371,6 +373,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
         if (calls_from_unchecked == 1) "" else "s",
     });
     if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
+    if (rule_writers > 0) try stderr.print(", {d} unchecked rule writer{s}", .{ rule_writers, if (rule_writers == 1) "" else "s" });
     if (ignored.conflicts > 0) try stderr.print(", {d} ignored borrow conflict{s}", .{ ignored.conflicts, if (ignored.conflicts == 1) "" else "s" });
     try stderr.print(", {d} ownership gap{s}, " ++ digest.label ++ "{s}\n", .{ gaps, if (gaps == 1) "" else "s", computed[0..8] });
     return status;
@@ -921,6 +924,65 @@ fn writeSources(dir: Io.Dir, sources: []const [2][]const u8) !void {
     for (sources) |s| {
         if (std.fs.path.dirname(s[0])) |parent| try dir.createDirPath(testing.io, parent);
         try dir.writeFile(testing.io, .{ .sub_path = s[0], .data = s[1] });
+    }
+}
+
+const ruled_zig =
+    \\/// Two rules.
+    \\//@ invariant |s| s.len <= s.buf.len
+    \\//@ invariant |s| s.len < max
+    \\pub const Stack = struct {
+    \\    buf: []u8,
+    \\    len: usize,
+    \\
+    \\    //@ invariant |p| p.at > 0
+    \\    const Place = struct { at: u8 };
+    \\
+    \\    //@ check
+    \\    fn fill(self: *Stack) void {
+    \\        //@ invariant self.len >= 0
+    \\        while (false) {}
+    \\    }
+    \\};
+    \\const max = 9;
+    \\
+;
+
+test "zct laws prints the rule of each struct, and the digest changes with it" {
+    const before = try lawsOf(&.{.{ "a.zig", ruled_zig }}, &.{ "laws", "a.zig" },
+        \\// a.zig
+        \\
+        \\//@ invariant |s| s.len <= s.buf.len
+        \\//@ invariant |s| s.len < max
+        \\pub const Stack = struct
+        \\
+        \\// in Stack
+        \\//@ invariant |p| p.at > 0
+        \\const Place = struct
+        \\
+        \\// in Stack
+        \\//@ check
+        \\fn fill
+        \\
+        \\
+    );
+    const Case = struct { old: []const u8, new: []const u8, changes: bool };
+    for ([_]Case{
+        .{ .old = "s.len <= s.buf.len", .new = "s.len < s.buf.len", .changes = true },
+        .{ .old = "//@ invariant |s| s.len < max\n", .new = "", .changes = true },
+        .{ .old = "p.at > 0", .new = "p.at > 1", .changes = true },
+        .{ .old = "const Place =", .new = "const Spot =", .changes = true },
+        // A loop's, layout, and the fields.
+        .{ .old = "self.len >= 0", .new = "self.len > 0", .changes = false },
+        .{ .old = "//@ invariant |p| p.at > 0", .new = "//@  invariant |p|  p.at>0", .changes = false },
+        .{ .old = "    len: usize,\n", .new = "    len: usize,\n    seen: u8,\n", .changes = false },
+    }) |case| {
+        errdefer std.debug.print("for '{s}' instead of '{s}'\n", .{ case.new, case.old });
+        try testing.expectEqual(1, std.mem.count(u8, ruled_zig, case.old));
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, ruled_zig, case.old, case.new);
+        defer testing.allocator.free(changed);
+        const after = try lawsOf(&.{.{ "a.zig", changed }}, &.{ "laws", "a.zig" }, null);
+        try testing.expectEqual(case.changes, !std.mem.eql(u8, &before, &after));
     }
 }
 
