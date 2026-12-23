@@ -295,7 +295,7 @@ test "only facts that share an atom with the goal, directly or through other fac
     try expectUnproven("(i: Int) -> (y: Int) -> (z: Int) -> lt(y, z) -> lt(z, y) -> le(i, 0)");
 }
 
-test "an unproven goal on a product lists the facts about its factors, which the decision does not use" {
+test "an unproven goal on a product lists the facts about its factors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());

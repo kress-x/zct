@@ -36,12 +36,8 @@ fn carriedTwice(a: u64, b: u64, c: u64) u65 {
     return wide + b + c;
 }
 
-/// The product of two `u64` fits 128 bits, though zct cannot tell: it does
-/// not multiply bounds.
+/// The product of two `u64` fits 128 bits.
 fn product(a: u64, b: u64) u128 {
-    // expect: 46:17: error: cannot prove wide * b <= 340282366920938463463374607431768211455 (u128 overflow)
-    // expect: 46:17: note: known facts: a >= 0, a <= 18446744073709551615, b >= 0, b <= 18446744073709551615
-    // expect: 46:17: note: to fix: assert a bound at the start of the function, or use '*%'
     const wide: u128 = a;
     return wide * b;
 }
@@ -54,17 +50,17 @@ fn halves(x: u128) u64 {
 
 /// 63 bits leave one too many.
 fn shiftedShort(x: u128) u64 {
-    // expect: 60:12: error: cannot prove x >> 63 <= 18446744073709551615 (u64 cast)
-    // expect: 60:12: note: known facts: x >= 0, x <= 340282366920938463463374607431768211455, @divFloor(x, 9223372036854775808) * 9223372036854775808 <= x, x < @divFloor(x, 9223372036854775808) * 9223372036854775808 + 9223372036854775808
-    // expect: 60:12: note: the facts allow @divFloor(x, 9223372036854775808) = 18446744073709551616, x = 170141183460469231731687303715884105728
+    // expect: 56:12: error: cannot prove x >> 63 <= 18446744073709551615 (u64 cast)
+    // expect: 56:12: note: known facts: x >= 0, x <= 340282366920938463463374607431768211455, @divFloor(x, 9223372036854775808) * 9223372036854775808 <= x, x < @divFloor(x, 9223372036854775808) * 9223372036854775808 + 9223372036854775808
+    // expect: 56:12: note: the facts allow @divFloor(x, 9223372036854775808) = 18446744073709551616, x = 170141183460469231731687303715884105728
     return @intCast(x >> 63);
 }
 
 /// The width of `u128` is 128.
 fn shifted(x: u128, n: u8) u128 {
-    // expect: 68:20: error: cannot prove n <= 127 (u7 cast)
-    // expect: 68:20: note: known facts: n >= 0, n <= 255
-    // expect: 68:20: note: the facts allow n = 128
+    // expect: 64:20: error: cannot prove n <= 127 (u7 cast)
+    // expect: 64:20: note: known facts: n >= 0, n <= 255
+    // expect: 64:20: note: the facts allow n = 128
     const by: u7 = @intCast(n);
     return x << by;
 }
@@ -80,19 +76,19 @@ fn tooLarge(x: i128) void {
 }
 
 fn tooLargeFor(x: i128) i128 {
-    // expect: 87:5: error: cannot prove x <= 170141183460469231731687303715884105726 (precondition)
-    // expect: 87:5: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
-    // expect: 87:5: note: the facts allow x = 170141183460469231731687303715884105727
-    // expect: 79:5: note: precondition of 'tooLarge' declared here
+    // expect: 83:5: error: cannot prove x <= 170141183460469231731687303715884105726 (precondition)
+    // expect: 83:5: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
+    // expect: 83:5: note: the facts allow x = 170141183460469231731687303715884105727
+    // expect: 75:5: note: precondition of 'tooLarge' declared here
     tooLarge(x);
     return x + 1;
 }
 
 /// A cast to a type of the same width loses the sign.
 fn unsigned(x: i128) u128 {
-    // expect: 96:12: error: cannot prove x >= 0 (u128 cast)
-    // expect: 96:12: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
-    // expect: 96:12: note: the facts allow x = -1
+    // expect: 92:12: error: cannot prove x >= 0 (u128 cast)
+    // expect: 92:12: note: known facts: x >= -170141183460469231731687303715884105728, x <= 170141183460469231731687303715884105727
+    // expect: 92:12: note: the facts allow x = -1
     return @intCast(x);
 }
 
@@ -105,7 +101,7 @@ fn wrapped(x: u128) u128 {
 /// zct reads no type wider than 128 bits, so it assumes that what this does
 /// to such values does not trap.
 fn wider(x: u129) u129 {
-    // expect: 110:14: note: 'u129' is a type zct cannot read, so it assumes that operations on its values do not trap
+    // expect: 106:14: note: 'u129' is a type zct cannot read, so it assumes that operations on its values do not trap
     const y = x;
     return y + 1;
 }
