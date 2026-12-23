@@ -1,0 +1,20 @@
+Faults put into the code on purpose, one at a time, on 2026-12-23, and which test found each.
+
+caught by same_output, cases, unit tests | merge in the order threads finish
+caught by unit tests                     | a refused instance is not checked again
+caught by same_output, cases, unit tests | a function does not see the queue
+caught by cases, unit tests              | every instance counts as checked
+caught by cases, unit tests              | notes show the binders of the end
+caught by same_output, cases, unit tests | restore gives one local too few
+caught by same_output, cases, unit tests | facts of an unproven goal are freed
+caught by a test added for it (a crash)  | facts of a goal given up on are freed
+caught by same_output, unit tests        | library files opened without the lock
+caught by unit tests                     | threads start before the time
+caught by same_output, unit tests        | a thread for each job, not each item
+caught by cases, unit tests              | a `var` at the top of a file is not seen
+caught by the examples                   | a constant for a path is not followed
+code removed, no test needed it          | a call taken out of unresolved stays
+code removed, no test needed it          | a renamed binder keeps its old name in notes
+SURVIVED                                 | a visit keeps the unit of the run
+
+The last one leaves out `v.operators = unit.operators` in `visiting`. The line does what zct did before the change, and no code was found that shows the difference, so it stays without a test.
