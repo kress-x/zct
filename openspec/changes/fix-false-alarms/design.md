@@ -29,13 +29,17 @@ A prototype of all three fixes is in [`evidence/`](evidence/README.md). Everythi
 
 Two facts that say `p >= 0` and `q >= 0` give `p * q >= 0`. From `x < w` and `y < h` alone that yields `y * w + x < h * w`. zct does this only when the goal is unproven, has no counterexample, and has a product among its variables:
 
-1. Take the facts about the products' factors.
-2. Multiply each pair, and keep the results that the values found so far break. The others would not help.
-3. Try again, at most 4 rounds with 24 new facts each.
+1. Take the claim, the facts that mention its variables, and the facts that mention the factors of its products. No others.
+2. Multiply each pair of facts about factors, and keep the results that the values found so far break. The others would not help.
+3. Try again, at most twice with 24 new facts each, and within a tighter limit on the solver's work.
 
 Checking against the values found so far keeps the number of new facts small. The alternatives were fixed bounds only (`a <= 255`, `b <= 255` give `a * b <= 65025`), which prove the overflow cases but not the grid index, and all pairs at once, which outgrows the solver's limits.
 
 A product of two true facts is true, so a proof stays a proof.
+
+The prototype used all facts related through others, and 4 rounds. Measured over seven large files of Zig's library and zct's own source, near facts alone prove more goals, 637 against 552, in a quarter of the time: with all facts the solver mostly ran into its limits. `std/crypto/argon2.zig` went from 0.04 to 0.42 s with all facts, and to 0.09 s with the near ones.
+
+Values that break a claim about a product must also satisfy the facts about its factors. They did not always before this change, which task 1.3 found: a note could say `z = 0` where the code tested `z < 0`.
 
 ### D3. After a failure, ask whether the path is possible at all
 
@@ -60,4 +64,4 @@ The prototype adds these facts at every field write, and that is too slow: a fil
 
 ## Provisional names
 
-The change `fix-false-alarms`; in the code `product`, `multiply`, `monomial`, `products`, `nonlinear`, `contradictory`, `consistent` and the limits `max_monomials`, `max_products` and `product_rounds`.
+The change `fix-false-alarms`; in the code `product`, `multiply`, `monomial`, `products`, `settleProducts`, `multiplied`, `boundsOn`, `worth`, `monomials`, `contradictory`, `consistent`, `placeValue`, `fieldSize`, `size`, the limits `max_monomials`, `max_products` and `product_rounds`, and the test `random_products`.

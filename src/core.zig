@@ -251,6 +251,9 @@ pub const Core = struct {
     /// Provisional names.
     numbered: std.AutoHashMapUnmanaged(*const anyopaque, u32) = .empty,
     like: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    /// The number of the product of the two values with these numbers, the
+    /// lower first. Provisional name.
+    monomials: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
     /// The first value of each number.
     atoms: std.ArrayList(*const anyopaque) = .empty,
     /// What each number's value has in common with those that differ from it

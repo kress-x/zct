@@ -144,7 +144,7 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
         };
         if (near) |outcome| if (outcome == .refuted) return .proven;
         try graph.connect(&parts);
-        const values = switch (try p.settleProducts(&graph, &parts, limits)) {
+        const values = switch (try p.settleProducts(&graph, &parts, 1, limits)) {
             .refuted => return .proven,
             .open => |open| open.values,
         };
@@ -166,7 +166,7 @@ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, 
     const tried = try p.arena.alloc(bool, facts.len);
     @memset(tried, false);
     while (true) {
-        if (p.settleProducts(&graph, &parts, limits)) |outcome| {
+        if (p.settleProducts(&graph, &parts, parts.items.len, limits)) |outcome| {
             if (outcome == .refuted) return .proven;
         } else |err| switch (err) {
             error.GaveUp => gave_up = true,
@@ -239,8 +239,9 @@ pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value,
     // The denial comes first, and the facts connected to it follow.
     var parts: std.ArrayList(Formula) = .empty;
     for (floor..facts.len) |i| if (!claims[i]) try graph.take(i, &parts);
+    const own = parts.items.len;
     try graph.connect(&parts);
-    const values = if (p.settleProducts(&graph, &parts, limits)) |outcome| switch (outcome) {
+    const values = if (p.settleProducts(&graph, &parts, own, limits)) |outcome| switch (outcome) {
         .refuted => null,
         .open => |open| open.values,
     } else |err| switch (err) {
@@ -368,14 +369,20 @@ const Outcome = union(enum) {
     open: struct { values: ?[]const Assignment = null, model: ?Model = null },
 };
 
-/// A value for each atom with a column, while the graph that gave them out
-/// has marked no more. Provisional name.
+/// A value for each atom that had a column when it was found, as long as
+/// the graph keeps the columns it gave out. Provisional name.
 const Model = struct {
     column: []const ?u32,
     values: []const Number,
 
+    fn get(m: Model, atom: u32) ?Number {
+        const column = if (atom < m.column.len) m.column[atom] orelse return null else return null;
+        return if (column < m.values.len) m.values[column] else null;
+    }
+
+    /// 0 for an atom that nothing says anything about.
     fn of(m: Model, atom: u32) Number {
-        return if (atom < m.column.len) m.values[m.column[atom] orelse return 0] else 0;
+        return m.get(atom) orelse 0;
     }
 };
 
@@ -422,8 +429,11 @@ const Step = struct { rows: []const Row, column: usize };
 const max_monomials = 16;
 /// How often to multiply facts when a goal about a product stays open, and
 /// the most products of two facts to add each time. Provisional names.
-const product_rounds = 4;
+const product_rounds = 2;
 const max_products = 24;
+
+/// In `Core.linear`, for a product that is an atom itself.
+const no_form: Linear = .{};
 
 const Prover = struct {
     c: *Core,
@@ -566,7 +576,7 @@ const Prover = struct {
             .add, .sub, .mul, .len => {},
             else => return null,
         }
-        if (p.c.linear.get(v)) |f| return @ptrCast(@alignCast(f));
+        if (p.c.linear.get(v)) |f| return if (f == @as(*const anyopaque, &no_form)) null else @ptrCast(@alignCast(f));
         var kept: Prover = .{ .c = p.c, .arena = p.c.arena, .depth = p.depth };
         var sum: Linear = .{};
         if (builtinArgs(v, .add, 2)) |a| {
@@ -578,7 +588,10 @@ const Prover = struct {
         } else if (scaled(v)) |a| {
             try kept.linear(&sum, a.of, a.by);
         } else if (builtinArgs(v, .mul, 2)) |a| {
-            if (!try kept.product(&sum, a[0], a[1])) return null;
+            if (!try kept.product(&sum, a[0], a[1])) {
+                try p.c.linear.put(p.c.arena, v, &no_form);
+                return null;
+            }
         } else if (builtinArgs(v, .len, 2)) |a| {
             const s = slicing(a[1]) orelse return null;
             try kept.linear(&sum, s[3], 1);
@@ -618,8 +631,12 @@ const Prover = struct {
     /// The atom that is the product of the atoms `a` and `b`. Provisional
     /// name.
     fn monomial(p: *Prover, a: u32, b: u32) Error!u32 {
+        const factors = [2]u32{ @min(a, b), @max(a, b) };
+        if (p.c.monomials.get(factors)) |n| return n;
         const times = try normalize.eval(p.c, null, try p.c.builtin(.mul));
-        return p.number(try normalize.apply(p.c, try normalize.apply(p.c, times, p.value(@min(a, b))), p.value(@max(a, b))));
+        const n = try p.number(try normalize.apply(p.c, try normalize.apply(p.c, times, p.value(factors[0])), p.value(factors[1])));
+        try p.c.monomials.put(p.c.arena, factors, n);
+        return n;
     }
 
     /// `sameSums`.
@@ -715,15 +732,21 @@ const Prover = struct {
             .open => |values| values orelse return .{ .open = .{} },
         };
         const model: Model = .{ .column = column, .values = values };
+        return .{ .open = .{ .values = try p.counterexample(parts, model), .model = model } };
+    }
+
+    /// The values of the atoms that `parts` read, if `parts` hold on them,
+    /// each product computed from its factors.
+    fn counterexample(p: *Prover, parts: []const Formula, model: Model) Allocator.Error!?[]const Assignment {
         var e: Evaluation = .{ .p = p, .model = model };
         const holds = e.holds(.{ .all = parts }) catch |err| switch (err) {
             error.GaveUp => false,
-            else => |other| return other,
+            error.OutOfMemory => return error.OutOfMemory,
         };
-        if (!holds) return .{ .open = .{ .model = model } };
+        if (!holds) return null;
         const out = try p.c.arena.alloc(Assignment, e.read.items.len);
         for (e.read.items, out) |a, *o| o.* = .{ .atom = p.value(a), .value = model.of(a) };
-        return .{ .open = .{ .values = out, .model = model } };
+        return out;
     }
 
     /// `decide` on the facts related to the goal so far, which are `parts`,
@@ -745,39 +768,61 @@ const Prover = struct {
         return if (outcome == .refuted) .refuted else .{ .open = .{} };
     }
 
-    /// `settle`, and when that leaves a goal about a product open, `settle`
-    /// again with the facts about its factors, which its values must satisfy
-    /// too, and with products of those facts: two values of at least 0 have a product of at
-    /// least 0, so `x < w` and `y < h` give `y * w + x < h * w` (design D2
-    /// of fix-false-alarms). Provisional name.
-    fn settleProducts(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), limits: Limits) Error!Outcome {
+    /// `settle`, and when that leaves a goal about a product open, another
+    /// try with the products of facts about its factors: two values of at
+    /// least 0 have a product of at least 0, so `x < w` and `y < h` give
+    /// `y * w + x < h * w` (design D2 of fix-false-alarms). The goal is the
+    /// first `own` of `parts`. This takes the facts about the factors too,
+    /// and the values of a counterexample satisfy all facts taken.
+    /// Provisional name.
+    fn settleProducts(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), own: usize, limits: Limits) Error!Outcome {
         const first = try p.settle(graph, parts, limits);
         if (first == .refuted) return first;
         for (graph.related.items) |a| {
             if (builtinArgs(p.value(a), .mul, 2) != null) break;
         } else return first;
-        return p.multiplied(graph, parts, first, limits) catch |err| switch (err) {
+        try graph.connectOperands(parts);
+        if (first.open.values != null) if (try p.counterexample(parts.items, first.open.model.?)) |values| return .{ .open = .{ .values = values } };
+
+        // The products prove a goal from the facts about its own atoms and
+        // factors, or seldom at all: others make the search slow.
+        const taken = try p.arena.dupe(bool, graph.taken);
+        defer {
+            graph.unmark();
+            @memcpy(graph.taken, taken);
+        }
+        graph.unmark();
+        @memset(graph.taken, false);
+        const outcome = p.multiplied(graph, parts.items[0..own], limits) catch |err| switch (err) {
             // The goal is as open as without the products.
-            error.GaveUp => .{ .open = .{} },
-            error.OutOfMemory => error.OutOfMemory,
+            error.GaveUp => return .{ .open = .{} },
+            error.OutOfMemory => return error.OutOfMemory,
         };
+        if (outcome == .refuted) return .refuted;
+        const model = outcome.open.model orelse return .{ .open = .{} };
+        if (try p.congruence(graph, model) != null) return .{ .open = .{} };
+        return .{ .open = .{ .values = try p.counterexample(parts.items, model) } };
     }
 
-    fn multiplied(p: *Prover, graph: *Graph, parts: *std.ArrayList(Formula), first: Outcome, limits: Limits) Error!Outcome {
-        var outcome = first;
-        var known = graph.related.items.len;
-        try graph.connectOperands(parts);
+    /// Whether `goal`, the facts that mention its atoms or their factors,
+    /// and products of those facts have no solution.
+    fn multiplied(p: *Prover, graph: *Graph, goal: []const Formula, limits: Limits) Error!Outcome {
+        var parts: std.ArrayList(Formula) = .empty;
+        try parts.appendSlice(p.arena, goal);
+        for (goal) |f| try graph.mark(f);
+        try graph.follow(&parts, graph.related.items.len);
+        try graph.markOperands();
+        try graph.follow(&parts, graph.related.items.len);
+        const few: Limits = .{ .constraints = @min(limits.constraints, 96), .cases = @min(limits.cases, 16) };
         for (0..product_rounds) |_| {
-            if (graph.related.items.len > known) outcome = try p.settle(graph, parts, limits);
-            if (outcome == .refuted or outcome.open.values != null) return outcome;
+            const outcome = try p.decide(parts.items, graph.related.items, few);
+            if (outcome == .refuted) return outcome;
             const more = try p.products(graph, parts.items, outcome.open.model orelse return outcome);
             if (more.len == 0) return outcome;
-            known = 0;
             for (more) |f| try graph.mark(f);
             try parts.appendSlice(p.arena, more);
-            try graph.connectOperands(parts);
         }
-        return p.settle(graph, parts, limits);
+        return p.decide(parts.items, graph.related.items, few);
     }
 
     /// Products of two of the constraints in `parts` about the factors of
@@ -811,10 +856,9 @@ const Prover = struct {
     /// The value of `atom` in `model`: for a product that it has no value
     /// for, the product of its factors' values.
     fn worth(p: *Prover, model: Model, atom: u32) Error!Number {
-        if (atom >= model.column.len or model.column[atom] == null) if (builtinArgs(p.value(atom), .mul, 2)) |a| {
-            return mul(model.of(try p.number(a[0])), model.of(try p.number(a[1])));
-        };
-        return model.of(atom);
+        if (model.get(atom)) |v| return v;
+        const a = builtinArgs(p.value(atom), .mul, 2) orelse return 0;
+        return mul(model.of(try p.number(a[0])), model.of(try p.number(a[1])));
     }
 
     /// Adds to `out` what each constraint in `f` that must hold says is at
