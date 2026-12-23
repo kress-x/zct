@@ -1,0 +1,962 @@
+diff -ru -x .zig-cache -x zig-out base/src/arith.zig p21/src/arith.zig
+--- base/src/arith.zig	2026-12-23 02:15:04
++++ p21/src/arith.zig	2026-12-23 03:19:25
+@@ -94,12 +94,16 @@
+ pub fn prove(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value, limits: Limits) Error!Verdict {
+     const outer = timing.enter(.arith);
+     defer timing.leave(outer);
+-    var arena: std.heap.ArenaAllocator = .init(gpa);
+-    defer arena.deinit();
++    var own: std.heap.ArenaAllocator = .init(gpa);
++    const arena = c.scratch orelse &own;
++    defer if (c.scratch == null) own.deinit() else {
++        _ = arena.reset(.{ .retain_with_limit = 8 << 20 });
++    };
+     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+ 
+     const negated = try p.formula(goal, false);
+     var graph = try p.connections(facts);
++    defer graph.unmark();
+ 
+     // The negated goal comes first, and the facts connected to it follow.
+     var parts: std.ArrayList(Formula) = .empty;
+@@ -143,7 +147,7 @@
+             else => |other| return other,
+         }
+         for (tried, graph.taken) |*t, taken| t.* = t.* or taken;
+-        while (seed < facts.len and tried[seed]) seed += 1;
++        while (seed < facts.len and (tried[seed] or vacuous(graph.facts[seed].formula))) seed += 1;
+         if (seed == facts.len) break;
+         graph.unmark();
+         @memset(graph.taken, false);
+@@ -164,8 +168,11 @@
+ pub fn relatedFacts(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, goal: *const Value) Allocator.Error![]const *const Value {
+     const outer = timing.enter(.arith);
+     defer timing.leave(outer);
+-    var arena: std.heap.ArenaAllocator = .init(gpa);
+-    defer arena.deinit();
++    var own: std.heap.ArenaAllocator = .init(gpa);
++    const arena = c.scratch orelse &own;
++    defer if (c.scratch == null) own.deinit() else {
++        _ = arena.reset(.{ .retain_with_limit = 8 << 20 });
++    };
+     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+     const all = facts;
+     const negated = p.formula(goal, false) catch |err| switch (err) {
+@@ -176,6 +183,7 @@
+         error.GaveUp => return all,
+         error.OutOfMemory => return error.OutOfMemory,
+     };
++    defer graph.unmark();
+     try graph.mark(negated);
+     if (graph.related.items.len == 0) return all;
+     try graph.markOperands();
+@@ -197,13 +205,17 @@
+ pub fn denial(c: *Core, gpa: Allocator, depth: u32, facts: []const *const Value, claims: []const bool, floor: u32, limits: Limits) Allocator.Error!Unproven {
+     const outer = timing.enter(.arith);
+     defer timing.leave(outer);
+-    var arena: std.heap.ArenaAllocator = .init(gpa);
+-    defer arena.deinit();
++    var own: std.heap.ArenaAllocator = .init(gpa);
++    const arena = c.scratch orelse &own;
++    defer if (c.scratch == null) own.deinit() else {
++        _ = arena.reset(.{ .retain_with_limit = 8 << 20 });
++    };
+     var p: Prover = .{ .c = c, .arena = arena.allocator(), .depth = depth };
+     var graph = p.connections(facts) catch |err| switch (err) {
+         error.GaveUp => return .{ .facts = facts[0..floor], .values = null },
+         error.OutOfMemory => return error.OutOfMemory,
+     };
++    defer graph.unmark();
+ 
+     // The denial comes first, and the facts connected to it follow.
+     var parts: std.ArrayList(Formula) = .empty;
+@@ -235,7 +247,6 @@
+     /// The atoms related to the goal, in the order they were met, and
+     /// whether each atom is one.
+     related: std.ArrayList(u32) = .empty,
+-    marked: std.ArrayList(bool),
+     /// How many of `related` have had their facts taken.
+     followed: usize = 0,
+     /// For each atom that had a number when the facts were read, the last
+@@ -246,9 +257,10 @@
+     const Link = struct { fact: u32, next: ?u32 };
+ 
+     fn markAtom(g: *Graph, atom: u32) Allocator.Error!void {
+-        if (g.marked.items.len <= atom) try g.marked.appendNTimes(g.p.arena, false, g.p.c.atoms.items.len - g.marked.items.len);
+-        if (g.marked.items[atom]) return;
+-        g.marked.items[atom] = true;
++        const columns = &g.p.c.columns;
++        if (columns.items.len <= atom) try columns.appendNTimes(g.p.c.arena, null, g.p.c.atoms.items.len - columns.items.len);
++        if (columns.items[atom] != null) return;
++        columns.items[atom] = @intCast(g.related.items.len);
+         try g.related.append(g.p.arena, atom);
+     }
+ 
+@@ -278,7 +290,7 @@
+     }
+ 
+     fn unmark(g: *Graph) void {
+-        for (g.related.items) |atom| g.marked.items[atom] = false;
++        for (g.related.items) |atom| g.p.c.columns.items[atom] = null;
+         g.related.clearRetainingCapacity();
+         g.followed = 0;
+     }
+@@ -326,7 +338,9 @@
+     values: []const Number,
+ 
+     fn of(m: Model, atom: u32) Number {
+-        return if (atom < m.column.len) m.values[m.column[atom] orelse return 0] else 0;
++        if (atom >= m.column.len) return 0;
++        const i = m.column[atom] orelse return 0;
++        return if (i < m.values.len) m.values[i] else 0;
+     }
+ };
+ 
+@@ -405,7 +419,7 @@
+         }
+         const taken = try p.arena.alloc(bool, types.len);
+         @memset(taken, false);
+-        return .{ .p = p, .facts = facts, .taken = taken, .marked = .empty, .heads = heads, .links = links };
++        return .{ .p = p, .facts = facts, .taken = taken, .heads = heads, .links = links };
+     }
+ 
+     /// What type `ty` says, or its negation when `positive` is false.
+@@ -424,7 +438,7 @@
+             .sum_type => |entries| return junction(try p.formulas(entries, positive), !positive),
+             .record_type => |entries| return junction(try p.formulas(entries, positive), positive),
+             .pi => |f| {
+-                const codomain = try normalize.instantiate(p.c, f.codomain, try normalize.variable(p.c, p.depth));
++                const codomain = try normalize.instantiate(p.c, normalize.codomainOf(p.c, ty), try normalize.variable(p.c, p.depth));
+                 if (codomain.* == .sum_type and codomain.sum_type.len == 0) return p.formula(f.domain, !positive);
+             },
+             else => {},
+@@ -450,7 +464,7 @@
+     /// Adds `k` times the `Int` value `v` to `sum`.
+     fn linear(p: *Prover, sum: *Linear, v: *const Value, k: Number) Error!void {
+         if (v.* == .int) {
+-            sum.constant = try add(sum.constant, try mul(k, v.int));
++            sum.constant = try add(sum.constant, try mul(k, v.int.*));
+             return;
+         }
+         if (try p.form(v)) |f| {
+@@ -512,7 +526,7 @@
+         const x = builtinArgs(a, .at, 6) orelse return null;
+         const y = builtinArgs(b, .at, 6) orelse return null;
+         if (slicing(x[1]) == null and slicing(y[1]) == null) return null;
+-        if (!try check.convertible(p.c, p.depth, x[2], y[2])) return false;
++        if (!try p.equal(x[2], y[2])) return false;
+         return try p.sameSpan(x[1], y[1], .{ x[3], y[3] });
+     }
+ 
+@@ -590,9 +604,9 @@
+     fn decide(p: *Prover, parts: []const Formula, related: []const u32, limits: Limits) Error!Outcome {
+         // Constraints hold one column per related atom.
+         const columns: u32 = @intCast(related.len);
+-        const column = try p.arena.alloc(?u32, p.c.atoms.items.len);
+-        @memset(column, null);
+-        for (related, 0..) |atom, i| column[atom] = @intCast(i);
++        const missing = p.c.atoms.items.len - p.c.columns.items.len;
++        if (missing > 0) try p.c.columns.appendNTimes(p.c.arena, null, missing);
++        const column = p.c.columns.items;
+         var search: Search = .{ .p = p, .column = column, .columns = columns, .limits = limits };
+         var case: Case = .{};
+         if (!try search.include(&case, .{ .all = parts })) return .refuted;
+@@ -638,7 +652,7 @@
+         for ([_]bool{ true, false }) |both| for (graph.related.items) |a| {
+             const like = p.c.alike.get(p.c.forms.items[a] orelse continue).?;
+             for (like.items) |b| {
+-                const near = b < graph.marked.items.len and graph.marked.items[b];
++                const near = b < p.c.columns.items.len and p.c.columns.items[b] != null;
+                 if (near != both or near and (b >= a or model.of(a) == model.of(b))) continue;
+                 // Only a fact not taken yet tells more about `a`.
+                 if (!near and (b >= graph.heads.len or graph.heads[b] == null)) continue;
+@@ -677,7 +691,7 @@
+     fn differ(p: *Prover, a: *const Value, b: *const Value, differences: *std.ArrayList(Linear), top: bool) Error!bool {
+         if (!top) {
+             if (try p.isInt(a) or try p.isInt(b)) return p.difference(differences, .{}, a, .{}, b);
+-            if (try check.convertible(p.c, p.depth, a, b)) return true;
++            if (try p.equal(a, b)) return true;
+         }
+         if (a.* == .record and b.* == .record) return p.entriesDiffer(a.record, b.record, differences);
+         if (a.* == .inject and b.* == .inject) return std.mem.eql(u8, a.inject.name, b.inject.name) and try p.differ(a.inject.payload, b.inject.payload, differences, false);
+@@ -685,20 +699,24 @@
+         if (builtinArgs(a, .at, 6)) |x| if (builtinArgs(b, .at, 6)) |y| {
+             const v: Span = try .of(p, x[1]);
+             const w: Span = try .of(p, y[1]);
+-            return try p.differ(v.base, w.base, differences, false) and try check.convertible(p.c, p.depth, x[2], y[2]) and
++            return try p.differ(v.base, w.base, differences, false) and try p.equal(x[2], y[2]) and
+                 try p.difference(differences, v.start, x[3], w.start, y[3]);
+         };
+         // Two versions of memory are never compared: nothing tells that they
+         // are the same.
+         if (builtinArgs(a, .load, 3)) |x| if (builtinArgs(b, .load, 3)) |y| {
+-            return try check.convertible(p.c, p.depth, x[2], y[2]) and try p.differ(x[1], y[1], differences, false);
++            return try p.equal(x[2], y[2]) and try p.differ(x[1], y[1], differences, false);
+         };
+         var skipped: usize = 0;
++        var implied: usize = 0;
++        const known = differences.items.len;
+         switch (a.neutral.head) {
+             .level => |l| if (b.neutral.head != .level or b.neutral.head.level != l) return false,
+             .builtin => |x| {
+                 if (b.neutral.head != .builtin or check.untagged(b.neutral.head.builtin) != check.untagged(x)) return false;
+                 skipped = check.proofs(x).count;
++                const i = check.implied(x);
++                if (i.count > 0 and check.spineLength(a.neutral.spine) == i.of and check.spineLength(b.neutral.spine) == i.of) implied = i.count;
+             },
+             .field => |f| {
+                 if (b.neutral.head != .field or !std.mem.eql(u8, f.name, b.neutral.head.field.name)) return false;
+@@ -712,11 +730,19 @@
+             x = x.?.next;
+             y = y.?.next;
+         }) {
++            if (implied > 0 and differences.items.len == known and check.spineLength(x) == implied) return true;
+             if (skipped > 0) skipped -= 1 else if (!try p.differ(x.?.value, y.?.value, differences, false)) return false;
+         }
+         return x == null and y == null;
+     }
+ 
++    /// Whether `a` and `b` are convertible, by their shapes when those tell.
++    fn equal(p: *Prover, a: *const Value, b: *const Value) Allocator.Error!bool {
++        if (a == b) return true;
++        if (try shape(p.c, a) != try shape(p.c, b)) return false;
++        return check.convertible(p.c, p.depth, a, b);
++    }
++
+     fn entriesDiffer(p: *Prover, a: []const normalize.Entry, b: []const normalize.Entry, differences: *std.ArrayList(Linear)) Error!bool {
+         if (a.len != b.len) return false;
+         for (a, b) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !try p.differ(x.value, y.value, differences, false)) return false;
+@@ -920,7 +946,7 @@
+     }
+ 
+     fn term(e: *Evaluation, v: *const Value) Error!Number {
+-        if (v.* == .int) return v.int;
++        if (v.* == .int) return v.int.*;
+         if (builtinArgs(v, .add, 2)) |a| return add(try e.term(a[0]), try e.term(a[1]));
+         if (builtinArgs(v, .sub, 2)) |a| return sub(try e.term(a[0]), try e.term(a[1]));
+         if (builtinArgs(v, .mul, 2)) |a| return mul(try e.term(a[0]), try e.term(a[1]));
+@@ -1009,8 +1035,8 @@
+ /// The factors of `v`, if it is a product by a number.
+ fn scaled(v: *const Value) ?struct { by: Number, of: *const Value } {
+     const a = builtinArgs(v, .mul, 2) orelse return null;
+-    if (a[0].* == .int) return .{ .by = a[0].int, .of = a[1] };
+-    if (a[1].* == .int) return .{ .by = a[1].int, .of = a[0] };
++    if (a[0].* == .int) return .{ .by = a[0].int.*, .of = a[1] };
++    if (a[1].* == .int) return .{ .by = a[1].int.*, .of = a[0] };
+     return null;
+ }
+ 
+@@ -1025,7 +1051,7 @@
+ /// to write it has the same.
+ fn shape(c: *Core, v: *const Value) Allocator.Error!u64 {
+     switch (v.*) {
+-        .int => |n| return literalShape(n),
++        .int => |n| return literalShape(n.*),
+         .neutral, .inject, .record => {},
+         // A definition and what it stands for are convertible, and only
+         // types have names.
+@@ -1156,6 +1182,19 @@
+     return out;
+ }
+ 
++/// Whether `f` holds whatever its atoms are, so that it says nothing.
++fn vacuous(f: Formula) bool {
++    return switch (f) {
++        .leaf => false,
++        .all => |parts| for (parts) |part| {
++            if (!vacuous(part)) break false;
++        } else true,
++        .any => |parts| for (parts) |part| {
++            if (vacuous(part)) break true;
++        } else false,
++    };
++}
++
+ /// Adds to `atoms` those that `f` mentions, each once.
+ fn mentioned(arena: Allocator, atoms: *std.ArrayList(u32), f: Formula) Allocator.Error!void {
+     switch (f) {
+@@ -1172,7 +1211,12 @@
+ /// solution.
+ fn keep(arena: Allocator, rows: *std.ArrayList(Row), row: Row) Error!bool {
+     var g: u256 = 0;
+-    for (row.coefs) |x| g = gcd(g, @abs(x));
++    for (row.coefs) |x| {
++        if (x == 0) continue;
++        g = gcd(g, @abs(x));
++        // Nothing divides more than 1 does.
++        if (g == 1) break;
++    }
+     if (g == 0) return row.bound >= 0;
+     var kept = row;
+     if (g > 1) {
+@@ -1203,6 +1247,17 @@
+ }
+ 
+ fn gcd(a: u256, b: u256) u256 {
++    if (a == 1 or b == 1) return 1;
++    if (std.math.cast(u64, a)) |small_a| if (std.math.cast(u64, b)) |small_b| {
++        var x = small_a;
++        var y = small_b;
++        while (y != 0) {
++            const r = x % y;
++            x = y;
++            y = r;
++        }
++        return x;
++    };
+     var x = a;
+     var y = b;
+     while (y != 0) {
+@@ -1222,5 +1277,9 @@
+ }
+ 
+ fn mul(a: Number, b: Number) error{GaveUp}!Number {
++    // Most factors are 0, 1 or small, and 256 bits take many instructions.
++    if (a == 1) return b;
++    if (b == 1) return a;
++    if (std.math.cast(i64, a)) |x| if (std.math.cast(i64, b)) |y| return @as(i128, x) * y;
+     return std.math.mul(Number, a, b) catch error.GaveUp;
+ }
+diff -ru -x .zig-cache -x zig-out base/src/check.zig p21/src/check.zig
+--- base/src/check.zig	2026-12-23 02:15:04
++++ p21/src/check.zig	2026-12-23 02:49:41
+@@ -203,7 +203,7 @@
+     defer timing.leave(outer);
+     switch (c.get(t)) {
+         .sort => |s| return switch (s) {
+-            .type0 => make(c, .{ .sort = .type1 }),
++            .type0 => normalize.sortValue(.type1),
+             .type1 => error.Type1HasNoType,
+         },
+         .variable => |i| {
+@@ -221,14 +221,14 @@
+             const inner = try ctx.assume(c, try eval(c, ctx.env, n.domain));
+             const codomain_sort = try sortOf(c, inner, n.codomain);
+             const larger: core.Sort = if (domain_sort == .type1 or codomain_sort == .type1) .type1 else .type0;
+-            return make(c, .{ .sort = larger });
++            return normalize.sortValue(larger);
+         },
+         .app => |n| {
+             const func_ty = try infer(c, ctx, n.func);
+             if (func_ty.* != .pi) return error.NotAFunction;
+             const pi = func_ty.pi;
+-            try check(c, ctx.scaled(pi.multiplicity), n.arg, pi.domain);
+-            return instantiate(c, pi.codomain, try eval(c, ctx.env, n.arg));
++            try check(c, ctx.scaled(c.get(pi.term).pi.multiplicity), n.arg, pi.domain);
++            return instantiate(c, normalize.codomainOf(c, func_ty), try eval(c, ctx.env, n.arg));
+         },
+         .let => |n| {
+             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
+@@ -257,8 +257,8 @@
+             try check(c, try ctx.scaled(.many).assume(c, ty), n.body, ty);
+             return ty;
+         },
+-        .int => return make(c, .{ .neutral = .{ .head = .{ .builtin = .Int }, .spine = null } }),
+-        .named => return make(c, .{ .sort = .type0 }),
++        .int => return normalize.constant(c, .Int),
++        .named => return normalize.sortValue(.type0),
+         .builtin => |b| return eval(c, null, try builtinType(c, b)),
+         // A record or sum type lives in the largest sort of its members.
+         .record_type, .sum_type => |fields| {
+@@ -266,7 +266,7 @@
+             for (fields) |f| {
+                 if (try sortOf(c, ctx, f.term) == .type1) larger = .type1;
+             }
+-            return make(c, .{ .sort = larger });
++            return normalize.sortValue(larger);
+         },
+         .field => |n| {
+             const ty = try expose(c, try infer(c, ctx.scaled(.many), n.record));
+@@ -401,9 +401,9 @@
+             if (ty.* != .pi) return error.TypeMismatch;
+             const pi = ty.pi;
+             const inner = try ctx.assume(c, pi.domain);
+-            const codomain = try instantiate(c, pi.codomain, try variable(c, ctx.depth));
++            const codomain = try instantiate(c, normalize.codomainOf(c, ty), try variable(c, ctx.depth));
+             try check(c, inner, n.body, codomain);
+-            return release(c, ctx, pi.multiplicity);
++            return release(c, ctx, c.get(pi.term).pi.multiplicity);
+         },
+         .let => |n| {
+             const value_ty = try infer(c, ctx.scaled(n.multiplicity), n.value);
+@@ -494,17 +494,17 @@
+             return definition.* != .named and try convertible(c, depth, definition, b);
+         },
+         .sort => |s| return b.* == .sort and b.sort == s,
+-        .int => |n| return if (b.* == .int) b.int == n else try arith.sameSums(c, depth, a, b) orelse false,
++        .int => |n| return if (b.* == .int) b.int.* == n.* else try arith.sameSums(c, depth, a, b) orelse false,
+         .pi => |p| {
+-            if (b.* != .pi or b.pi.multiplicity != p.multiplicity) return false;
++            if (b.* != .pi or c.get(b.pi.term).pi.multiplicity != c.get(p.term).pi.multiplicity) return false;
+             if (!try convertible(c, depth, p.domain, b.pi.domain)) return false;
+             const v = try variable(c, depth);
+-            return convertible(c, depth + 1, try instantiate(c, p.codomain, v), try instantiate(c, b.pi.codomain, v));
++            return convertible(c, depth + 1, try instantiate(c, normalize.codomainOf(c, a), v), try instantiate(c, normalize.codomainOf(c, b), v));
+         },
+         .lambda => |l| {
+             if (b.* != .lambda) return false;
+             const v = try variable(c, depth);
+-            return convertible(c, depth + 1, try instantiate(c, l.body, v), try instantiate(c, b.lambda.body, v));
++            return convertible(c, depth + 1, try instantiate(c, normalize.bodyOf(c, l), v), try instantiate(c, normalize.bodyOf(c, b.lambda), v));
+         },
+         // The checker rejects recursive definitions for now, so these only
+         // match the very same closure.
+@@ -520,11 +520,11 @@
+             const same_head = switch (n.head) {
+                 .level => |l| b.neutral.head == .level and b.neutral.head.level == l,
+                 .hole => |h| b.neutral.head == .hole and b.neutral.head.hole == h,
+-                .rec => |r| b.neutral.head == .rec and sameClosure(r, b.neutral.head.rec),
++                .rec => |r| b.neutral.head == .rec and sameClosure(r.*, b.neutral.head.rec.*),
+                 .builtin => |x| b.neutral.head == .builtin and untagged(b.neutral.head.builtin) == untagged(x),
+                 .field => |f| b.neutral.head == .field and std.mem.eql(u8, f.name, b.neutral.head.field.name) and
+                     try convertible(c, depth, f.record, b.neutral.head.field.record),
+-                .match => |m| b.neutral.head == .match and try sameMatch(c, depth, m, b.neutral.head.match),
++                .match => |m| b.neutral.head == .match and try sameMatch(c, depth, m.*, b.neutral.head.match.*),
+             };
+             if (!same_head) return false;
+             var x = n.spine;
+@@ -539,15 +539,37 @@
+                     y = y.?.next;
+                 };
+             }
++            var left: usize = std.math.maxInt(usize);
++            if (n.head == .builtin) {
++                const i = implied(n.head.builtin);
++                if (i.count > 0 and spineLength(n.spine) == i.of and spineLength(b.neutral.spine) == i.of) left = i.of - proofs(n.head.builtin).count - i.count;
++            }
+             while (x != null and y != null) : ({
+                 x = x.?.next;
+                 y = y.?.next;
+             }) {
++                if (left == 0) return true;
++                left -= 1;
+                 if (!try convertible(c, depth, x.?.value, y.?.value)) return false;
+             }
+             return x == null and y == null;
+         },
+     }
++}
++
++/// How many of the first arguments of the built-in `b` follow from the type
++/// of a later one, so that calls with the same later arguments have the same
++/// first ones, and how many arguments it takes in all. Provisional name.
++pub fn implied(b: core.Builtin) struct { count: usize, of: usize } {
++    return switch (b) {
++        .len => .{ .count = 1, .of = 2 },
++        .fst, .snd, .value, .proof => .{ .count = 2, .of = 3 },
++        .load => .{ .count = 1, .of = 3 },
++        .at => .{ .count = 1, .of = 6 },
++        .slice => .{ .count = 1, .of = 7 },
++        .atArray => .{ .count = 2, .of = 6 },
++        else => .{ .count = 0, .of = 0 },
++    };
+ }
+ 
+ /// How many of the arguments of the built-in `b` are proofs, which come
+diff -ru -x .zig-cache -x zig-out base/src/core.zig p21/src/core.zig
+--- base/src/core.zig	2026-12-23 02:15:04
++++ p21/src/core.zig	2026-12-23 02:43:13
+@@ -191,6 +191,15 @@
+     match: struct { multiplicity: Multiplicity, scrutinee: Term, motive_name: []const u8, motive: Term, branches: []const Branch },
+ };
+ 
++const Leaves = struct {
++    sorts: [2]?Term = @splat(null),
++    builtins: std.EnumArray(Builtin, ?Term) = .initFill(null),
++    variables: [4096]?Term = @splat(null),
++    ints: [257]?Term = @splat(null),
++};
++
++pub const Evaluated = struct { env: ?*const anyopaque = null, value: ?*const anyopaque = null };
++
+ pub const Core = struct {
+     /// Allocates the nodes; names are kept as given, not copied.
+     arena: Allocator,
+@@ -231,6 +240,23 @@
+     /// Only for `zig build compare`.
+     recorded: recording.Known = if (recording.enabled) .empty else {},
+ 
++    /// The column of each atom while a case is decided, null outside.
++    columns: std.ArrayList(?u32) = .empty,
++    /// The last value that each term evaluated to, and in which environment.
++    evaluated: std.ArrayList(Evaluated) = .empty,
++    /// The one value of each built-in, and of the variable at each level.
++    constants: std.EnumArray(Builtin, ?*const anyopaque) = .initFill(null),
++    levels: std.ArrayList(*const anyopaque) = .empty,
++    /// The one term of each leaf that is met often.
++    leaves: Leaves = .{},
++    /// Whether two values that the arithmetic procedure compared are the same.
++    compared: std.AutoHashMapUnmanaged([2]*const anyopaque, bool) = .empty,
++    /// Allocates the arrays with an entry for each term, which outgrow
++    /// their place again and again; the arena if null.
++    lists: ?Allocator = null,
++    /// What the arithmetic procedure allocates until it returns.
++    scratch: ?*std.heap.ArenaAllocator = null,
++
+     pub fn init(arena: Allocator) Core {
+         return .{ .arena = arena };
+     }
+@@ -240,8 +266,19 @@
+     }
+ 
+     pub fn add(c: *Core, node: Node) Allocator.Error!Term {
++        const again: ?*?Term = switch (node) {
++            .sort => |s| &c.leaves.sorts[@backingInt(s)],
++            .builtin => |b| c.leaves.builtins.getPtr(b),
++            .variable => |i| if (i < c.leaves.variables.len) &c.leaves.variables[i] else null,
++            .int => |n| if (n >= 0 and n < c.leaves.ints.len) &c.leaves.ints[@intCast(n)] else null,
++            else => null,
++        };
++        if (again) |a| if (a.*) |t| return t;
++        defer if (again) |a| {
++            a.* = @fromBackingInt(@intCast(c.nodes.items.len - 1));
++        };
+         const t: Term = @fromBackingInt(@intCast(c.nodes.items.len));
+-        try c.nodes.append(c.arena, node);
++        try c.nodes.append(c.lists orelse c.arena, node);
+         return t;
+     }
+ 
+diff -ru -x .zig-cache -x zig-out base/src/explain.zig p21/src/explain.zig
+--- base/src/explain.zig	2026-12-23 02:15:04
++++ p21/src/explain.zig	2026-12-23 02:36:42
+@@ -150,7 +150,7 @@
+             .record_type => |entries| return p.junction(entries, positive, positive),
+             .sum_type => |entries| return p.junction(entries, positive, !positive),
+             .pi => |f| {
+-                const codomain = try normalize.instantiate(p.c, f.codomain, try normalize.variable(p.c, p.depth));
++                const codomain = try normalize.instantiate(p.c, normalize.codomainOf(p.c, ty), try normalize.variable(p.c, p.depth));
+                 if (codomain.* == .sum_type and codomain.sum_type.len == 0) return p.prop(f.domain, !positive);
+             },
+             else => {},
+@@ -219,7 +219,7 @@
+     /// `a o b`, with a literal on the right, or whether it holds if both
+     /// are literals.
+     fn compare(p: *Printer, a: *const Value, o: Operator, b: *const Value) Allocator.Error!Prop {
+-        if (a.* == .int and b.* == .int) return if (o.holds(a.int, b.int)) .{ .all = &.{} } else .{ .any = &.{} };
++        if (a.* == .int and b.* == .int) return if (o.holds(a.int.*, b.int.*)) .{ .all = &.{} } else .{ .any = &.{} };
+         const left, const op, const right = if (a.* == .int and b.* != .int) .{ b, o.swapped(), a } else .{ a, o, b };
+         var out: Writer.Allocating = .init(p.arena);
+         const w = &out.writer;
+@@ -258,7 +258,7 @@
+         p.depth_left -= 1;
+         defer p.depth_left += 1;
+         switch (v.*) {
+-            .int => |n| return w.print("{d}", .{n}),
++            .int => |n| return w.print("{d}", .{n.*}),
+             .inject => |i| return if (std.mem.eql(u8, i.name, "true") or std.mem.eql(u8, i.name, "false"))
+                 w.writeAll(i.name)
+             else
+@@ -296,7 +296,7 @@
+                 }
+                 if (memoryRead(v)) |m| return p.read(w, v, m);
+                 if (args(v, .addr, 2)) |a| {
+-                    const name = if (a[1].* == .int) p.names.addresses.get(a[1].int) else null;
++                    const name = if (a[1].* == .int) p.names.addresses.get(a[1].int.*) else null;
+                     return w.print("&{s}", .{name orelse "?"});
+                 }
+                 if (args(v, .atArray, 6)) |a| return p.index(w, a[2], a[3]);
+@@ -355,7 +355,7 @@
+         }
+         if (args(v, .at, 6)) |a| return p.index(w, a[1], a[3]);
+         const a = args(v, .load, 3).?;
+-        if (args(a[1], .addr, 2)) |r| if (r[1].* == .int) if (p.names.addresses.get(r[1].int)) |name|
++        if (args(a[1], .addr, 2)) |r| if (r[1].* == .int) if (p.names.addresses.get(r[1].int.*)) |name|
+             return w.writeAll(name);
+         try p.expr(w, a[1], .primary);
+         return w.writeAll(".*");
+@@ -364,7 +364,7 @@
+     /// The version that the memory `m` is or comes after, if known.
+     fn stamp(p: *const Printer, m: *const Value) ?Number {
+         switch (m.*) {
+-            .int => |n| return n,
++            .int => |n| return n.*,
+             .neutral => |n| switch (n.head) {
+                 .level => |level| return if (n.spine == null and level < p.names.stamps.len) p.names.stamps[level] else null,
+                 else => return null,
+@@ -428,7 +428,7 @@
+         const values = try p.arguments(spine);
+         if (values.len <= 3) return false;
+         const k = (args(values[1], .addr, 2) orelse return false)[1];
+-        const f = (if (k.* == .int) p.names.functions.get(k.int) else null) orelse return false;
++        const f = (if (k.* == .int) p.names.functions.get(k.int.*) else null) orelse return false;
+         const first = 3 + f.leading;
+         var params = values[@min(first, values.len)..@min(first + f.params, values.len)];
+         // A method's call starts with its receiver, which Zig may pass by
+diff -ru -x .zig-cache -x zig-out base/src/normalize.zig p21/src/normalize.zig
+--- base/src/normalize.zig	2026-12-23 02:15:04
++++ p21/src/normalize.zig	2026-12-23 02:39:17
+@@ -29,9 +29,11 @@
+ 
+ pub const Value = union(enum) {
+     sort: core.Sort,
+-    int: Number,
+-    pi: struct { multiplicity: core.Multiplicity, name: []const u8, domain: *const Value, codomain: Closure },
+-    lambda: struct { name: []const u8, body: Closure },
++    int: *const Number,
++    /// `term` is the `pi` node, which has the name and the multiplicity.
++    pi: struct { domain: *const Value, env: Env, term: Term },
++    /// `term` is the `lambda` node.
++    lambda: Closure,
+     /// A recursive definition not yet applied; `term` is its `rec` node.
+     rec: Closure,
+     /// A head that cannot reduce, applied to the arguments in `spine`.
+@@ -65,14 +67,45 @@
+     hole: Term,
+     /// A recursive call left folded by one-level unfolding; `term` is the
+     /// `rec` node.
+-    rec: Closure,
++    rec: *const Closure,
+     builtin: core.Builtin,
+     /// A field of a neutral record.
+-    field: struct { record: *const Value, name: []const u8 },
++    field: *const FieldOf,
+     /// A `switch` on a neutral value; `term` is the `match` node.
+-    match: struct { scrutinee: *const Value, closure: Closure },
++    match: *const MatchOn,
+ };
++pub const FieldOf = struct { record: *const Value, name: []const u8 };
++pub const MatchOn = struct { scrutinee: *const Value, closure: Closure };
+ 
++comptime {
++    std.debug.assert(@sizeOf(Value) == 32);
++}
++
++pub fn codomainOf(c: *const Core, v: *const Value) Closure {
++    return .{ .env = v.pi.env, .term = c.get(v.pi.term).pi.codomain };
++}
++
++pub fn bodyOf(c: *const Core, l: Closure) Closure {
++    return .{ .env = l.env, .term = c.get(l.term).lambda.body };
++}
++
++fn box(c: *Core, x: anytype) Allocator.Error!*const @TypeOf(x) {
++    const p = try c.arena.create(@TypeOf(x));
++    p.* = x;
++    return p;
++}
++
++const small: [512]Number = blk: {
++    var out: [512]Number = undefined;
++    for (&out, 0..) |*x, i| x.* = @as(Number, i) - 128;
++    break :blk out;
++};
++
++fn boxInt(c: *Core, n: Number) Allocator.Error!*const Number {
++    if (n >= -128 and n < 384) return &small[@intCast(n + 128)];
++    return box(c, n);
++}
++
+ /// `t` in normal form. `t` must be closed and well typed.
+ pub fn normalize(c: *Core, t: Term) Allocator.Error!Term {
+     return quote(c, 0, try eval(c, null, t));
+@@ -84,27 +117,42 @@
+     const recorded = record.begin();
+     defer record.end(recorded);
+     if (recorded) record.evaluation(c, env, t);
++    switch (c.get(t)) {
++        .app, .match, .field, .record, .record_type, .sum_type, .inject, .builtin, .pi => {},
++        else => return evalOnce(c, env, t),
++    }
++    if (c.get(t) == .builtin) return evalOnce(c, null, t);
++    const i = @backingInt(t);
++    if (i < c.evaluated.items.len) {
++        const e = c.evaluated.items[i];
++        if (e.value) |v| if (e.env == @as(?*const anyopaque, env)) return @ptrCast(@alignCast(v));
++    }
++    const v = try evalOnce(c, env, t);
++    if (i >= c.evaluated.items.len) {
++        try c.evaluated.ensureTotalCapacity(c.lists orelse c.arena, c.nodes.items.len);
++        c.evaluated.appendNTimesAssumeCapacity(.{}, c.nodes.items.len - c.evaluated.items.len);
++    }
++    c.evaluated.items[i] = .{ .env = env, .value = v };
++    return v;
++}
++
++fn evalOnce(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
+     return switch (c.get(t)) {
+-        .sort => |s| make(c, .{ .sort = s }),
++        .sort => |s| sortValue(s),
+         .variable => |i| lookup(env, i),
+-        .pi => |n| make(c, .{ .pi = .{
+-            .multiplicity = n.multiplicity,
+-            .name = n.name,
+-            .domain = try eval(c, env, n.domain),
+-            .codomain = .{ .env = env, .term = n.codomain },
+-        } }),
+-        .lambda => |n| make(c, .{ .lambda = .{ .name = n.name, .body = .{ .env = env, .term = n.body } } }),
+-        .app => |n| apply(c, try eval(c, env, n.func), try eval(c, env, n.arg)),
++        .pi => |n| make(c, .{ .pi = .{ .domain = try eval(c, env, n.domain), .env = env, .term = t } }),
++        .lambda => make(c, .{ .lambda = .{ .env = env, .term = t } }),
++        .app => evalCall(c, env, t),
+         .let => |n| eval(c, try push(c, env, try eval(c, env, n.value)), n.body),
+         .ann => |n| eval(c, env, n.term),
+         .hole => make(c, .{ .neutral = .{ .head = .{ .hole = t }, .spine = null } }),
+         .rec => make(c, .{ .rec = .{ .env = env, .term = t } }),
+-        .int => |n| make(c, .{ .int = n }),
++        .int => |n| make(c, .{ .int = try boxInt(c, n) }),
+         .named => |k| make(c, .{ .named = k }),
+         .builtin => |b| if (try builtinDefinition(c, b)) |d|
+             eval(c, null, d)
+         else
+-            make(c, .{ .neutral = .{ .head = .{ .builtin = b }, .spine = null } }),
++            constant(c, b),
+         .record_type => |fields| make(c, .{ .record_type = try evalEntries(c, env, fields) }),
+         .record => |fields| make(c, .{ .record = try evalEntries(c, env, fields) }),
+         .sum_type => |variants| make(c, .{ .sum_type = try evalEntries(c, env, variants) }),
+@@ -112,7 +160,7 @@
+         .field => |n| {
+             const r = try eval(c, env, n.record);
+             if (r.* == .record) return find(r.record, n.name).?; // the checker found the field
+-            return make(c, .{ .neutral = .{ .head = .{ .field = .{ .record = r, .name = n.name } }, .spine = null } });
++            return make(c, .{ .neutral = .{ .head = .{ .field = try box(c, FieldOf{ .record = r, .name = n.name }) }, .spine = null } });
+         },
+         .match => |n| {
+             const s = try eval(c, env, n.scrutinee);
+@@ -124,11 +172,67 @@
+                 }
+                 unreachable; // the checker found a branch for every variant
+             }
+-            return make(c, .{ .neutral = .{ .head = .{ .match = .{ .scrutinee = s, .closure = .{ .env = env, .term = t } } }, .spine = null } });
++            return make(c, .{ .neutral = .{ .head = .{ .match = try box(c, MatchOn{ .scrutinee = s, .closure = .{ .env = env, .term = t } }) }, .spine = null } });
+         },
+     };
+ }
+ 
++/// A call with all its arguments at once: a head that cannot reduce makes
++/// one value, instead of one for each argument.
++fn evalCall(c: *Core, env: Env, t: Term) Allocator.Error!*const Value {
++    var args: [16]Term = undefined;
++    var n: usize = 0;
++    var head = t;
++    while (n < args.len and c.get(head) == .app) : (n += 1) {
++        const app = c.get(head).app;
++        args[n] = app.arg;
++        head = app.func;
++    }
++    var f = try eval(c, env, head);
++    while (n > 0) {
++        const stuck = f.* == .neutral and switch (f.neutral.head) {
++            .builtin => |b| switch (b) {
++                .add, .sub, .mul, .rewrite, .fst, .snd, .value, .proof => false,
++                else => true,
++            },
++            else => true,
++        };
++        if (stuck) {
++            var spine = f.neutral.spine;
++            while (n > 0) {
++                n -= 1;
++                spine = try push(c, spine, try eval(c, env, args[n]));
++            }
++            return make(c, .{ .neutral = .{ .head = f.neutral.head, .spine = spine } });
++        }
++        if (f.* == .neutral) if (arity(f.neutral.head.builtin)) |k| {
++            // Until its last argument, the built-in cannot reduce.
++            if (f.neutral.spine == null and n >= k) {
++                var spine: Spine = null;
++                for (0..k) |_| {
++                    n -= 1;
++                    spine = try push(c, spine, try eval(c, env, args[n]));
++                }
++                f = try reduce(c, f.neutral.head.builtin, spine) orelse
++                    try make(c, .{ .neutral = .{ .head = f.neutral.head, .spine = spine } });
++                continue;
++            }
++        };
++        n -= 1;
++        f = try apply(c, f, try eval(c, env, args[n]));
++    }
++    return f;
++}
++
++fn arity(b: core.Builtin) ?usize {
++    return switch (b) {
++        .add, .sub, .mul => 2,
++        .rewrite => 6,
++        .fst, .snd, .value, .proof => 3,
++        else => null,
++    };
++}
++
+ fn evalEntries(c: *Core, env: Env, fields: []const core.Field) Allocator.Error![]const Entry {
+     const entries = try c.arena.alloc(Entry, fields.len);
+     for (fields, entries) |f, *e| e.* = .{ .name = f.name, .value = try eval(c, env, f.term) };
+@@ -173,7 +277,7 @@
+     defer record.end(recorded);
+     if (recorded) record.application(c, func, arg);
+     return switch (func.*) {
+-        .lambda => |l| instantiate(c, l.body, arg),
++        .lambda => |l| instantiate(c, bodyOf(c, l), arg),
+         .neutral => |n| {
+             const spine = try push(c, n.spine, arg);
+             if (n.head == .builtin) {
+@@ -182,7 +286,7 @@
+             return make(c, .{ .neutral = .{ .head = n.head, .spine = spine } });
+         },
+         .rec => |r| if (c.get(r.term).rec.measure == null)
+-            make(c, .{ .neutral = .{ .head = .{ .rec = r }, .spine = try push(c, null, arg) } })
++            make(c, .{ .neutral = .{ .head = .{ .rec = try box(c, r) }, .spine = try push(c, null, arg) } })
+         else
+             apply(c, try unfold(c, r), arg),
+         // The checker rejects applying these.
+@@ -197,8 +301,8 @@
+         .add, .sub, .mul => {
+             const args = saturated(spine, 2) orelse return null;
+             if (args[0].* != .int or args[1].* != .int) return null;
+-            const x = args[0].int;
+-            const y = args[1].int;
++            const x = args[0].int.*;
++            const y = args[1].int.*;
+             // A result past Number stays unreduced: still an Int, just not a known one.
+             const result = switch (b) {
+                 .add => std.math.add(Number, x, y),
+@@ -206,7 +310,7 @@
+                 .mul => std.math.mul(Number, x, y),
+                 else => unreachable,
+             } catch return null;
+-            return try make(c, .{ .int = result });
++            return try make(c, .{ .int = try boxInt(c, result) });
+         },
+         // rewrite(A, x, y, P, refl(A, x), px) is px.
+         .rewrite => {
+@@ -251,7 +355,7 @@
+ /// The body of a recursive definition, with its own name bound to itself
+ /// folded, so recursive calls inside do not unfold again.
+ pub fn unfold(c: *Core, r: Closure) Allocator.Error!*const Value {
+-    const folded = try make(c, .{ .neutral = .{ .head = .{ .rec = r }, .spine = null } });
++    const folded = try make(c, .{ .neutral = .{ .head = .{ .rec = try box(c, r) }, .spine = null } });
+     return eval(c, try push(c, r.env, folded), c.get(r.term).rec.body);
+ }
+ 
+@@ -264,9 +368,9 @@
+     if (recorded) record.quotation(c, v);
+     return switch (v.*) {
+         .sort => |s| c.sort(s),
+-        .int => |n| c.int(n),
+-        .pi => |p| c.pi(p.multiplicity, p.name, try quote(c, depth, p.domain), try quoteUnder(c, depth, p.codomain)),
+-        .lambda => |l| c.lambda(l.name, try quoteUnder(c, depth, l.body)),
++        .int => |n| c.int(n.*),
++        .pi => |p| c.pi(c.get(p.term).pi.multiplicity, c.get(p.term).pi.name, try quote(c, depth, p.domain), try quoteUnder(c, depth, codomainOf(c, v))),
++        .lambda => |l| c.lambda(c.get(l.term).lambda.name, try quoteUnder(c, depth, bodyOf(c, l))),
+         .rec => |r| quoteRec(c, depth, r),
+         .neutral => |n| quoteSpine(c, depth, n.head, n.spine),
+         .record_type => |entries| c.recordType(try quoteEntries(c, depth, entries)),
+@@ -326,7 +430,7 @@
+     const cell = spine orelse return switch (head) {
+         .level => |l| c.variable(depth - 1 - l),
+         .hole => |t| t,
+-        .rec => |r| quoteRec(c, depth, r),
++        .rec => |r| quoteRec(c, depth, r.*),
+         .builtin => |b| c.builtin(b),
+         .field => |f| c.field(try quote(c, depth, f.record), f.name),
+         .match => |m| quoteMatch(c, depth, m.scrutinee, m.closure),
+@@ -341,7 +445,24 @@
+ 
+ /// The variable bound at de Bruijn `level`.
+ pub fn variable(c: *Core, level: u32) Allocator.Error!*const Value {
+-    return make(c, .{ .neutral = .{ .head = .{ .level = level }, .spine = null } });
++    while (c.levels.items.len <= level) {
++        try c.levels.append(c.arena, try make(c, .{ .neutral = .{ .head = .{ .level = @intCast(c.levels.items.len) }, .spine = null } }));
++    }
++    return @ptrCast(@alignCast(c.levels.items[level]));
++}
++
++const sorts: [2]Value = .{ .{ .sort = .type0 }, .{ .sort = .type1 } };
++
++pub fn sortValue(s: core.Sort) *const Value {
++    return &sorts[@backingInt(s)];
++}
++
++/// The built-in `b` with no arguments.
++pub fn constant(c: *Core, b: core.Builtin) Allocator.Error!*const Value {
++    if (c.constants.get(b)) |v| return @ptrCast(@alignCast(v));
++    const v = try make(c, .{ .neutral = .{ .head = .{ .builtin = b }, .spine = null } });
++    c.constants.set(b, v);
++    return v;
+ }
+ 
+ fn lookup(env: Env, index: u32) *const Value {
+diff -ru -x .zig-cache -x zig-out base/src/translate.zig p21/src/translate.zig
+--- base/src/translate.zig	2026-12-23 02:15:04
++++ p21/src/translate.zig	2026-12-23 03:19:25
+@@ -212,6 +212,23 @@
+ /// What an `@import` of a file names, other than `std`: the argument's
+ /// value, such as `util` or `../lib/util.zig`, and the index of the unit
+ /// it resolves to, if zct has it. Provisional name.
++/// Memory that the check of each function of a file starts with, so that it
++/// writes where the one before did instead of in new pages. Provisional
++/// name.
++const Warm = struct {
++    function: std.heap.ArenaAllocator,
++    scratch: std.heap.ArenaAllocator,
++    nodes: std.ArrayList(core.Node) = .empty,
++    evaluated: std.ArrayList(core.Evaluated) = .empty,
++
++    fn deinit(w: *Warm, gpa: Allocator) void {
++        w.function.deinit();
++        w.scratch.deinit();
++        w.nodes.deinit(gpa);
++        w.evaluated.deinit(gpa);
++    }
++};
++
+ pub const Import = totality.Import;
+ 
+ /// Checks the functions of the unit `index` of `units` that its annotation
+@@ -224,7 +241,10 @@
+     var file_arena = std.heap.ArenaAllocator.init(gpa);
+     defer file_arena.deinit();
+     const classification = &(try units.classify())[index];
+-    const file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
++    var warm: Warm = .{ .function = .init(gpa), .scratch = .init(gpa) };
++    defer warm.deinit(gpa);
++    var file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
++    file.warm = &warm;
+     const instances = file.instances;
+     const notes = summary.notes.items.len;
+     for (classification.endless) |call| try file.unmeasured(call.offset, call.unmeasured);
+@@ -736,6 +756,7 @@
+ };
+ 
+ const File = struct {
++    warm: ?*Warm = null,
+     gpa: Allocator,
+     arena: Allocator,
+     /// The run's files, and the index of this one among them.
+@@ -1175,9 +1196,19 @@
+         } else if (count) f.summary.checked += 1;
+         const messages = f.messages.items.len;
+         var buffer: [1]Node.Index = undefined;
+-        var function_arena = std.heap.ArenaAllocator.init(f.gpa);
+-        defer function_arena.deinit();
+-        var c: Core = .init(function_arena.allocator());
++        const warm = f.warm.?;
++        defer _ = warm.function.reset(.{ .retain_with_limit = 256 << 20 });
++        var c: Core = .init(warm.function.allocator());
++        c.scratch = &warm.scratch;
++        c.lists = f.gpa;
++        c.nodes = warm.nodes;
++        c.evaluated = warm.evaluated;
++        c.nodes.clearRetainingCapacity();
++        c.evaluated.clearRetainingCapacity();
++        defer {
++            warm.nodes = c.nodes;
++            warm.evaluated = c.evaluated;
++        }
+         var t: Translation = .{ .file = f, .c = &c, .index = index, .root = f.index, .kind = f.functions[index].kind, .node = node, .container = f.functions[index].container, .start = start, .end = end };
+         try t.bindings.appendSlice(c.arena, bindings);
+         var supported = true;
+diff -ru -x .zig-cache -x zig-out base/tests/core/arith.zig p21/tests/core/arith.zig
+--- base/tests/core/arith.zig	2026-12-23 02:15:04
++++ p21/tests/core/arith.zig	2026-12-23 03:25:57
+@@ -36,7 +36,7 @@
+     var depth: u32 = 0;
+     while (ty.* == .pi) : (depth += 1) {
+         try facts.append(c.arena, ty.pi.domain);
+-        ty = try zct.normalize.instantiate(c, ty.pi.codomain, try zct.normalize.variable(c, depth));
++        ty = try zct.normalize.instantiate(c, zct.normalize.codomainOf(c, ty), try zct.normalize.variable(c, depth));
+     }
+     return zct.arith.prove(c, gpa, depth, facts.items, ty, limits);
+ }

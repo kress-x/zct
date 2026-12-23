@@ -2,7 +2,7 @@
 
 ## 1. Where the time and memory go
 
-- [ ] 1.1 Find what holds the 6.6 GB when zct checks its own source with every function checked, and fix it if the fix is small; verify by the peak memory before and after, written into design.md
+- [ ] 1.1 Measure time and peak memory again once `reuse-checker-memory` has landed, which found what held the 6.6 GB and fixes it; verify by the new numbers, written into design.md
 - [ ] 1.2 Find why `loop` in `src/translate.zig` takes a third of all function time, and fix it if the cause is in zct and not in the size of the function; verify by its time before and after, written into design.md
 - [ ] 1.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
@@ -33,4 +33,4 @@
 ## Workflow follow-up
 
 - Settle the provisional names with Chris before archive.
-- Archive after `add-zct-v1`.
+- Archive after `add-zct-v1` and `reuse-checker-memory`.

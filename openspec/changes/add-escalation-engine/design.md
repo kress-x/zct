@@ -84,7 +84,7 @@ The GPU program and its results go to `experiments/gpu/`, so that the first cond
 ## Risks / Trade-offs
 
 - [A race that shows only sometimes] → A test checks every case file with 1, 2 and 8 threads and compares the bytes. A stress run repeats the large check 50 times.
-- [Memory grows with the number of functions checked at once] → Task 1.1 finds what holds the 6.6 GB. The spec limits the growth to 1.5 times.
+- [Memory grows with the number of functions checked at once] → `reuse-checker-memory` goes first; its prototype needs 1.0 GB instead of 6.6. The spec limits the growth to 1.5 times.
 - [Slow cores take a long function and hold up the end] → Accepted. The order of functions could change later without a change in output.
 - [The phase times of `zig build bench` add up to more than the time that passed] → The bench prints the times of all threads together, says so, and gives the total from the clock.
 - [The 60% target rests on a calculated limit of 45%] ⚠️ → If a run of the finished code misses it, that is reported to Chris with the numbers, not silently relaxed.
