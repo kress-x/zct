@@ -81,6 +81,7 @@
 //! error at it, and the first one ends that function's translation.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
@@ -99,6 +100,7 @@ const totality = @import("totality.zig");
 const Message = @import("source.zig").Message;
 const ownership = @import("ownership.zig");
 const flow = @import("flow.zig");
+const Escalation = @import("escalation.zig").Escalation;
 
 /// A file of a run that parses, with its annotation blocks and what each
 /// of its `@import`s resolves to (cli spec, "Imports and modules").
@@ -108,6 +110,10 @@ pub const Unit = struct {
     blocks: []const Block,
     /// The containers of `tree`, as `containersOf` finds them.
     containers: []const ContainerDecl,
+    /// The call whose `(`, or the address whose `&`, each token of `tree`
+    /// is, as `operatorsOf` finds them. zct translates no body of the
+    /// standard library, whose files have none here. Provisional name.
+    operators: []const Node.OptionalIndex = &.{},
     imports: []const Import = &.{},
     /// For a file of the standard library, its path from `lib/std`, such as
     /// `mem.zig`.
@@ -123,24 +129,36 @@ pub const Library = struct {
 };
 
 /// The files of a run that parse, and after them those of the standard
-/// library, each read when code first names something it declares.
-/// Provisional name.
+/// library, each read when code first names something it declares. Several
+/// threads may read them at once, after the first has called `classify` and
+/// `declared`. Provisional name.
 pub const Units = struct {
     arena: Allocator,
+    io: Io,
+    /// The run's own files. None is added once a function is translated.
     list: std.ArrayList(Unit) = .empty,
     library: ?Library = null,
+    /// Held while a thread reads or changes the two fields below.
+    lock: Io.Mutex = .init,
     /// The index of each library file that was looked for, by its path, or
-    /// null if zct cannot read it.
+    /// null if zct cannot read it. It depends on which thread asked first,
+    /// so nothing that zct prints may follow its order.
     by_path: std.StringHashMapUnmanaged(?u32) = .empty,
+    opened: std.ArrayList(Unit) = .empty,
+    /// The items of `opened`, for threads that do not hold the lock. The
+    /// list moves as it grows, and what it leaves behind stays as it is.
+    /// Provisional name.
+    opened_at: std.atomic.Value([*]const Unit) = .init(&.{}),
     /// What the call graph of the run's own files says of their functions,
     /// by unit. The units of the standard library have none. Provisional
     /// name.
     classified: ?[]const totality.Classification = null,
+    table: ?*const Table = null,
     /// What the ownership passes analyze: a flow for each checked function
     /// that zct could translate. Provisional name.
     flows: std.ArrayList(ownership.Flow) = .empty,
 
-    /// Reads the call graph of the units so far, which are the run's own.
+    /// Reads the call graph of the run's own units.
     fn classify(units: *Units) Allocator.Error![]const totality.Classification {
         if (units.classified) |known| return known;
         const inputs = try units.arena.alloc(totality.Input, units.list.items.len);
@@ -149,8 +167,27 @@ pub const Units = struct {
         return units.classified.?;
     }
 
+    /// The contracts that zct has for the standard library. Provisional
+    /// name.
+    fn declared(units: *Units) Allocator.Error!*const Table {
+        if (units.table) |known| return known;
+        const table = try units.arena.create(Table);
+        table.* = try .parse(units.arena);
+        units.table = table;
+        return table;
+    }
+
+    /// The unit `u`, whose index `open` gave if it is not one of the run's
+    /// own.
+    fn at(units: *const Units, u: u32) Unit {
+        const own = units.list.items;
+        return if (u < own.len) own[u] else units.opened_at.load(.acquire)[u - own.len];
+    }
+
     /// The index of the library file at `path` from `lib/std`.
     fn open(units: *Units, path: []const u8) Allocator.Error!?u32 {
+        units.lock.lockUncancelable(units.io);
+        defer units.lock.unlock(units.io);
         if (units.by_path.get(path)) |known| return known;
         const outer = timing.enter(.parse);
         defer timing.leave(outer);
@@ -165,9 +202,16 @@ pub const Units = struct {
         const text = try library.read(library.context, path) orelse return null;
         const tree = try Ast.parse(units.arena, text, .{});
         if (tree.errors.len > 0) return null;
-        const index: u32 = @intCast(units.list.items.len);
-        try units.list.append(units.arena, .{ .tree = tree, .blocks = &.{}, .containers = try containersOf(units.arena, tree), .library = path });
-        return index;
+        const opened = &units.opened;
+        if (opened.items.len == opened.capacity) {
+            // Not `ensureUnusedCapacity`, which frees the old items.
+            var bigger: std.ArrayList(Unit) = try .initCapacity(units.arena, @max(16, 2 * opened.capacity));
+            bigger.appendSliceAssumeCapacity(opened.items);
+            opened.* = bigger;
+        }
+        opened.appendAssumeCapacity(.{ .tree = tree, .blocks = &.{}, .containers = try containersOf(units.arena, tree), .library = path });
+        units.opened_at.store(opened.items.ptr, .release);
+        return @intCast(units.list.items.len + opened.items.len - 1);
     }
 };
 
@@ -223,9 +267,11 @@ const Warm = struct {
     scratch: std.heap.ArenaAllocator,
     nodes: std.ArrayList(core.Node) = .empty,
     evaluated: std.ArrayList(core.Evaluated) = .empty,
+    kept: usize = max_kept,
 
-    /// How much of the function's arena the next one gets.
-    const max_kept = 256 << 20;
+    /// How much of its arena, and of each list, a function leaves to the
+    /// next, on all threads together.
+    const max_kept = 64 << 20;
 
     fn init(gpa: Allocator) Warm {
         return .{ .gpa = gpa, .function = .init(gpa), .scratch = .init(gpa) };
@@ -255,54 +301,161 @@ const Warm = struct {
     fn take(w: *Warm, c: *Core) void {
         w.nodes = c.nodes;
         w.nodes.clearRetainingCapacity();
+        if (w.nodes.capacity * @sizeOf(core.Node) > w.kept) w.nodes.clearAndFree(w.gpa);
         w.evaluated = c.evaluated;
         w.evaluated.clearRetainingCapacity();
-        _ = w.function.reset(.{ .retain_with_limit = max_kept });
+        if (w.evaluated.capacity * @sizeOf(core.Evaluated) > w.kept) w.evaluated.clearAndFree(w.gpa);
+        _ = w.function.reset(.{ .retain_with_limit = w.kept });
     }
 };
 
-/// Checks the functions of the unit `index` of `units` that its annotation
-/// blocks select, and appends to `messages` an error for each claim zct
-/// cannot prove and each construct it cannot translate. A call through an
-/// `@import` of another unit takes the callee's signature and contract
-/// from that unit. `gpa` backs what the functions need, which is freed at
-/// the end; the messages are allocated from `arena`.
-pub fn checkFile(gpa: Allocator, arena: Allocator, units: *Units, index: u32, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!void {
-    var file_arena = std.heap.ArenaAllocator.init(gpa);
-    defer file_arena.deinit();
-    const classification = &(try units.classify())[index];
-    var warm: Warm = .init(gpa);
-    defer warm.deinit();
-    var file = try fileAt(gpa, arena, file_arena.allocator(), units, index, messages, summary);
-    file.warm = &warm;
-    const instances = file.instances;
-    const notes = summary.notes.items.len;
-    for (classification.endless) |call| try file.unmeasured(call.offset, call.unmeasured);
-    for (0..classification.functions.len) |i| try file.function(@intCast(i));
-    try file.bodiless();
-    // Checking an instance may queue more, after it.
-    var i: usize = 0;
-    while (i < instances.items.len) : (i += 1) try file.instance(i);
-    try file.lawsProven();
-    try file.uncalled();
-    try file.uncheckedCallees();
-    try file.uncheckedOperations();
-    try file.callsFromUnchecked();
-    std.mem.sort(Message, summary.notes.items[notes..], {}, earlier);
+/// A file to check, and what checking it finds. Provisional name.
+pub const Checked = struct {
+    /// The file's index in the run's units.
+    unit: u32,
+    /// Its messages so far, which those of the check follow.
+    messages: std.ArrayList(Message),
+    summary: Summary = .{},
+};
+
+/// Checks the functions of `files` that their annotation blocks select, and
+/// appends to each file's messages an error for each claim zct cannot prove
+/// and each construct it cannot translate. A call through an `@import` of
+/// another unit takes the callee's signature and contract from that unit.
+/// `escalation` says on how many threads. `gpa` backs what the functions
+/// need, which is freed at the end; the messages are allocated from
+/// `arena`. Both must be safe to use from several threads.
+pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Checked, escalation: Escalation) Allocator.Error!void {
+    const classified = try units.classify();
+    _ = try units.declared();
+    const outputs = try arena.alloc(Output, files.len);
+    var round: Round = .{ .gpa = gpa, .arena = arena, .units = units, .files = files, .outputs = outputs };
+    defer round.deinit();
+    for (files, outputs, 0..) |file, *output, i| {
+        output.* = .{ .messages = file.messages };
+        var visits: Visits = .{ .arena = arena };
+        const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
+        for (classified[file.unit].endless) |call| try f.unmeasured(call.offset, call.unmeasured);
+        for (f.functions, 0..) |function, index| switch (function.status) {
+            // A generic function is checked once for each instance that
+            // checked code calls.
+            .checked => if (!f.generic(function.node)) try round.jobs.append(arena, .{ .file = @intCast(i), .function = @intCast(index) }),
+            .trusted => try f.trust(function.node),
+            .unchecked, .malformed => {},
+        };
+    }
+    try round.run(escalation);
+    for (files, outputs) |file, *output| {
+        var visits: Visits = .{ .arena = arena };
+        try (try fileAt(gpa, arena, units, file.unit, output, &visits)).bodiless();
+    }
+    // Checking an instance may queue more, which are the next round.
+    const queued = try arena.alloc(usize, files.len);
+    @memset(queued, 0);
+    while (true) {
+        round.jobs.clearRetainingCapacity();
+        for (outputs, queued, 0..) |output, *done, i| {
+            for (output.instances.items[done.*..], done.*..) |inst, k| {
+                try round.jobs.append(arena, .{ .file = @intCast(i), .function = inst.function, .instance = k });
+            }
+            done.* = output.instances.items.len;
+        }
+        if (round.jobs.items.len == 0) break;
+        try round.run(escalation);
+    }
+    for (files, outputs) |*file, *output| {
+        var visits: Visits = .{ .arena = arena };
+        const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
+        try f.lawsProven();
+        try f.uncalled();
+        try f.uncheckedCallees();
+        try f.uncheckedOperations();
+        try f.callsFromUnchecked();
+        std.mem.sort(Message, output.summary.notes.items, {}, earlier);
+        file.messages = output.messages;
+        file.summary = output.summary;
+        try units.flows.appendSlice(units.arena, output.flows.items);
+    }
 }
 
+/// Functions that can be checked in any order, on any number of threads:
+/// each has its own output, which is added to that of its file once all are
+/// done, in the order of `jobs`. Provisional name.
+const Round = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    units: *Units,
+    files: []const Checked,
+    /// What was found so far in each of `files`.
+    outputs: []Output,
+    jobs: std.ArrayList(Job) = .empty,
+    /// The indexes of `jobs`, the function with the most tokens first, which
+    /// is likely the longest to check.
+    order: std.ArrayList(u32) = .empty,
+    /// The memory of each thread.
+    warm: std.ArrayList(Warm) = .empty,
+
+    /// The function `function` of the file `file` to check: the instance
+    /// `instance` of the file's queue, if it is generic. Provisional name.
+    const Job = struct { file: u32, function: u32, instance: ?usize = null, output: Output = .{} };
+
+    fn deinit(r: *Round) void {
+        for (r.warm.items) |*w| w.deinit();
+    }
+
+    fn run(r: *Round, escalation: Escalation) Allocator.Error!void {
+        const threads = @min(escalation.jobs, r.jobs.items.len);
+        while (r.warm.items.len < threads) try r.warm.append(r.arena, .init(r.gpa));
+        for (r.warm.items) |*w| w.kept = Warm.max_kept / threads;
+        r.order.clearRetainingCapacity();
+        for (0..r.jobs.items.len) |i| try r.order.append(r.arena, @intCast(i));
+        std.mem.sort(u32, r.order.items, r, longer);
+        try escalation.run(r, r.jobs.items.len);
+        for (r.jobs.items) |*job| {
+            const output = &r.outputs[job.file];
+            if (try output.add(r.arena, job.output)) continue;
+            // The functions before this one left no room for an instance
+            // that it calls, which it now sees.
+            job.output = .{};
+            try r.check(&r.warm.items[0], job);
+            std.debug.assert(try output.add(r.arena, job.output));
+        }
+    }
+
+    fn longer(r: *Round, a: u32, b: u32) bool {
+        return r.tokens(a) > r.tokens(b);
+    }
+
+    fn tokens(r: *Round, i: u32) usize {
+        const job = r.jobs.items[i];
+        const unit = r.files[job.file].unit;
+        const tree = r.units.list.items[unit].tree;
+        const node = r.units.classified.?[unit].functions[job.function].node;
+        return tree.lastToken(node) - tree.firstToken(node);
+    }
+
+    /// Checks the function of the `i`th job in `order` on the thread
+    /// `thread`.
+    pub fn work(r: *Round, thread: usize, i: usize) Allocator.Error!void {
+        const outer = timing.enter(.translate);
+        defer timing.leave(outer);
+        try r.check(&r.warm.items[thread], &r.jobs.items[r.order.items[i]]);
+    }
+
+    fn check(r: *Round, warm: *Warm, job: *Job) Allocator.Error!void {
+        // Freed with what else the function needs.
+        var visits: Visits = .{ .arena = warm.function.allocator() };
+        var f = try fileAt(r.gpa, r.arena, r.units, r.files[job.file].unit, &job.output, &visits);
+        f.queued = r.outputs[job.file].instances.items;
+        if (job.instance) |i| try f.instance(warm, i) else try f.translate(warm, job.function, &.{}, true);
+    }
+};
+
 /// The unit `index` of `units`, one of the run's own, ready to translate.
-/// What only this file needs is allocated from `file_arena`. Provisional
-/// name.
-fn fileAt(gpa: Allocator, arena: Allocator, file_arena: Allocator, units: *Units, index: u32, messages: *std.ArrayList(Message), summary: *Summary) Allocator.Error!File {
+/// Provisional name.
+fn fileAt(gpa: Allocator, arena: Allocator, units: *Units, index: u32, output: *Output, visits: *Visits) Allocator.Error!File {
     const unit = units.list.items[index];
     const classification = &(try units.classify())[index];
-    const table = try file_arena.create(Table);
-    table.* = try .parse(file_arena);
-    const found = try file_arena.create(Found);
-    found.* = .{};
-    const visited = try file_arena.create(std.AutoHashMapUnmanaged(u32, File));
-    visited.* = .empty;
     return .{
         .gpa = gpa,
         .arena = arena,
@@ -310,18 +463,13 @@ fn fileAt(gpa: Allocator, arena: Allocator, file_arena: Allocator, units: *Units
         .index = index,
         .tree = unit.tree,
         .blocks = unit.blocks,
-        .messages = messages,
-        .summary = summary,
+        .output = output,
         .file_wide = annotations.fileWide(unit.blocks),
         .functions = classification.functions,
         .by_node = &classification.by_node,
-        .instances = &found.instances,
-        .unchecked = &found.unchecked,
-        .unresolved = &found.unresolved,
-        .unread = &found.unread,
-        .operators = try operatorsOf(file_arena, unit.tree),
-        .visited = visited,
-        .table = table,
+        .operators = unit.operators,
+        .visits = visits,
+        .table = try units.declared(),
     };
 }
 
@@ -333,11 +481,9 @@ pub const Stated = struct { node: Node.Index, contract: Contract, hypotheses: ?u
 /// What each named function of the unit `index` of `units` states, in
 /// source order, allocated from `arena`. Provisional name.
 pub fn statedBy(gpa: Allocator, arena: Allocator, units: *Units, index: u32) Allocator.Error![]const Stated {
-    var file_arena = std.heap.ArenaAllocator.init(gpa);
-    defer file_arena.deinit();
-    var messages: std.ArrayList(Message) = .empty;
-    var summary: Summary = .{};
-    const file = try fileAt(gpa, arena, file_arena.allocator(), units, index, &messages, &summary);
+    var output: Output = .{};
+    var visits: Visits = .{ .arena = arena };
+    const file = try fileAt(gpa, arena, units, index, &output, &visits);
     const tree = file.tree;
     var out: std.ArrayList(Stated) = .empty;
     for (0..tree.nodes.len) |i| {
@@ -361,8 +507,8 @@ pub fn statedBy(gpa: Allocator, arena: Allocator, units: *Units, index: u32) All
 }
 
 /// The node whose operator each token of `tree` is, for those that
-/// `File.operators` holds, allocated from `arena`.
-fn operatorsOf(arena: Allocator, tree: Ast) Allocator.Error![]const Node.OptionalIndex {
+/// `Unit.operators` holds, allocated from `arena`.
+pub fn operatorsOf(arena: Allocator, tree: Ast) Allocator.Error![]const Node.OptionalIndex {
     const operators = try arena.alloc(Node.OptionalIndex, tree.tokens.len);
     @memset(operators, .none);
     for (0..tree.nodes.len) |i| {
@@ -556,14 +702,53 @@ pub const Summary = struct {
     notes: std.ArrayList(Message) = .empty,
 };
 
-/// What the translation of a file's functions finds for the whole file, as
-/// the fields of the same names in `File` say. Provisional name.
-const Found = struct {
+/// What checking one function, or a whole file, finds. Each function has its
+/// own, so that the order in which threads finish does not show. Provisional
+/// name.
+const Output = struct {
+    messages: std.ArrayList(Message) = .empty,
+    summary: Summary = .{},
+    flows: std.ArrayList(ownership.Flow) = .empty,
+    /// The instances of checked generic functions to check, in the order
+    /// that checked code calls them.
     instances: std.ArrayList(Instance) = .empty,
+    /// The calls from checked code to unchecked functions, by call node,
+    /// with the callee.
     unchecked: std.AutoArrayHashMapUnmanaged(Node.Index, Unchecked) = .empty,
+    /// The calls from checked code of functions whose declarations zct does
+    /// not have, by call node, with the reason.
     unresolved: std.AutoArrayHashMapUnmanaged(Node.Index, Gap) = .empty,
+    /// The operations on opaque values that zct assumes not to trap, by
+    /// offset, each with the name of the value's type. Provisional name.
     unread: std.AutoArrayHashMapUnmanaged(usize, []const u8) = .empty,
+
+    /// Adds what a function of the file found, after what those before it
+    /// did. False, with nothing but instances added, if the function counted
+    /// on an instance for which those before it left no room.
+    fn add(file: *Output, arena: Allocator, function: Output) Allocator.Error!bool {
+        for (function.instances.items) |inst| switch (placeOf(&.{file.instances.items}, inst.function, inst.bindings)) {
+            .held => {},
+            .free => try file.instances.append(arena, inst),
+            .none => return false,
+        };
+        try file.messages.appendSlice(arena, function.messages.items);
+        file.summary.checked += function.summary.checked;
+        try file.flows.appendSlice(arena, function.flows.items);
+        for (function.unchecked.keys(), function.unchecked.values()) |node, callee| try file.unchecked.put(arena, node, callee);
+        for (function.unresolved.keys(), function.unresolved.values()) |node, gap| try file.unresolved.put(arena, node, gap);
+        for (function.unread.keys(), function.unread.values()) |offset, name| try file.unread.put(arena, offset, name);
+        return true;
+    }
 };
+
+/// The units that `File.visiting` made for one function, by index, allocated
+/// from `arena`. Provisional name.
+const Visits = struct {
+    arena: Allocator,
+    files: std.AutoHashMapUnmanaged(u32, File) = .empty,
+};
+
+const no_functions: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty;
 
 /// The type that a parameter of a generic function stands for in one of
 /// its instances: the type `T` of `comptime T: type`, or the type of a
@@ -584,6 +769,19 @@ const Instance = struct { function: u32, bindings: []const TypeBinding, call: us
 /// with an ever larger type, such as `?T`, has no end of them, and checking
 /// each takes longer than the last.
 const max_instances = 32;
+
+/// Whether `queues` hold the instance of the generic function `function`
+/// with the types `bindings`, or have a free place for it, or none because
+/// the function has as many instances as it may. Provisional name.
+fn placeOf(queues: []const []const Instance, function: u32, bindings: []const TypeBinding) enum { held, free, none } {
+    var count: usize = 0;
+    for (queues) |queue| for (queue) |inst| {
+        if (inst.function != function) continue;
+        if (sameBindings(inst.bindings, bindings)) return .held;
+        count += 1;
+    };
+    return if (count < max_instances) .free else .none;
+}
 
 /// What the last of `bindings` for the parameter `name` binds it to.
 fn bindingIn(bindings: []const TypeBinding, name: []const u8, kind: @FieldType(TypeBinding, "kind")) ?Type {
@@ -787,39 +985,24 @@ pub const Table = struct {
 
 const File = struct {
     gpa: Allocator,
-    /// The memory for the functions that this checks, if it checks any.
-    warm: ?*Warm = null,
     arena: Allocator,
     /// The run's files, and the index of this one among them.
     units: *Units,
     index: u32,
     tree: Ast,
     blocks: []const Block,
-    messages: *std.ArrayList(Message),
-    summary: *Summary,
+    output: *Output,
+    /// The instances that the file's queue held before the functions that
+    /// are checked now, which may be on several threads. Provisional name.
+    queued: []const Instance = &.{},
     /// Whether the file starts with `//@ check`.
     file_wide: bool,
     /// The file's functions, in the order they are checked, and the index
     /// of each by its node.
     functions: []const totality.Function,
     by_node: *const std.AutoHashMapUnmanaged(Node.Index, u32),
-    /// The instances of checked generic functions to check, in the order
-    /// that checked code calls them.
-    instances: *std.ArrayList(Instance),
-    /// The calls from checked code to unchecked functions, by call node,
-    /// with the callee.
-    unchecked: *std.AutoArrayHashMapUnmanaged(Node.Index, Unchecked),
-    /// The calls from checked code of functions whose declarations zct does
-    /// not have, by call node, with the reason.
-    unresolved: *std.AutoArrayHashMapUnmanaged(Node.Index, Gap),
-    /// The operations on opaque values that zct assumes not to trap, by
-    /// offset, each with the name of the value's type. Provisional name.
-    unread: *std.AutoArrayHashMapUnmanaged(usize, []const u8),
-    /// The call whose `(`, or the address whose `&`, each token of the file
-    /// is, if it is one. Provisional name.
     operators: []const Node.OptionalIndex,
-    /// The units that `visiting` made, by index. Provisional name.
-    visited: *std.AutoHashMapUnmanaged(u32, File),
+    visits: *Visits,
     table: *const Table,
 
     /// Reports the recursive call at `at`, for which `callee`, the function
@@ -831,43 +1014,26 @@ const File = struct {
         return f.fail(at, "cannot prove the recursion ends: zct does not check '{s}'", .{callee.name});
     }
 
-    /// Checks the function `functions[index]`, if it is checked and not
-    /// generic. A generic function is checked once for each instance that
-    /// checked code calls (`instance`).
-    fn function(f: File, index: u32) Allocator.Error!void {
-        const node = f.functions[index].node;
-        switch (f.functions[index].status) {
-            .checked => {},
-            .trusted => return f.trust(node),
-            .unchecked, .malformed => return,
-        }
-        if (f.generic(node)) return;
-        try f.translate(index, &.{}, true);
-    }
-
-    /// Checks the instance `instances[i]` of a generic function, and adds
+    /// Checks the instance `queued[i]` of a generic function, and adds
     /// after each error it finds a note that names the instance and the
     /// call that caused it (zig-subset spec, "Generic functions").
-    fn instance(f: File, i: usize) Allocator.Error!void {
-        const inst = f.instances.items[i];
-        var first = true;
-        for (f.instances.items[0..i]) |other| {
-            if (other.function == inst.function) first = false;
-        }
-        const before = f.messages.items.len;
-        const flows = f.units.flows.items.len;
-        try f.translate(inst.function, inst.bindings, first);
+    fn instance(f: File, warm: *Warm, i: usize) Allocator.Error!void {
+        const inst = f.queued[i];
+        const first = for (f.queued[0..i]) |other| {
+            if (other.function == inst.function) break false;
+        } else true;
+        try f.translate(warm, inst.function, inst.bindings, first);
         const text = try std.fmt.allocPrint(f.arena, "when '{s}' is called here with {s}", .{ f.functions[inst.function].name, try bindingsText(f.arena, inst.bindings) });
         const called: Message = .{ .kind = .note, .offset = inst.call, .text = text };
-        for (f.units.flows.items[flows..]) |*made| made.instance = called;
-        if (f.messages.items.len == before) return;
-        const added = try f.arena.dupe(Message, f.messages.items[before..]);
-        f.messages.shrinkRetainingCapacity(before);
-        for (added, 0..) |m, j| {
-            if (m.kind == .@"error" and j > 0) try f.messages.append(f.arena, called);
-            try f.messages.append(f.arena, m);
+        for (f.output.flows.items) |*made| made.instance = called;
+        const found = f.output.messages.items;
+        if (found.len == 0) return;
+        f.output.messages = .empty;
+        for (found, 0..) |m, j| {
+            if (m.kind == .@"error" and j > 0) try f.output.messages.append(f.arena, called);
+            try f.output.messages.append(f.arena, m);
         }
-        try f.messages.append(f.arena, called);
+        try f.output.messages.append(f.arena, called);
     }
 
     /// Queues the instance of the checked generic function
@@ -875,16 +1041,11 @@ const File = struct {
     /// `bindings`, which the call at `call` causes, unless it is queued
     /// already. False if the function has as many instances as it may.
     fn instantiated(f: File, index: u32, bindings: []const TypeBinding, call: usize) Allocator.Error!bool {
-        var count: usize = 0;
-        for (f.instances.items) |inst| {
-            if (inst.function != index) continue;
-            if (sameBindings(inst.bindings, bindings)) return true;
-            count += 1;
+        switch (placeOf(&.{ f.queued, f.output.instances.items }, index, bindings)) {
+            .held => {},
+            .free => try f.output.instances.append(f.arena, .{ .function = index, .bindings = try copyBindings(f.arena, bindings), .call = call }),
+            .none => return false,
         }
-        if (count == max_instances) return false;
-        const copy = try f.arena.alloc(TypeBinding, bindings.len);
-        for (bindings, copy) |b, *slot| slot.* = .{ .name = b.name, .ty = try copyType(f.arena, b.ty), .kind = b.kind };
-        try f.instances.append(f.arena, .{ .function = index, .bindings = copy, .call = call });
         return true;
     }
 
@@ -897,13 +1058,13 @@ const File = struct {
             // The functions of the container that `List(T)` returns are
             // listed, not `List`.
             if (function_.returns_container) continue;
-            for (f.instances.items) |inst| {
+            for (f.output.instances.items) |inst| {
                 if (inst.function == index) continue :outer;
             }
             var buffer: [1]Node.Index = undefined;
             const proto = f.tree.fullFnProto(&buffer, function_.node).?;
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: no checked code calls this generic function", .{function_.name});
-            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
         }
         for (0..f.tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -912,7 +1073,7 @@ const File = struct {
             const proto = f.tree.fullFnProto(&buffer, node).?;
             const name = if (proto.name_token) |token| f.tree.tokenSlice(token) else "?";
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: zct does not check a function declared in the body of another", .{name});
-            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
         }
     }
 
@@ -920,22 +1081,22 @@ const File = struct {
     /// functions, and lists each such callee once (zig-subset spec, "Calls
     /// to unchecked functions").
     fn uncheckedCallees(f: File) Allocator.Error!void {
-        f.summary.unchecked_calls += @intCast(f.unchecked.count());
+        f.output.summary.unchecked_calls += @intCast(f.output.unchecked.count());
         var noted: std.AutoHashMapUnmanaged(Unchecked, void) = .empty;
-        for (f.unchecked.values()) |callee_| {
+        for (f.output.unchecked.values()) |callee_| {
             if ((try noted.getOrPut(f.arena, callee_)).found_existing) continue;
             const tree = f.unitAt(callee_.unit).tree;
             var buffer: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&buffer, callee_.decl).?;
             const name = if (proto.name_token) |token| tree.tokenSlice(token) else "?";
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: zct assumes only its signature where checked code calls it", .{name});
-            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = tree.tokenStart(proto.ast.fn_token), .text = text, .unit = f.unitOf(callee_.unit) });
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = tree.tokenStart(proto.ast.fn_token), .text = text, .unit = f.unitOf(callee_.unit) });
         }
         // A call of a function whose declaration zct does not have is named
         // once for each callee, at its first call.
-        f.summary.unchecked_calls += @intCast(f.unresolved.count());
+        f.output.summary.unchecked_calls += @intCast(f.output.unresolved.count());
         var first: std.StringArrayHashMapUnmanaged(struct { offset: usize, gap: Gap }) = .empty;
-        for (f.unresolved.keys(), f.unresolved.values()) |node, gap| {
+        for (f.output.unresolved.keys(), f.output.unresolved.values()) |node, gap| {
             var buffer: [1]Node.Index = undefined;
             const callee_ = nodeText(f.tree, f.tree.fullCall(&buffer, node).?.ast.fn_expr);
             const offset = f.tree.tokenStart(f.tree.firstToken(node));
@@ -946,7 +1107,7 @@ const File = struct {
             const why = switch (at.gap) {
                 .precondition => {
                     const text = try std.fmt.allocPrint(f.arena, "'{s}' has a precondition that zct cannot state, so it does not check it where checked code calls it", .{callee_});
-                    try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = at.offset, .text = text });
+                    try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = at.offset, .text = text });
                     continue;
                 },
                 .import => |import| try std.fmt.allocPrint(f.arena, "zct cannot resolve @import(\"{s}\")", .{import}),
@@ -954,22 +1115,22 @@ const File = struct {
                 .unread => "zct cannot find its declaration",
             };
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: {s}, so it assumes only its result's type where checked code calls it", .{ callee_, why });
-            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = at.offset, .text = text });
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = at.offset, .text = text });
         }
     }
 
     /// Counts in the summary the operations on opaque values that zct
     /// assumes not to trap, and names each such type once, at the first.
     fn uncheckedOperations(f: File) Allocator.Error!void {
-        f.summary.unchecked_operations += @intCast(f.unread.count());
+        f.output.summary.unchecked_operations += @intCast(f.output.unread.count());
         var first: std.StringArrayHashMapUnmanaged(usize) = .empty;
-        for (f.unread.keys(), f.unread.values()) |at, name| {
+        for (f.output.unread.keys(), f.output.unread.values()) |at, name| {
             const entry = try first.getOrPut(f.arena, name);
             if (!entry.found_existing or at < entry.value_ptr.*) entry.value_ptr.* = at;
         }
         for (first.keys(), first.values()) |name, at| {
             const text = try std.fmt.allocPrint(f.arena, "'{s}' is a type zct cannot read, so it assumes that operations on its values do not trap", .{name});
-            try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = at, .text = text });
+            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = at, .text = text });
         }
     }
 
@@ -1030,11 +1191,11 @@ const File = struct {
                 if (!f.checks(callee_.decl)) continue;
             } else if ((try f.visiting(callee_.unit)).status(callee_.decl) != .checked) continue;
             if ((try (try f.visiting(callee_.unit)).contract(a, callee_.decl)).pre.len == 0) continue;
-            f.summary.calls_from_unchecked += 1;
+            f.output.summary.calls_from_unchecked += 1;
             var buffer: [1]Node.Index = undefined;
             const name = nodeText(tree, tree.fullCall(&buffer, node).?.ast.fn_expr);
             const text = try std.fmt.allocPrint(f.arena, "call of '{s}' from unchecked code: zct does not check its precondition here", .{name});
-            try f.messages.append(f.arena, .{ .kind = .warning, .offset = tree.tokenStart(first), .text = text });
+            try f.output.messages.append(f.arena, .{ .kind = .warning, .offset = tree.tokenStart(first), .text = text });
         }
     }
 
@@ -1045,7 +1206,7 @@ const File = struct {
         const index = f.by_node.get(node) orelse return false;
         if (f.functions[index].status != .checked) return false;
         if (!f.generic(node)) return true;
-        for (f.instances.items) |inst| {
+        for (f.output.instances.items) |inst| {
             if (inst.function == index) return true;
         }
         return false;
@@ -1103,39 +1264,23 @@ const File = struct {
     /// function. What that reports, counts or queues is dropped: the unit's
     /// own check does so too. Provisional name.
     fn visiting(f: File, u: u32) Allocator.Error!File {
-        if (f.visited.get(u)) |known| return known;
+        const visits = f.visits;
+        if (visits.files.get(u)) |known| return known;
         const unit = f.unitAt(u);
-        const found = try f.arena.create(Found);
-        found.* = .{};
-        const messages = try f.arena.create(std.ArrayList(Message));
-        messages.* = .empty;
-        const summary = try f.arena.create(Summary);
-        summary.* = .{};
         var v = f;
         v.index = u;
         v.tree = unit.tree;
         v.blocks = unit.blocks;
         v.file_wide = annotations.fileWide(unit.blocks);
-        v.messages = messages;
-        v.summary = summary;
-        v.instances = &found.instances;
-        v.unchecked = &found.unchecked;
-        v.unresolved = &found.unresolved;
-        v.unread = &found.unread;
+        v.output = try visits.arena.create(Output);
+        v.output.* = .{};
+        v.queued = &.{};
+        v.operators = unit.operators;
         // zct translates no body of the standard library.
         const classified = try f.units.classify();
-        if (u < classified.len) {
-            v.functions = classified[u].functions;
-            v.by_node = &classified[u].by_node;
-            v.operators = if (u == f.index) f.operators else try operatorsOf(f.arena, unit.tree);
-        } else {
-            const none = try f.arena.create(std.AutoHashMapUnmanaged(Node.Index, u32));
-            none.* = .empty;
-            v.functions = &.{};
-            v.by_node = none;
-            v.operators = &.{};
-        }
-        try f.visited.put(f.arena, u, v);
+        v.functions = if (u < classified.len) classified[u].functions else &.{};
+        v.by_node = if (u < classified.len) &classified[u].by_node else &no_functions;
+        try visits.files.put(visits.arena, u, v);
         return v;
     }
 
@@ -1159,7 +1304,7 @@ const File = struct {
     }
 
     pub fn unitAt(f: File, u: u32) Unit {
-        return f.units.list.items[u];
+        return f.units.at(u);
     }
 
     /// The path from `lib/std` of the unit `u`, if the standard library
@@ -1215,7 +1360,7 @@ const File = struct {
     /// Translates the function `functions[index]` and checks it, with the
     /// types `bindings` of its generic parameters, and counts it in the
     /// summary if `count`.
-    fn translate(f: File, index: u32, bindings: []const TypeBinding, count: bool) Allocator.Error!void {
+    fn translate(f: File, warm: *Warm, index: u32, bindings: []const TypeBinding, count: bool) Allocator.Error!void {
         const node = f.functions[index].node;
         const first = f.tree.firstToken(node);
         const last = f.tree.lastToken(node);
@@ -1224,10 +1369,9 @@ const File = struct {
         const kind = f.functions[index].kind;
         if (kind.proof()) {
             if (!try f.proofShape(node, kind)) return;
-        } else if (count) f.summary.checked += 1;
-        const messages = f.messages.items.len;
+        } else if (count) f.output.summary.checked += 1;
+        const messages = f.output.messages.items.len;
         var buffer: [1]Node.Index = undefined;
-        const warm = f.warm.?;
         var c = warm.lend();
         defer warm.take(&c);
         var t: Translation = .{ .file = f, .c = &c, .index = index, .root = f.index, .kind = f.functions[index].kind, .node = node, .container = f.functions[index].container, .start = start, .end = end };
@@ -1238,8 +1382,8 @@ const File = struct {
             error.Split => unreachable,
             error.Unsupported => supported = false,
         };
-        if (kind == .code and supported) try f.units.flows.append(f.units.arena, try flow.build(f.arena, &t));
-        if (kind != .spec or f.messages.items.len > messages) return;
+        if (kind == .code and supported) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
+        if (kind != .spec or f.output.messages.items.len > messages) return;
         const token = f.tree.fullFnProto(&buffer, node).?.ast.fn_token;
         const name = f.functions[index].name;
         if (!f.functions[index].ends) {
@@ -1285,9 +1429,9 @@ const File = struct {
                 start = @min(start, block.start);
             };
             const end = tree.tokenStart(tree.lastToken(function_.node));
-            for (f.messages.items) |m| {
+            for (f.output.messages.items) |m| {
                 if (m.kind == .@"error" and m.unit == null and start <= m.offset and m.offset <= end) break;
-            } else f.summary.laws += 1;
+            } else f.output.summary.laws += 1;
         }
     }
 
@@ -1322,8 +1466,8 @@ const File = struct {
         const proto = f.tree.fullFnProto(&buffer, node).?;
         const name = if (proto.name_token) |token| f.tree.tokenSlice(token) else "?";
         const text = try std.fmt.allocPrint(f.arena, "'{s}' is trusted: zct does not check its body", .{name});
-        f.summary.trusted += 1;
-        try f.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+        f.output.summary.trusted += 1;
+        try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
     }
 
     /// Whether the function `node` is checked.
@@ -1534,7 +1678,7 @@ const File = struct {
 
     pub fn fail(f: File, offset: usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const text = try std.fmt.allocPrint(f.arena, format, args);
-        try f.messages.append(f.arena, .{ .kind = .@"error", .offset = offset, .text = text });
+        try f.output.messages.append(f.arena, .{ .kind = .@"error", .offset = offset, .text = text });
     }
 
     /// Adds a note at `offset`, which follows the error before it.
@@ -1546,7 +1690,7 @@ const File = struct {
     /// it is null. Provisional name.
     fn noteIn(f: File, unit: ?u32, offset: usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const text = try std.fmt.allocPrint(f.arena, format, args);
-        try f.messages.append(f.arena, .{ .kind = .note, .offset = offset, .text = text, .unit = unit });
+        try f.output.messages.append(f.arena, .{ .kind = .note, .offset = offset, .text = text, .unit = unit });
     }
 };
 
@@ -2378,7 +2522,14 @@ const Binder = struct {
     /// For a parameter that stands for memory at a loop's head, the version
     /// of memory it comes after, which orders reads in the notes.
     stamp: ?Number = null,
+    /// The binder as notes show it, once a hole under it needs that.
+    shown: ?*const Shown = null,
 };
+
+/// The name and stamp of a binder and of those around it, which holes
+/// share. A `let` may get its name later: notes never show it from here,
+/// since a `let` stands for its value. Provisional name.
+const Shown = struct { name: []const u8, stamp: ?Number, depth: usize, outer: ?*const Shown };
 
 /// What a hole claims and where, for its error.
 const Obligation = struct {
@@ -2408,12 +2559,10 @@ const Obligation = struct {
     floor: ?u32 = null,
     /// For an obligation at a loop's head, the path that goes back to it.
     via: ?Via = null,
-    /// The names of the binders in scope by level, which the notes name
-    /// variables by: a loop's parameters and a prong's payload are gone by
-    /// the time `finish` reports.
-    names: ?[]const []const u8 = null,
-    /// The stamps of the same binders.
-    stamps: ?[]const ?Number = null,
+    /// The binders in scope, which the notes name variables by: a loop's
+    /// parameters and a prong's payload are gone by the time `finish`
+    /// reports.
+    shown: ?*const Shown = null,
     /// Whether the obligation is inside a loop.
     in_loop: bool = false,
 };
@@ -2996,6 +3145,9 @@ pub const Translation = struct {
     binders: std.ArrayList(Binder) = .empty,
     /// Searched from the end, so that the latest declaration wins.
     locals: std.ArrayList(Local) = .empty,
+    /// The locals that `save` keeps, those of the innermost place last.
+    /// Provisional name.
+    saved: std.ArrayList(Local) = .empty,
     /// The functions that the body calls, and those of them that are bound,
     /// outermost first.
     callees: std.ArrayList(*Callee) = .empty,
@@ -4423,12 +4575,11 @@ pub const Translation = struct {
     /// each `errdefer` there too if `errors`, and returns. What that code
     /// assigns stays on the path.
     fn exitAfter(t: *Translation, rest: *const Frame, errors: bool, e: Exit) Error!Term {
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const exit = try t.c.arena.create(Exit);
         exit.* = e;
         const term = try t.sequence(.{ .statements = try t.deferredCode(rest, errors, null), .next = null, .exit = exit });
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return term;
     }
 
@@ -4492,7 +4643,7 @@ pub const Translation = struct {
     fn promise(t: *Translation, e: Exit, token: Ast.TokenIndex, value: ?Value, shown: []const u8) Error!Term {
         try t.postconditions(token, if (value) |v| .{ .value = v, .text = shown } else null);
         if (t.unstated_post.len == 0) return t.finished(e);
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const code = try t.c.arena.alloc(Statement, t.unstated_post.len);
         for (t.unstated_post, code) |post, *s| {
             var claim = post.expr.text();
@@ -4505,8 +4656,7 @@ pub const Translation = struct {
             s.* = .{ .node = post.expr.node, .source = try t.conditionSource(post.expr), .role = .{ .claims = claimed_ } };
         }
         const term = try t.sequence(.{ .statements = code, .next = null, .then = try t.kPointer(.{ .left = e }) });
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return term;
     }
 
@@ -5061,7 +5211,7 @@ pub const Translation = struct {
         var name = ty.name();
         const part = "a part of '";
         while (std.mem.startsWith(u8, name, part)) name = name[part.len .. name.len - 1];
-        try t.file.unread.put(t.file.arena, t.offset(token), try t.file.arena.dupe(u8, name));
+        try t.file.output.unread.put(t.file.arena, t.offset(token), try t.file.arena.dupe(u8, name));
     }
 
     /// The outermost array, or pointer to one, an element of which `lhs` is
@@ -6260,14 +6410,13 @@ pub const Translation = struct {
     /// The prong of a `switch` in the core that goes on with `k`. A prong's
     /// assignments stay in it.
     fn arm(t: *Translation, k: *const K, motive: Term) Error!Term {
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const step = t.step;
         _ = try t.bind(.branch, .many, "_", undefined);
         const body = try t.runK(k, motive);
         t.pop();
         t.step = step;
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return body;
     }
 
@@ -6363,7 +6512,7 @@ pub const Translation = struct {
         var vars: std.ArrayList(usize) = .empty;
         try t.assignedIn(&vars, first, last);
         try t.memoryIn(&vars, t.file.tree, first, last);
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const step = t.step;
         const mark = t.binders.items.len;
         try t.assignedParams(vars.items);
@@ -6391,8 +6540,7 @@ pub const Translation = struct {
             t.unbind(t.binders.items.len - 1);
         }
         t.step = step;
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return .{ .level = try t.bind(.let, .many, "_", try t.c.ann(term, ty)), .vars = vars.items };
     }
 
@@ -7342,13 +7490,12 @@ pub const Translation = struct {
         const inner = t.binders.items.len;
         var payload = try t.unpack(try t.ref(.{ .level = level }), payload_ty);
         if (value.promised) |p| payload = try t.assumeEnsures(p.post, p.scope, payload, p.at);
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         if (tag == .@"orelse") if (try t.placeOf(operand)) |place| {
             try t.narrowTo(place, .{ .operand = value.operand, .ty = value.ty, .payload = payload.operand });
         };
         const continued = try t.yielded(try t.yieldedAs(payload, y), y);
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         const succeeded = try t.close(inner, continued);
         t.pop();
         const names: [2][]const u8 = if (tag == .@"orelse") .{ "none", "some" } else .{ "err", "ok" };
@@ -7502,7 +7649,7 @@ pub const Translation = struct {
     /// shows about a place, and `capture`, if given, names it. The locals
     /// are as before afterwards.
     fn withPayload(t: *Translation, k: *const K, motive: Term, payload: Value, narrow: ?Narrowing, capture: ?Capture) Error!Term {
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         if (narrow) |n| {
             const v: Value = .{ .operand = n.value.operand, .ty = n.value.ty, .payload = payload.operand, .variant = n.variant };
             if (n.place) |place| try t.narrowTo(place, v);
@@ -7513,8 +7660,7 @@ pub const Translation = struct {
             if (!std.mem.eql(u8, name, "_")) try t.locals.append(t.c.arena, .{ .name = name, .value = payload, .mutable = false, .ghost = t.source.ghost, .known = c.known });
         }
         const body = try t.runK(k, motive);
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return body;
     }
 
@@ -8158,7 +8304,7 @@ pub const Translation = struct {
         const step = t.step;
         defer t.step = step;
         // Nothing of this stays but the type: what it wrote is forgotten too.
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const binders = t.binders.items.len;
         const obligations = t.obligations.items.len;
         const escapes = t.escapes.items.len;
@@ -8166,7 +8312,8 @@ pub const Translation = struct {
         const writes = t.writes;
         defer {
             t.locals.items.len = locals.len;
-            @memcpy(t.locals.items, locals);
+            @memcpy(t.locals.items, t.saved.items[locals.at..][0..locals.len]);
+            t.saved.shrinkRetainingCapacity(locals.at);
             t.unbind(binders);
             t.obligations.shrinkRetainingCapacity(obligations);
             t.escapes.shrinkRetainingCapacity(@min(escapes, t.escapes.items.len));
@@ -8567,9 +8714,9 @@ pub const Translation = struct {
         // The callee's own check does this for the calls it makes.
         if (t.visit != null) return;
         if (t.indexOf(f)) |index| switch (t.file.functions[index].status) {
-            .unchecked, .malformed => try t.file.unchecked.put(t.file.arena, node, .{ .unit = t.file.index, .decl = t.file.functions[index].node }),
+            .unchecked, .malformed => try t.file.output.unchecked.put(t.file.arena, node, .{ .unit = t.file.index, .decl = t.file.functions[index].node }),
             .checked, .trusted => {},
-        } else if (!f.held or f.status == .unchecked or f.status == .malformed) try t.file.unchecked.put(t.file.arena, node, .{ .unit = f.decl.unit, .decl = f.decl.decl });
+        } else if (!f.held or f.status == .unchecked or f.status == .malformed) try t.file.output.unchecked.put(t.file.arena, node, .{ .unit = f.decl.unit, .decl = f.decl.decl });
         const scope = args.scope;
         const texts = args.texts;
         try t.recursionMeasure(node, f, scope, texts);
@@ -8651,7 +8798,7 @@ pub const Translation = struct {
         for (f.unstated_pre) |e| if (t.source.ghost or e.base != 0) {
             return t.unsupportedAt(t.source.tree.firstToken(node), "call of '{s}', whose contract zct cannot translate", .{f.name});
         };
-        try t.file.unresolved.put(t.file.arena, node, .precondition);
+        try t.file.output.unresolved.put(t.file.arena, node, .precondition);
     }
 
     /// The source of the condition `e` of a contract: its unit's, or the
@@ -8805,7 +8952,7 @@ pub const Translation = struct {
         const visit = try t.c.arena.create(Visit);
         visit.* = .{ .from = from, .depth = if (t.visit) |v| v.depth + 1 else 1, .to = to };
         const mark = t.binders.items.len;
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         const holes = t.obligations.items.len;
         const joining = t.joining;
         const writes = t.writes;
@@ -8813,8 +8960,7 @@ pub const Translation = struct {
         const escapes = t.escapes.items.len;
         const term = t.visiting(f, visit, args, what);
         from.enter(t);
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return term catch |err| {
             if (err != error.Unsupported or t.failed < visit.depth) return err;
             t.failed = std.math.maxInt(u32);
@@ -8898,9 +9044,9 @@ pub const Translation = struct {
     fn handBack(t: *Translation, value: ?Value) Error!Term {
         const visit = t.visit.?;
         const inside = Context.of(t);
-        const locals = try t.c.arena.dupe(Local, t.locals.items);
+        const locals = try t.save();
         t.locals.shrinkRetainingCapacity(t.base);
-        for (locals[t.base..]) |local| if (local.memory != null) try t.locals.append(t.c.arena, local);
+        for (t.saved.items[locals.at..][t.base..locals.len]) |local| if (local.memory != null) try t.locals.append(t.c.arena, local);
         visit.from.enter(t);
         const mark = t.binders.items.len;
         const term = switch (visit.to) {
@@ -8912,8 +9058,7 @@ pub const Translation = struct {
         };
         const closed = try t.close(mark, term);
         inside.enter(t);
-        t.locals.clearRetainingCapacity();
-        try t.locals.appendSlice(t.c.arena, locals);
+        try t.restore(locals);
         return closed;
     }
 
@@ -9381,7 +9526,7 @@ pub const Translation = struct {
             if (signature) |s| constParameter(s.params[i], params.items[first..], addressed.items[first..]);
         }
         try t.called(params.items, addressed.items);
-        try t.file.unresolved.put(t.file.arena, node, gap);
+        try t.file.output.unresolved.put(t.file.arena, node, gap);
         const source = try collapsed(t.file.arena, t.text(node));
         if (signature) |s| if (s.ret != .unknown or s.ret.unknown.node != null) return t.anyValue(s.ret, source);
         return t.anyValue(.{ .unknown = .{ .name = try std.fmt.allocPrint(t.file.arena, "@TypeOf({s})", .{source}), .unit = t.source.unit } }, source);
@@ -10644,7 +10789,7 @@ pub const Translation = struct {
                 _ = try t.callExpression(node);
                 if (!std.mem.eql(u8, t.text(callee_), "std.debug.panic")) return try t.close(mark, try t.absurdAt(first, motive, "", "assumed", true, null));
                 // zct knows all there is to know of it.
-                _ = t.file.unresolved.orderedRemove(node);
+                _ = t.file.output.unresolved.orderedRemove(node);
                 return try t.close(mark, try t.impossible(first, motive));
             },
             else => return null,
@@ -10710,21 +10855,29 @@ pub const Translation = struct {
         // The callee's own check proves it.
         if (t.visit != null) return t.assumedHole(at);
         std.debug.assert(t.obligations.items.len == t.c.holes);
-        const names = try t.c.arena.alloc([]const u8, t.binders.items.len);
-        const stamps = try t.c.arena.alloc(?Number, t.binders.items.len);
-        for (t.binders.items, names, stamps) |b, *name, *s| {
-            name.* = b.name;
-            s.* = b.stamp;
-        }
         try t.obligations.append(t.c.arena, .{
             .offset = at,
             .claim = try std.fmt.allocPrint(t.file.arena, claim, args),
             .kind = kind,
-            .names = names,
-            .stamps = stamps,
+            .shown = try t.shownBinders(),
             .in_loop = t.loops > 0,
         });
         return t.c.hole();
+    }
+
+    /// The binders in scope as notes show them, or null if there is none.
+    fn shownBinders(t: *Translation) Allocator.Error!?*const Shown {
+        const binders = t.binders.items;
+        var i = binders.len;
+        while (i > 0 and binders[i - 1].shown == null) i -= 1;
+        var outer: ?*const Shown = if (i > 0) binders[i - 1].shown else null;
+        for (binders[i..], i..) |*b, depth_| {
+            const shown = try t.c.arena.create(Shown);
+            shown.* = .{ .name = b.name, .stamp = b.stamp, .depth = depth_, .outer = outer };
+            b.shown = shown;
+            outer = shown;
+        }
+        return outer;
     }
 
     /// Wraps the lambdas around `body`, checks the term, and reports each
@@ -10767,8 +10920,17 @@ pub const Translation = struct {
                 try t.file.fail(o.offset, "cannot prove {s} ({s})", .{ o.claim, o.kind });
             }
             var own = names;
-            if (o.names) |snapshot| own.levels = snapshot;
-            if (o.stamps) |snapshot| own.stamps = snapshot;
+            if (o.shown) |innermost| {
+                const own_levels = try t.c.arena.alloc([]const u8, innermost.depth + 1);
+                const stamps = try t.c.arena.alloc(?Number, innermost.depth + 1);
+                var next: ?*const Shown = innermost;
+                while (next) |b| : (next = b.outer) {
+                    own_levels[b.depth] = b.name;
+                    stamps[b.depth] = b.stamp;
+                }
+                own.levels = own_levels;
+                own.stamps = stamps;
+            }
             try t.explainHole(o, u, own);
         }
     }
@@ -11062,6 +11224,23 @@ pub const Translation = struct {
         try t.binders.append(t.c.arena, .{ .kind = kind, .multiplicity = multiplicity, .name = name, .term = term });
         return level;
     }
+
+    /// The locals as they are, for `restore` to put back once a path is
+    /// done. Between the two, each `save` has its own `restore`, or fails.
+    /// Provisional name.
+    fn save(t: *Translation) Allocator.Error!Saved {
+        const at = t.saved.items.len;
+        try t.saved.appendSlice(t.c.arena, t.locals.items);
+        return .{ .at = at, .len = t.locals.items.len };
+    }
+
+    fn restore(t: *Translation, s: Saved) Allocator.Error!void {
+        t.locals.clearRetainingCapacity();
+        try t.locals.appendSlice(t.c.arena, t.saved.items[s.at..][0..s.len]);
+        t.saved.shrinkRetainingCapacity(s.at);
+    }
+
+    const Saved = struct { at: usize, len: usize };
 
     /// Removes the binder of a prong.
     fn pop(t: *Translation) void {

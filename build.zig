@@ -47,6 +47,24 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
+    // zct prints the same with one thread and with several.
+    const same_output = b.addRunArtifact(b.addExecutable(.{
+        .name = "same_output",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/same_output.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "zct", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+                .imports = &.{build_options},
+            }) }},
+        }),
+    }));
+    for ([_][]const u8{ "tests/cases", "examples", "src" }) |files| same_output.addDirectoryArg(b.path(files));
+    test_step.dependOn(&same_output.step);
+
     // `zig build compare` runs the tests and the benchmark again with a zct
     // that records what its normalizer gets, normalizes that with both
     // evaluators, and writes docs/comparison.md.

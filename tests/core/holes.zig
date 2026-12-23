@@ -33,6 +33,10 @@ fn expectUnfilled(source: []const u8, expected: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
+    // As zct has it: what is freed before it is printed shows.
+    c.lists = std.testing.allocator;
+    defer c.nodes.deinit(std.testing.allocator);
+    defer c.evaluated.deinit(std.testing.allocator);
     const term = try zct.syntax.parse(&c, source);
     if (zct.check.infer(&c, .empty, term)) |_| {
         return error.TestExpectedError;
@@ -105,7 +109,7 @@ test "a hole that needs more cases than the limit makes the checker give up" {
     // way to choose them to tell: 63 cases for five numbers, and 127 for
     // six, past the default limit of 64.
     const Sum = struct {
-        fn of(comptime names: []const u8) []const u8 {
+        fn of(comptime names: []const u8, comptime impossible: bool) []const u8 {
             var vars: []const u8 = "";
             var facts: []const u8 = "";
             var binders: []const u8 = "";
@@ -118,14 +122,14 @@ test "a hole that needs more cases than the limit makes the checker give up" {
                 sum = "add(" ++ x ++ ", " ++ sum ++ ")";
             }
             for (names) |n| binders = binders ++ "|_" ++ [_]u8{n} ++ "| ";
-            return "@as(" ++ vars ++ facts ++ "le(7, " ++ sum ++ ") -> le(8, " ++ sum ++ "), " ++ binders ++ "|s| ?)";
+            return "@as(" ++ vars ++ facts ++ (if (impossible) "Eq(Int, " ++ sum ++ ", 7) -> union(enum) {}, " else "le(7, " ++ sum ++ ") -> le(8, " ++ sum ++ "), ") ++ binders ++ "|s| ?)";
         }
     };
     var fine_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer fine_arena.deinit();
     var fine: Core = .init(fine_arena.allocator());
-    _ = try zct.check.infer(&fine, .empty, try zct.syntax.parse(&fine, comptime Sum.of("abcde")));
-    const six = comptime Sum.of("abcdef");
+    _ = try zct.check.infer(&fine, .empty, try zct.syntax.parse(&fine, comptime Sum.of("abcde", false)));
+    const six = comptime Sum.of("abcdef", false);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var c: Core = .init(arena.allocator());
@@ -138,4 +142,6 @@ test "a hole that needs more cases than the limit makes the checker give up" {
     };
     const sum = "add(#7, add(#8, add(#9, add(#10, add(#11, add(#12, 0))))))";
     try expectUnfilled(six, "?0 le(8, " ++ sum ++ ") from " ++ facts ++ "le(7, " ++ sum ++ ") gave up");
+    // A goal that no fact is about: all of them count.
+    try expectUnfilled(comptime Sum.of("abcdef", true), "?0 union(enum) {} from Int, Int, Int, Int, Int, Int, " ++ facts ++ "Eq(Int, " ++ sum ++ ", 7) gave up");
 }

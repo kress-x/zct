@@ -413,7 +413,10 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
             return release(c, ctx, n.multiplicity);
         },
         .hole => |number| {
-            const facts = try c.arena.alloc(*const Value, ctx.depth);
+            // Most holes are proven, and need the facts no more.
+            const lists = c.lists orelse c.arena;
+            const facts = try lists.alloc(*const Value, ctx.depth);
+            defer lists.free(facts);
             var cell = ctx.types;
             for (0..ctx.depth) |i| {
                 facts[ctx.depth - 1 - i] = cell.?.value;
@@ -423,8 +426,9 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.GaveUp => {
                     const out = ctx.unfilled orelse return error.GaveUp;
-                    const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, facts, ty), .values = null };
-                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .claims = try claims(c, ctx), .why = why, .gave_up = true });
+                    const scope = try c.arena.dupe(*const Value, facts);
+                    const why: arith.Unproven = .{ .facts = try arith.relatedFacts(c, c.arena, ctx.depth, scope, ty), .values = null };
+                    return out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = scope, .claims = try claims(c, ctx), .why = why, .gave_up = true });
                 },
             };
             const why = switch (verdict) {
@@ -432,7 +436,7 @@ pub fn check(c: *Core, ctx: Context, t: Term, ty: *const Value) Error!void {
                 .unproven => |why| why,
             };
             const out = ctx.unfilled orelse return error.UnfilledHole;
-            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = facts, .claims = try claims(c, ctx), .why = why });
+            try out.append(c.arena, .{ .hole = number, .goal = ty, .depth = ctx.depth, .scope = try c.arena.dupe(*const Value, facts), .claims = try claims(c, ctx), .why = why });
         },
         .record => |fields| {
             const record = try expose(c, ty);

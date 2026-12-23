@@ -384,7 +384,9 @@ pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const Fil
     defer timing.leave(outer);
     var states = std.heap.ArenaAllocator.init(gpa);
     defer states.deinit();
-    var solver: Solver = .{ .gpa = gpa, .arena = arena, .state_arena = states.allocator() };
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var solver: Solver = .{ .scratch = &scratch, .arena = arena, .state_arena = states.allocator() };
     for (flows, 0..) |flow, i| {
         const entry = try solver.by_key.getOrPutValue(solver.state_arena, flow.key, .empty);
         try entry.value_ptr.append(solver.state_arena, @intCast(i));
@@ -530,7 +532,8 @@ const max_rounds = 8;
 const max_depth = 6;
 
 const Solver = struct {
-    gpa: Allocator,
+    /// For one analysis, and then the next.
+    scratch: *std.heap.ArenaAllocator,
     /// For the messages.
     arena: Allocator,
     /// For the summaries.
@@ -555,9 +558,8 @@ const Solver = struct {
     }
 
     fn analyze(s: *Solver, flow: *Flow, messages: *std.ArrayList(Message)) Allocator.Error!Summary {
-        var own_arena = std.heap.ArenaAllocator.init(s.gpa);
-        defer own_arena.deinit();
-        var a: Analysis = .{ .solver = s, .flow = flow, .arena = own_arena.allocator() };
+        defer _ = s.scratch.reset(.{ .retain_with_limit = 16 << 20 });
+        var a: Analysis = .{ .solver = s, .flow = flow, .arena = s.scratch.allocator() };
         return a.run(messages);
     }
 };

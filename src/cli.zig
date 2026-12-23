@@ -9,7 +9,9 @@ const annotations = @import("annotations.zig");
 const translate = @import("translate.zig");
 const ownership = @import("ownership.zig");
 const timing = @import("timing.zig");
+const escalation = @import("escalation.zig");
 const digest = @import("digest.zig");
+const record = @import("inet/record.zig");
 const build_options = @import("build_options");
 
 /// The process exit status.
@@ -23,7 +25,7 @@ pub const Status = enum(u8) {
 };
 
 const usage =
-    \\usage: zct check [--borrows error|warning] [--expect-digest <file>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
+    \\usage: zct check [--borrows error|warning] [--expect-digest <file>] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
     \\       zct laws [--module <name>=<path>]... <paths...>
     \\
 ;
@@ -55,8 +57,14 @@ const Command = enum { check, laws };
 
 /// Runs zct with `args`, the arguments after the program name, resolving
 /// paths against `cwd`. What `zct laws` is asked for goes to `stdout`, and
-/// every message to `stderr`.
+/// every message to `stderr`. `gpa` must be safe to use from several threads.
 pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) (Io.Writer.Error || Allocator.Error)!Status {
+    return runAfter(gpa, io, cwd, args, stdout, stderr, escalation.time);
+}
+
+/// `run`, which uses more than one thread once checking has taken `alone`.
+/// Provisional name.
+pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer, alone: Io.Duration) (Io.Writer.Error || Allocator.Error)!Status {
     const command = std.meta.stringToEnum(Command, if (args.len > 0) args[0] else "") orelse {
         try stderr.writeAll(usage);
         return .cannot_run;
@@ -71,6 +79,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
     var zig_lib_dir: []const u8 = build_options.zig_lib_dir;
     var digest_path: ?[]const u8 = null;
     var borrows: ownership.Level = .@"error";
+    var jobs: ?usize = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg: []const u8 = args[i];
@@ -98,6 +107,15 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
                 try stderr.writeAll("zct: error: '--borrows' takes 'error' or 'warning'\n" ++ usage);
                 return .cannot_run;
             };
+            continue;
+        }
+        if (command == .check and std.mem.eql(u8, arg, "--jobs")) {
+            i += 1;
+            jobs = std.fmt.parseInt(usize, if (i < args.len) args[i] else "", 10) catch 0;
+            if (jobs == 0) {
+                try stderr.writeAll("zct: error: '--jobs' takes a whole number of at least 1\n" ++ usage);
+                return .cannot_run;
+            }
             continue;
         }
         const value = if (std.mem.eql(u8, arg, "--module")) value: {
@@ -179,7 +197,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
     }
     var status: Status = .ok;
     // Parsing a file may load the files it imports, after it.
-    var units: translate.Units = .{ .arena = arena };
+    var units: translate.Units = .{ .arena = arena, .io = io };
     var unit_files: std.ArrayList(u32) = .empty;
     var file: u32 = 0;
     while (file < loader.loaded.items.len) : (file += 1) {
@@ -193,7 +211,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         }
         const blocks = try annotations.scan(arena, loaded.tree, &loaded.messages);
         loaded.unit = @intCast(units.list.items.len);
-        try units.list.append(arena, .{ .tree = loaded.tree, .blocks = blocks, .containers = try translate.containersOf(arena, loaded.tree) });
+        try units.list.append(arena, .{ .tree = loaded.tree, .blocks = blocks, .containers = try translate.containersOf(arena, loaded.tree), .operators = try translate.operatorsOf(arena, loaded.tree) });
         try unit_files.append(arena, file);
         const tree = loaded.tree;
         for (0..tree.tokens.len -| 3) |t_| {
@@ -263,12 +281,18 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
     const Note = struct { file: u32, message: source.Message };
     var notes: std.ArrayList(Note) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (loader.loaded.items, 0..) |*loaded, own| {
-        const unit = loaded.unit orelse continue;
-        var summary: translate.Summary = .{};
+    const checked_files = try arena.alloc(translate.Checked, unit_files.items.len);
+    for (unit_files.items, checked_files, 0..) |index, *to, unit| to.* = .{ .unit = @intCast(unit), .messages = loader.loaded.items[index].messages };
+    {
         const outer = timing.enter(.translate);
-        try translate.checkFile(gpa, arena, &units, unit, &loaded.messages, &summary);
-        timing.leave(outer);
+        defer timing.leave(outer);
+        // The recorder of the normalizer's terms has one state for all threads.
+        const threads = if (record.enabled) 1 else jobs orelse std.Thread.getCpuCount() catch 1;
+        try translate.checkFiles(gpa, arena, &units, checked_files, .init(io, threads, alone));
+    }
+    for (unit_files.items, checked_files) |own, file_| {
+        loader.loaded.items[own].messages = file_.messages;
+        const summary = file_.summary;
         checked += summary.checked;
         laws += summary.laws;
         trusted += summary.trusted;
@@ -276,7 +300,7 @@ pub fn run(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8, stdo
         calls_from_unchecked += summary.calls_from_unchecked;
         unchecked_operations += summary.unchecked_operations;
         for (summary.notes.items) |message| {
-            const in: u32 = if (message.unit) |u| unit_files.items[u] else @intCast(own);
+            const in: u32 = if (message.unit) |u| unit_files.items[u] else own;
             const key = try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ in, message.offset, message.text });
             if ((try seen.getOrPut(arena, key)).found_existing) continue;
             try notes.append(arena, .{ .file = in, .message = message });
@@ -578,6 +602,41 @@ const util_zig: [2][]const u8 = .{
     \\}
     \\
 };
+
+test "functions that ask for more instances than there may be get the error at the same call on any number of threads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `first` makes 20 instances of `same`, and `second` 20 others, of which
+    // 12 fit. `third` calls only instances that both made.
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "//@ check\nfn same(comptime T: type, x: T) T {\n    return x;\n}\n");
+    for ([_][3]usize{ .{ 1, 21, 1 }, .{ 21, 41, 2 }, .{ 11, 33, 3 } }) |range| {
+        try text.print(a, "//@ check\nfn f{d}() void {{\n", .{range[2]});
+        for (range[0]..range[1]) |bits| try text.print(a, "    _ = same(u{d}, 0);\n", .{bits});
+        try text.appendSlice(a, "}\n");
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = text.items });
+    for ([_][:0]const u8{ "1", "2", "8" }) |jobs| {
+        var stdout: Io.Writer.Allocating = .init(a);
+        var stderr: Io.Writer.Allocating = .init(a);
+        const status = try runAfter(testing.allocator, testing.io, tmp.dir, &.{ "check", "--jobs", jobs, "a.zig" }, &stdout.writer, &stderr.writer, .zero);
+        try testing.expectEqual(.errors, status);
+        const found = stderr.written();
+        try testing.expect(std.mem.startsWith(u8, found, "a.zig:42:9: error: unsupported construct: call of 'same', which would make more than 32 instances of it\n"));
+        try testing.expectEqual(1, std.mem.count(u8, found, ": error: "));
+        try testing.expect(std.mem.indexOf(u8, found, "zct: 4 functions checked,") != null);
+    }
+}
+
+test "'--jobs' takes a whole number of at least 1" {
+    for ([_][]const [:0]const u8{ &.{ "check", "--jobs", "0", "src" }, &.{ "check", "--jobs", "two", "src" }, &.{ "check", "--jobs", "-1", "src" }, &.{ "check", "src", "--jobs" } }) |args| {
+        try expectRun(.cannot_run, args, true, "zct: error: '--jobs' takes a whole number of at least 1\n" ++ usage);
+    }
+    try expectRun(.ok, &.{ "check", "--jobs", "3", "src" }, false, "zct: 0 functions checked");
+}
 
 test "a call through a named module is checked against the callee's precondition" {
     try expectFiles(&.{

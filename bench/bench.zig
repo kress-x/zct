@@ -54,6 +54,7 @@ pub fn main(init: std.process.Init) !u8 {
     const summary = std.mem.trimEnd(u8, output.written(), "\n");
     std.debug.print("bench: {s}\n", .{summary[if (std.mem.lastIndexOfScalar(u8, summary, '\n')) |i| i + 1 else 0..]});
     std.debug.print("bench: {d}.{d:0>3}s total, budget {d}.{d:0>3}s\n", .{ total / std.time.ns_per_s, total / std.time.ns_per_ms % 1000, budget_ms / 1000, budget_ms % 1000 });
+    std.debug.print("bench: the time of all threads together in each phase, and its share of the total:\n", .{});
     for (std.enums.values(timing.Phase)) |phase| {
         const spent = timing.spent.get(phase);
         std.debug.print("  {s:<14} {d:>4}.{d:0>3}ms {d:>3}%\n", .{ label(phase), spent / std.time.ns_per_ms, spent / std.time.ns_per_us % 1000, if (total == 0) 0 else spent * 100 / total });

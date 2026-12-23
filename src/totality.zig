@@ -130,6 +130,12 @@ pub fn classifyAll(arena: Allocator, inputs: []const Input) Allocator.Error![]co
     var n: u32 = 0;
     for (inputs, files) |input, *c| {
         c.* = .{ .arena = arena, .tree = input.tree, .blocks = input.blocks, .imports = input.imports, .file_wide = annotations.fileWide(input.blocks), .first = n };
+        for (input.tree.rootDecls()) |node| {
+            const decl = input.tree.fullVarDecl(node) orelse continue;
+            const entry = try c.at_top.getOrPut(arena, input.tree.tokenSlice(decl.ast.mut_token + 1));
+            // The first, as `declared` finds it.
+            if (!entry.found_existing) entry.value_ptr.* = node;
+        }
         try c.container(input.tree.rootDecls());
         n += @intCast(c.functions.items.len);
     }
@@ -231,7 +237,7 @@ const Graph = struct {
                     const path = try c.path(tree, node) orelse continue;
                     if (path.len != 2) continue;
                     const u = c.importedFile(path[0]) orelse continue;
-                    if (isVariable(g.files[u].tree, g.files[u].tree.rootDecls(), path[1])) g.impure[caller] = true;
+                    if (g.files[u].isVariableAtTop(path[1])) g.impure[caller] = true;
                 },
                 else => {},
             }
@@ -248,7 +254,7 @@ const Graph = struct {
                     if (tree.tokenTag(token - 1) == .period) continue;
                     const name = tree.tokenSlice(token);
                     const members = g.function(caller).container;
-                    if (std.mem.eql(u8, name, "undefined") or isVariable(tree, members, name) or isVariable(tree, tree.rootDecls(), name)) g.impure[caller] = true;
+                    if (std.mem.eql(u8, name, "undefined") or c.isVariableAtTop(name) or (members.ptr != tree.rootDecls().ptr and isVariable(tree, members, name))) g.impure[caller] = true;
                 },
                 else => {},
             }
@@ -491,6 +497,9 @@ const Classifier = struct {
     functions: std.ArrayList(Function) = .empty,
     by_node: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
     in_returned: bool = false,
+    /// The declarations with `const` or `var` at the top of the file, by
+    /// their name.
+    at_top: std.StringHashMapUnmanaged(Node.Index) = .empty,
     /// The functions of each name, by their number.
     named: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     /// See `Graph.reached`.
@@ -536,6 +545,12 @@ const Classifier = struct {
         };
     }
 
+    /// Whether the file declares a `var` called `name` at its top.
+    fn isVariableAtTop(c: *const Classifier, name: []const u8) bool {
+        const node = c.at_top.get(name) orelse return false;
+        return c.tree.tokenTag(c.tree.fullVarDecl(node).?.ast.mut_token) == .keyword_var;
+    }
+
     /// The function called `name` among `members` or at the top of the
     /// file.
     fn find(c: *Classifier, members: []const Node.Index, name: []const u8) ?u32 {
@@ -550,7 +565,7 @@ const Classifier = struct {
         if (!try dotted(c.arena, tree, node, &names)) return null;
         // A constant may stand for another, but not for itself.
         for (0..8) |_| {
-            const decl = declared(c.tree, c.tree.rootDecls(), names.items[0]) orelse break;
+            const decl = c.tree.fullVarDecl(c.at_top.get(names.items[0]) orelse break).?;
             if (c.tree.tokenTag(decl.ast.mut_token) != .keyword_const) break;
             var prefix: std.ArrayList([]const u8) = .empty;
             if (!try dotted(c.arena, c.tree, decl.ast.init_node.unwrap() orelse break, &prefix)) break;
@@ -595,7 +610,7 @@ const Classifier = struct {
     /// The members of the container of the file called `name` in `f`.
     fn membersOf(c: *Classifier, f: *const Function, name: []const u8) ?[]const Node.Index {
         const tree = c.tree;
-        const decl = declared(tree, f.container, name) orelse declared(tree, tree.rootDecls(), name) orelse return null;
+        const decl = declared(tree, f.container, name) orelse tree.fullVarDecl(c.at_top.get(name) orelse return null).?;
         const value = decl.ast.init_node.unwrap() orelse return null;
         if (isThis(tree, value)) return f.container;
         var buffer: [2]Node.Index = undefined;

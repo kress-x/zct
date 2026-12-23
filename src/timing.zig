@@ -4,8 +4,9 @@
 //! Timing is off until `start`; then each change of phase reads the clock
 //! once, and entering the phase that is already running costs a comparison.
 //! A phase's time excludes the phases it calls: time in the normalizer
-//! while the checker runs counts as normalization. zct runs on one thread,
-//! so the state is global.
+//! while the checker runs counts as normalization. Each thread keeps its own
+//! time, and `spent` is that of all threads together, which may be more than
+//! the time that passed.
 
 const std = @import("std");
 const Io = std.Io;
@@ -29,26 +30,43 @@ pub const Phase = enum {
     ownership,
 };
 
-/// The nanoseconds spent in each phase since `start`.
+/// The nanoseconds that all threads spent in each phase since `start`, once
+/// they have left with `part` or `stop`.
 pub var spent: std.EnumArray(Phase, u64) = .initFill(0);
 
+/// Changes only while no other thread works.
 var io: ?Io = null;
-var current: Phase = .other;
-var since: Io.Timestamp = .zero;
 
-/// Starts timing, with no time spent yet.
+threadlocal var own: std.EnumArray(Phase, u64) = .initFill(0);
+threadlocal var current: Phase = .other;
+threadlocal var since: Io.Timestamp = .zero;
+
+/// Starts timing, with no time spent yet, and this thread in it.
 pub fn start(clock_io: Io) void {
     io = clock_io;
     spent = .initFill(0);
+    join();
+}
+
+/// Stops timing, counting the time of this thread.
+pub fn stop() void {
+    part();
+    io = null;
+}
+
+/// Starts the time of a thread besides the one that called `start`.
+pub fn join() void {
+    const clock_io = io orelse return;
+    own = .initFill(0);
     current = .other;
     since = Io.Clock.awake.now(clock_io);
 }
 
-/// Stops timing, counting the time since the last change of phase.
-pub fn stop() void {
+/// Counts the time of this thread, which has no more work.
+pub fn part() void {
     if (io == null) return;
     switchTo(.other);
-    io = null;
+    for (std.enums.values(Phase)) |phase| _ = @atomicRmw(u64, spent.getPtr(phase), .Add, own.get(phase), .monotonic);
 }
 
 /// Enters `phase`, returning the phase to pass to `leave` when it ends:
@@ -66,7 +84,7 @@ pub fn leave(outer: Phase) void {
 
 fn switchTo(phase: Phase) void {
     const now = Io.Clock.awake.now(io.?);
-    spent.getPtr(current).* += @intCast(since.durationTo(now).nanoseconds);
+    own.getPtr(current).* += @intCast(since.durationTo(now).nanoseconds);
     since = now;
     current = phase;
 }
