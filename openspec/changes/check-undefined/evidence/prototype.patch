@@ -1,0 +1,133 @@
+diff --git a/src/translate.zig b/src/translate.zig
+index 5964e53..e7b69c9 100644
+--- a/src/translate.zig
++++ b/src/translate.zig
+@@ -3130,6 +3130,8 @@ pub const Local = struct {
+     /// code assigned a field of it: zct proves its rule at its first use.
+     /// Provisional name.
+     unset: ?enum { whole, part } = null,
++    /// PROTOTYPE: nothing was written to it since `= undefined`.
++    junk: bool = false,
+ };
+ 
+ /// An allocation that only the `const` local `name` points at, which is
+@@ -3704,7 +3706,10 @@ fn isAssignmentNode(tag: Node.Tag) bool {
+ }
+ 
+ /// The translation of one function.
++const keep_loops = false; // PROTOTYPE
++
+ pub const Translation = struct {
++    keep_junk: bool = false,
+     file: File,
+     c: *Core,
+     /// The function's index in `File.functions`, its `fn_decl`, the members
+@@ -6187,7 +6192,7 @@ pub const Translation = struct {
+                     t.binders.items[level].name = name;
+                 };
+                 const known = if (mutable) false else try t.comptimeKnown(init);
+-                try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = mutable, .ghost = ghost, .known = known, .unset = if (mutable and isUndefined(tree, init) and try t.holdsRuled(value.ty)) .whole else null });
++                try t.locals.append(t.c.arena, .{ .name = name, .value = value, .mutable = mutable, .ghost = ghost, .known = known, .unset = if (mutable and isUndefined(tree, init) and try t.holdsRuled(value.ty)) .whole else null, .junk = isUndefined(tree, init) and !ghost });
+                 if (!mutable and !ghost) try t.ownMemory(name, value, init);
+                 return null;
+             },
+@@ -6373,6 +6378,7 @@ pub const Translation = struct {
+ 
+     fn assignLocal(t: *Translation, index: usize, value: Value) Allocator.Error!void {
+         t.locals.items[index].value = value;
++        t.locals.items[index].junk = false;
+         t.locals.items[index].narrowed = &.{};
+         try t.localWritten(index);
+     }
+@@ -6471,6 +6477,7 @@ pub const Translation = struct {
+             if (!local.mutable and local.value.ty == .unknown and !t.source.ghost) return t.unreadWrite(tree.firstToken(lhs), rhs, local.value.ty);
+         };
+         const index = try t.assignee(root);
++        t.locals.items[index].junk = false;
+         const bare = t.bare;
+         defer t.bare = bare;
+         const unset = t.locals.items[index].unset != null;
+@@ -7415,7 +7422,9 @@ pub const Translation = struct {
+     /// `count`, and a proof of each bound and invariant. Points each local of `vars`
+     /// at its parameter, and returns the counter's level.
+     fn loopParams(t: *Translation, vars: []const usize, count: ?Value, bounds: []const Bound, invariants: []const Invariant, name: []const u8) Error!u32 {
++        t.keep_junk = keep_loops;
+         try t.assignedParams(vars);
++        t.keep_junk = false;
+         const n: Operand = .{ .level = try t.bind(.lambda, .many, name, try t.c.builtin(.Int)) };
+         _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.c.int(0), try t.ref(n) }));
+         if (count) |c| _ = try t.bind(.lambda, .zero, "_", try t.call(.le, &.{ try t.ref(n), try t.ref(c.operand) }));
+@@ -7976,6 +7985,7 @@ pub const Translation = struct {
+     fn assignedParams(t: *Translation, vars: []const usize) Allocator.Error!void {
+         for (vars) |index| {
+             const local = &t.locals.items[index];
++            if (!t.keep_junk) local.junk = false;
+             const x: Operand = .{ .level = try t.bind(.lambda, .many, local.name, try t.coreType(local.value.ty)) };
+             if (local.memory != null) t.binders.items[x.level].stamp = t.newVersion();
+             local.value.operand = x;
+@@ -9225,6 +9235,45 @@ pub const Translation = struct {
+         return value;
+     }
+ 
++    /// PROTOTYPE.
++    fn junkRead(t: *Translation, index: usize, token: Ast.TokenIndex) Allocator.Error!void {
++        const tree = t.source.tree;
++        const next = tree.tokenTag(token + 1);
++        if (token > 0 and tree.tokenTag(token - 1) == .ampersand) {
++            t.locals.items[index].junk = false;
++            return;
++        }
++        if (next == .period and tree.tokenTag(token + 2) == .identifier) {
++            if (std.mem.eql(u8, tree.tokenSlice(token + 2), "len")) return;
++            if (tree.tokenTag(token + 3) == .l_paren) {
++                t.locals.items[index].junk = false;
++                return;
++            }
++        }
++        if (next == .l_bracket) {
++            var nest: usize = 0;
++            var i = token + 1;
++            while (true) : (i += 1) switch (tree.tokenTag(i)) {
++                .l_bracket => nest += 1,
++                .r_bracket => {
++                    nest -= 1;
++                    if (nest == 0) break;
++                },
++                .ellipsis2 => if (nest == 1) {
++                    t.locals.items[index].junk = false;
++                    return;
++                },
++                else => {},
++            };
++            if (tree.tokenTag(i + 1) == .equal) {
++                t.locals.items[index].junk = false;
++                return;
++            }
++        }
++        t.locals.items[index].junk = false;
++        try t.file.fail(t.offset(token), "UNDEF read of '{s}' ({s})", .{ t.locals.items[index].name, @tagName(t.locals.items[index].value.ty) });
++    }
++
+     fn evaluate(t: *Translation, node: Node.Index) Error!Value {
+         const tree = t.source.tree;
+         if (t.splitsHere(node)) {
+@@ -9260,7 +9309,10 @@ pub const Translation = struct {
+             },
+             .identifier => {
+                 const name = totality.plainName(tree.tokenSlice(tree.nodeMainToken(node)));
+-                if (t.localIndex(name)) |index| return t.locals.items[index].value;
++                if (t.localIndex(name)) |index| {
++                    if (t.locals.items[index].junk) try t.junkRead(index, tree.nodeMainToken(node));
++                    return t.locals.items[index].value;
++                }
+                 if (t.findConstant(name)) |value| return value;
+                 if (std.mem.eql(u8, name, "true")) return .{ .operand = .{ .boolean = true }, .ty = .bool };
+                 if (std.mem.eql(u8, name, "false")) return .{ .operand = .{ .boolean = false }, .ty = .bool };
+@@ -11188,6 +11240,7 @@ pub const Translation = struct {
+         const tree = t.source.tree;
+         address.* = null;
+         const root = try t.localHolding(operand);
++        if (root) |index| t.locals.items[index].junk = false;
+         // Its own claims, such as that an index is in bounds.
+         const child = if (root != null and tree.nodeTag(operand) == .identifier) t.locals.items[root.?].value.ty else (try t.expression(operand)).ty;
+         const mutable = try t.mutablePlace(operand);

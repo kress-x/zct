@@ -1,0 +1,42 @@
+//@ check
+const std = @import("std");
+
+const Counter = struct {
+    n: u64 = 0,
+    fn run(self: *Counter) void {
+        self.n +%= 1;
+    }
+};
+pub fn race() !u64 {
+    var c: Counter = .{};
+    const t = try std.Thread.spawn(.{}, Counter.run, .{&c});
+    c.n +%= 1;
+    t.join();
+    return c.n;
+}
+pub fn escapes() !void {
+    var c: Counter = .{};
+    const t = try std.Thread.spawn(.{}, Counter.run, .{&c});
+    t.detach();
+}
+pub fn neverJoined() !void {
+    const t = try std.Thread.spawn(.{}, idle, .{});
+    _ = t;
+}
+fn idle() void {}
+const Locked = struct {
+    mutex: std.Io.Mutex = .init,
+    n: u64 = 0,
+    pub fn bad(self: *Locked) void {
+        self.n +%= 1;
+    }
+    pub fn good(self: *Locked, io: std.Io) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        self.n +%= 1;
+    }
+    pub fn forgets(self: *Locked, io: std.Io) !void {
+        try self.mutex.lock(io);
+        self.n +%= 1;
+    }
+};

@@ -1,0 +1,22 @@
+//@ check
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Box = struct {
+    buf: []u8,
+    pub fn deinit(self: *Box, gpa: Allocator) void {
+        gpa.free(self.buf);
+    }
+    pub fn reset(self: *Box, gpa: Allocator, n: usize) !void {
+        self.buf = try gpa.alloc(u8, n);
+    }
+};
+pub fn popLeak(gpa: Allocator, list: *std.ArrayList([]u8)) void {
+    _ = gpa;
+    _ = list.pop();
+}
+pub fn clearLeak(gpa: Allocator) !void {
+    var l: std.ArrayList(Box) = .empty;
+    defer l.deinit(gpa);
+    try l.append(gpa, .{ .buf = try gpa.alloc(u8, 3) });
+    l.clearRetainingCapacity();
+}

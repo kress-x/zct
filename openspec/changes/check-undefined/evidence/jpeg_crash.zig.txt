@@ -1,0 +1,22 @@
+const std = @import("std");
+const Image = @import("Image.zig");
+test "scan names a component the frame lacks" {
+    const gpa = std.testing.allocator;
+    var img = try Image.create(gpa, 16, 16, .rgb24);
+    defer img.deinit(gpa);
+    @memset(img.pixels.rgb24, .{ .r = 10, .g = 200, .b = 90 });
+    const buf = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(buf);
+    const out = try img.writeToMemory(gpa, buf, .{ .jpeg = .{ .quality = 90 } });
+    var good = try Image.fromMemory(gpa, out);
+    good.deinit(gpa);
+    const bytes = buf[0..out.len];
+    const sos = std.mem.indexOf(u8, bytes, "\xff\xda").?;
+    std.debug.print("SOS {x}\n", .{bytes[sos .. sos + 14]});
+    bytes[sos + 5 + 2] = 99; // the id of the second component
+    if (Image.fromMemory(gpa, bytes)) |i| {
+        var j = i;
+        j.deinit(gpa);
+        std.debug.print("no error\n", .{});
+    } else |e| std.debug.print("error {t}\n", .{e});
+}
