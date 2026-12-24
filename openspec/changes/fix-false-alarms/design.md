@@ -65,12 +65,16 @@ User time in seconds, one thread, five runs each, all three fixes included:
 | `std/crypto/aes/soft.zig` | 4.99 to 5.02 | 5.48 to 5.50 | 5.09 to 5.13 |
 | `std/zig/parser_generated_oracle.zig` | 0.61 to 0.63 | 0.91 | 0.55 to 0.56 |
 
-`std/crypto/argon2.zig` misses the limit that no file takes 1.5 times as long: 0.03 to 0.04 s before, 0.09 to 0.10 s after. It is the only such file, and its 0.06 s go to products of facts (D2). ⚠️ Task 4.2 stays open until Chris accepts it or it is made faster.
+`std/crypto/argon2.zig` misses the limit that no file takes 1.5 times as long: 0.04 s before, 0.09 to 0.10 s after. It is the only such file. Chris accepted that on 2026-12-24 if it can be justified, and it can:
+
+- All of it is one function, `indexAlpha`, which multiplies `segments` by three different values, on paths that five `if`s split. Before D1 those products had nothing to do with each other. Now zct sees what they share, so more facts belong to each claim. D1 takes the file from 720 to 1,520 million instructions, and D2 adds 130. An earlier version of this paragraph blamed D2.
+- It removes 4 of the file's 56 errors, two of them in that function, and all four were false alarms.
+- Over all of Zig's library, products and impossible paths take 4% more instructions and no measurable time: 5.53 to 6.46 s against 5.55 to 5.97 s, five runs each on one core. They remove 88 of 9,468 distinct errors and add none.
 
 ## Risks / Trade-offs
 
 - [A mistake in D1 or D2 could accept a wrong program] → A test compares the solver with brute force over small numbers for random facts and products, and each fixed case has a buggy twin that must still fail.
-- [A claim with many products takes long] → The rounds and the number of new facts are fixed. No file of Zig's library may take 1.5 times as long as before.
+- [A claim with many products takes long] → The rounds and the number of new facts are fixed. No file of Zig's library may take 1.5 times as long as before, except `std/crypto/argon2.zig` (D4).
 - [A contradiction in zct's own facts would now hide errors] → Task 2.2 listed every path called impossible on zct's own source and in Zig's library: one, which is right.
 - [Slower] → At most 5% more time on zct's own source and 10% on `std/crypto/aes/soft.zig`, which reads much of the library, over five runs each. The first two fixes alone take 2.81 against 2.82 s and 5.30 against 5.02 s.
 

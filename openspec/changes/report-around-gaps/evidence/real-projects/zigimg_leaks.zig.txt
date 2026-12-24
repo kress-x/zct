@@ -1,0 +1,27 @@
+const std = @import("std");
+const zigimg = @import("zigimg");
+const T = std.testing;
+fn load(a: std.mem.Allocator, bytes: []const u8) !void {
+    var img = zigimg.Image.fromMemory(a, bytes) catch |e| return if (e == error.OutOfMemory) e else {};
+    img.deinit(a);
+}
+test "raw pixels, unsupported format" {
+    var img = zigimg.Image.fromRawPixels(T.allocator, 2, 2, &.{ 1, 2, 3, 4 }, .indexed8) catch |e| return std.debug.print("rejected {s}\n", .{@errorName(e)});
+    img.deinit(T.allocator);
+}
+test "control ppm" {
+    try T.checkAllAllocationFailures(T.allocator, load, .{"P3\n1 1\n255\n1 2 3\n"});
+}
+test "pam comment" {
+    try T.checkAllAllocationFailures(T.allocator, load, .{"P7\n# hello\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x01"});
+}
+fn dup(a: std.mem.Allocator) !void {
+    var img = try zigimg.Image.create(a, 2, 2, .rgb24);
+    defer img.deinit(a);
+    try img.animation.frames.append(a, .{ .pixels = img.pixels, .duration = 0, .disposal = 0 });
+    var c = try img.dupe(a);
+    c.deinit(a);
+}
+test "dupe" {
+    try T.checkAllAllocationFailures(T.allocator, dup, .{});
+}

@@ -1,0 +1,110 @@
+
+##### http.zig a7f4ee5 2024-02-05 attempt to fix double free  files=1
+  errors 47 -> 48, on touched lines 0
+
+##### http.zig cfc9987 2024-01-03 fix double free when growing buffer  files=1
+  errors 10 -> 10, on touched lines 0
+
+##### websocket.zig 5afb9a3 2026-12-01 guard against overflow on large payloads  files=2
+  errors 66 -> 66, on touched lines 0
+
+##### websocket.zig e1f0ab4 2026-11-22 Fix use-after-free and lost wakeup when stopping the server (#117)  files=1
+  errors 28 -> 28, on touched lines 0
+
+##### libvaxis cf6e419 2026-12-09 c_api: free a paste still being collected when freeing the parser  files=1
+  errors 89 -> 89, on touched lines 0
+
+##### libvaxis 35252a3 2026-11-11 gwidth: saturate the width of a string wider than u16  files=1
+  errors 6 -> 4, on touched lines 3
+  L src/gwidth.zig:106 cannot prove total + @max(0, width) <= 65535 (u16 overflow) 
+  L src/gwidth.zig:123 unsupported construct: operand of '@max' that zct cannot tell is known at compile time or not (still there)
+  L src/gwidth.zig:131 cannot prove result + gwidth(s, .unicode) <= 65535 (u16 overflow) 
+
+##### libvaxis a367b89 2026-05-25 fix(vxfw): out of bounds panic on ScrollBars  files=1
+  errors 10 -> 10, on touched lines 0
+
+##### libvaxis 8d842c8 2024-05-12 Added some various integer overflow protections  files=3
+  errors 49 -> 48, on touched lines 1
+  L src/Window.zig:436 cannot prove col + w <= 18446744073709551615 (usize overflow) (still there)
+
+##### libvaxis 3a382ea 2024-06-10 widgets(terminal): fix overflow in CUP  files=1
+  errors 20 -> 20, on touched lines 0
+
+##### zigimg 9cab251 2026-06-03 Guard GIF LZW decoder against next_code overflow on streams without a clear code  files=1
+  errors 2 -> 2, on touched lines 0
+
+##### zigimg a3793d8 2023-12-20 Fix integer overflow in GIF and add a test that read the rotating earth GIF from the GIF wikipedia entry  files=2
+  errors 46 -> 45, on touched lines 1
+  L src/formats/gif.zig:544 cannot prove sub_image.image_descriptor.height * sub_image.image_descriptor.width <= 65535 (u16 overflow) 
+
+##### ghostty 966318548 2026-12-09 terminal: fix out-of-bounds read in large bitmap allocations  files=3
+  errors 148 -> 148, on touched lines 0
+
+##### ghostty 078c188f0 2026-12-19 terminal: don't grow a capacity to a max that adds no room  files=3
+  errors 614 -> 614, on touched lines 0
+
+##### ghostty 0d4418ac2 2026-11-01 terminal: fix edge cases in carried page capacity  files=1
+  errors 271 -> 270, on touched lines 3
+  L src/terminal/PageList.zig:4136 cannot prove self.total_rows + 1 <= 18446744073709551615 (usize overflow) (still there)
+  L src/terminal/PageList.zig:4252 cannot prove rows * heap_size <= 18446744073709551615 (usize overflow) (still there)
+  L src/terminal/PageList.zig:4252 cannot prove rows * heap_size * 10 <= 18446744073709551615 (usize overflow) (still there)
+
+##### ghostty 1a93d5395 2026-10-13 terminal/tmux: ignore out of bounds scroll regions in pane state  files=1
+  errors 28 -> 1, on touched lines 0
+  G src/terminal/tmux/viewer.zig:852 'receivedTmuxVersion' uses up 'self.tmux_version' on some paths only, so its caller cannot know who owns it
+  G src/terminal/tmux/viewer.zig:1496 'viewer' changes while 'actions' still borrows from it
+  G src/terminal/tmux/viewer.zig:1211 cannot prove 0 < commands.len (index out of bounds)
+  G src/terminal/tmux/viewer.zig:2465 cannot prove command_index < 7 (index out of bounds)
+  G src/terminal/tmux/viewer.zig:274 cannot prove self.output_stream != null (null unwrap)
+  G src/terminal/tmux/viewer.zig:376 cannot prove this path is impossible (unreachable)
+  G src/terminal/tmux/viewer.zig:459 leak: 'arena' is not deinitialized before it goes out of scope
+  G src/terminal/tmux/viewer.zig:614 leak: 'arena' is not deinitialized before this jump
+  G src/terminal/tmux/viewer.zig:418 leak: 'arena' is not deinitialized before this return
+  G src/terminal/tmux/viewer.zig:622 leak: 'arena' is not deinitialized if this fails
+
+##### ghostty 65ff54c67 2026-10-13 terminal: fix use-after-free when scrollback prunes the cursor page  files=2
+  errors 101 -> 101, on touched lines 0
+
+##### ghostty 2d1f9cf10 2026-11-04 os: reserve space for executable path terminator  files=1
+  errors 3 -> 3, on touched lines 0
+
+##### ghostty 6f3a4fade 2026-10-09 terminal/snapshot: validate page capacity hints against max page size  files=1
+  errors 7 -> 7, on touched lines 0
+
+##### ghostty f6a8f0b71 2026-11-28 apprt: free surface message payloads that are never handled  files=2
+  errors 10 -> 11, on touched lines 0
+
+##### ghostty a41248013 2026-09-16 tmux: fix list-windows action use-after-free  files=1
+  errors 26 -> 26, on touched lines 0
+
+##### ghostty 2d28705f5 2026-12-20 gtk: close dmabuf frame fds on OOM in rebuildDmabufTexture  files=1
+  errors 8 -> 10, on touched lines 0
+
+##### zls 80b8dd1 2026-11-13 fix integer overflow on dot completions near beginning of file  files=2
+  errors 102 -> 102, on touched lines 0
+
+##### zls d7b2f8e 2026-01-12 fix memory leak on error when creating config manager  files=1
+  errors 12 -> 13, on touched lines 0
+
+##### zls ef89483 2025-08-03 fix memory leak when modified document exceeds maximum file size  files=1
+  errors 36 -> 36, on touched lines 0
+
+##### zls 2d56313 2025-04-19 Fix out of bounds access in uri.parse  files=1
+  errors 6 -> 5, on touched lines 2
+  L src/uri.zig:75 cannot prove uri.path == .percent_encoded (inactive union field) (still there)
+  L src/uri.zig:75 cannot prove 0 < uri.path.percent_encoded.len (index out of bounds) 
+
+##### zls fd043da 2023-08-21 fix out of bounds read on for node with invalid capture  files=2
+  errors 26 -> 26, on touched lines 0
+
+##### zls 572a4c4 2023-08-20 fix use after free in PositionContext  files=1
+  errors 246 -> 246, on touched lines 0
+
+##### zls 48c1075 2023-08-20 fix integer overflow on top level container field hover  files=2
+  errors 251 -> 251, on touched lines 0
+
+##### zls a6f7e80 2023-05-30 fix memory leak on error in `makeInnerScope`  files=1
+  errors 206 -> 206, on touched lines 0
+
+##### zls 290ed6e 2023-02-13 Avoid integer overflow in `analysis.getPositionContext` (#998)  files=1
+  errors 177 -> 177, on touched lines 0

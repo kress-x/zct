@@ -1,0 +1,9 @@
+const std = @import("std");
+const b = @import("buffer.zig");
+fn go(a: std.mem.Allocator) !void {
+    var p = try b.Pool.init(std.testing.io, a, 3, 16);
+    p.deinit();
+}
+test "pool" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, go, .{});
+}

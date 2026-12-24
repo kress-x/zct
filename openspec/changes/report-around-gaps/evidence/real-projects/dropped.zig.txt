@@ -1,0 +1,26 @@
+//@ check
+const std = @import("std");
+fn before(xs: []const u8, f: f32) u8 {
+    const a = xs[3];
+    const g: i32 = @intFromFloat(f * 1.5);
+    _ = g;
+    return a + xs[4];
+}
+fn retry(a: std.mem.Allocator, bad: bool) ![]u8 {
+    const E = error{Bad};
+    const b = try a.alloc(u8, 4);
+    errdefer a.free(b);
+    if (bad) return E.Bad;
+    return b;
+}
+fn arena(gpa: std.mem.Allocator) !*std.heap.ArenaAllocator {
+    const p = try gpa.create(std.heap.ArenaAllocator);
+    p.* = .init(gpa);
+    return p;
+}
+fn arenaEnd(gpa: std.mem.Allocator) !void {
+    const p = try gpa.create(std.heap.ArenaAllocator);
+    p.* = .init(gpa);
+    p.deinit();
+    gpa.destroy(p);
+}

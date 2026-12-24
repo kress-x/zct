@@ -1,0 +1,15 @@
+fn zctMulti(disposition: []const u8) !void {
+    defer t.reset();
+    var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=BX" }, &.{ "--BX\r\n", disposition, "\r\n\r\n", "v\r\n", "--BX--\r\n" }), .{ .max_multiform_count = 5 });
+    _ = r.multiFormData() catch |err| return std.debug.print("rejected: {}\n", .{err});
+    std.debug.print("accepted\n", .{});
+}
+test "zct control" {
+    try zctMulti("Content-Disposition: form-data; name=\"a\"");
+}
+test "zct backslash" {
+    try zctMulti("Content-Disposition: form-data; name=\"a\\");
+}
+test "zct semicolon" {
+    try zctMulti("Content-Disposition: form-data; a;b=c");
+}

@@ -1,0 +1,16 @@
+fn zctShake(line: []const u8) !void {
+    var pool = try Pool.init(t.io, t.allocator, 1, 512, 10, 1);
+    defer pool.deinit();
+    const state = try pool.acquire();
+    defer state.release();
+    var buf: [400]u8 = undefined;
+    const req = try std.fmt.bufPrint(&buf, "{s}\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: x\r\nsec-websocket-version: 13\r\n\r\n", .{line});
+    const h = testHandshake(req, state) catch |err| return std.debug.print("rejected: {}\n", .{err});
+    std.debug.print("accepted {s}\n", .{h.?.url});
+}
+test "zct control" {
+    try zctShake("GET / HTTP/1.1");
+}
+test "zct no url" {
+    try zctShake("GET HTTP/1.1");
+}

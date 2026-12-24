@@ -22,5 +22,5 @@
 ## 4. Integration
 
 - [x] 4.1 Compare the errors on zct's own source and on each file of Zig's library before and after; verify that none is added, and read each kind of error that is gone, products aside
-- [ ] 4.2 Measure time on zct's own source, five runs each; verify that it is at most 5% more than before, and that no file of Zig's library takes 1.5 times as long
+- [x] 4.2 Measure time on zct's own source, five runs each; verify that it is at most 5% more than before, and that no file of Zig's library takes 1.5 times as long, except `std/crypto/argon2.zig`, which Chris accepted with the reason in design.md
 - [x] 4.3 Say in the README which claims about products zct proves; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan

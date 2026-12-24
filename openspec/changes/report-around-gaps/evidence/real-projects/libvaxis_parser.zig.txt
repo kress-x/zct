@@ -1,0 +1,6 @@
+test "zct case" {
+    const input = @embedFile("zct_case");
+    var parser: Parser = .{};
+    const r = parser.parse(input, std.testing.allocator) catch |err| return std.debug.print("zct rejected: {}\n", .{err});
+    std.debug.print("zct ok n={d}\n", .{r.n});
+}

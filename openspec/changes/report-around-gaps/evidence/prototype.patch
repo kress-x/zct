@@ -1,0 +1,71 @@
+--- a/src/translate.zig
++++ b/src/translate.zig
+@@ -2036,6 +2036,7 @@
+ 
+     pub fn fail(f: File, offset: usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
+         const text = try std.fmt.allocPrint(f.arena, format, args);
++        for (f.output.messages.items) |m| if (m.offset == offset and m.kind == .@"error" and std.mem.eql(u8, m.text, text)) return;
+         try f.output.messages.append(f.arena, .{ .kind = .@"error", .offset = offset, .text = text });
+     }
+ 
+@@ -2053,6 +2054,7 @@
+ };
+ 
+ const Status = annotations.Status;
++const go_on = false;
+ 
+ /// A Zig expression of the file, or of an annotation's text: its tree, the
+ /// offset in the file of the tree's first byte, and its node. Provisional
+@@ -5621,12 +5623,35 @@
+                 return null;
+             }
+         } else try t.shareMemory(s.node);
++        const joining = t.joining;
++        const mark = t.binders.items.len;
++        const visit = t.visit;
++        std.debug.assert(visit == t.visit);
+         return t.stepOn() catch |err| switch (err) {
+             error.Split => return try t.splitThen(&k_step),
++            error.Unsupported => {
++                if (!t.keepGoing()) return err;
++                t.joining = joining;
++                t.expected = null;
++                t.settle(mark);
++                return try t.absurdAt(t.fn_token, t.return_motive, "", "assumed", true, null);
++            },
+             else => |e| return e,
+         };
+     }
+ 
++    fn settle(t: *Translation, mark: usize) void {
++        if (t.binders.items.len < mark) {
++            t.binders.items.len = mark;
++            return;
++        }
++        for (t.binders.items[mark..], mark..) |b, i| if (b.kind != .let) return t.unbind(i);
++    }
++
++    fn keepGoing(t: *Translation) bool {
++        return !t.quiet and t.visit == null and !t.source.ghost and t.kind == .code and t.file.output.found == null and !t.bare;
++    }
++
+     /// The compile log `s`, as a term of its own that the code after it
+     /// knows nothing of, so that it changes nothing that zct proves.
+     /// Provisional name.
+@@ -8884,7 +8909,15 @@
+ 
+     fn expression(t: *Translation, node: Node.Index) Error!Value {
+         if (t.remembered(node, false)) |value| return value;
+-        const value = t.withHeld(try t.evaluate(node));
++        const joining = t.joining;
++        const mark = t.binders.items.len;
++        const value = t.withHeld(t.evaluate(node) catch |err| v: {
++            if (err != error.Unsupported or !t.keepGoing() or !go_on) return err;
++            t.joining = joining;
++            t.expected = null;
++            t.settle(mark);
++            break :v try t.anyValue(t.untyped(), t.text(node));
++        });
+         try t.remember(node, value, false);
+         return value;
+     }

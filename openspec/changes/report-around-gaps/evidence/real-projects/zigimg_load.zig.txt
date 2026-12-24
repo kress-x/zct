@@ -1,0 +1,8 @@
+const std = @import("std");
+const zigimg = @import("zigimg");
+test "case" {
+    const bytes = @embedFile("case.bin");
+    var img = zigimg.Image.fromMemory(std.testing.allocator, bytes) catch |err| return std.debug.print("RESULT rejected {s}\n", .{@errorName(err)});
+    defer img.deinit(std.testing.allocator);
+    std.debug.print("RESULT ok {d}x{d}\n", .{ img.width, img.height });
+}

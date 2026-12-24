@@ -1,0 +1,17 @@
+//@ check
+const std = @import("std");
+const Image = struct {
+    pub const ReadError = error{InvalidData} || std.mem.Allocator.Error;
+};
+fn plain(a: std.mem.Allocator, bad: bool) ![]u8 {
+    const b = try a.alloc(u8, 4);
+    errdefer a.free(b);
+    if (bad) return error.InvalidData;
+    return b;
+}
+fn named(a: std.mem.Allocator, bad: bool) Image.ReadError![]u8 {
+    const b = try a.alloc(u8, 4);
+    errdefer a.free(b);
+    if (bad) return Image.ReadError.InvalidData;
+    return b;
+}
