@@ -686,6 +686,8 @@ const Builder = struct {
         var source: std.ArrayList(Cell) = .empty;
         var arena = false;
         for (nodes, 0..) |arg, i| {
+            // A type, also when a local names it.
+            if (!called.values[i]) continue;
             if (try b.passed(arg, if (i < called.params.len) called.params[i] else null, receiver != null and i == 0, &borrows)) |a| {
                 var known = a.arg;
                 known.container = if (try b.deinitOf(payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty))) |d| d.library else false;
@@ -697,7 +699,7 @@ const Builder = struct {
                 }
                 try args.append(b.arena, known);
                 try kinds.append(b.arena, a.ty);
-            } else if (called.values[i]) {
+            } else {
                 try args.append(b.arena, .{ .cell = null, .value = null });
                 try kinds.append(b.arena, .void);
             }

@@ -35,7 +35,14 @@ A function with `comptime T: type` or `anytype` parameters SHALL be checked once
 ## ADDED Requirements
 
 ### Requirement: Built-ins without an effect
-In a checked function, `@branchHint`, `@setEvalBranchQuota`, `@setRuntimeSafety` and `@setFloatMode` SHALL do nothing. `@bitSizeOf` and `@sizeOf` of an integer type of 8, 16, 32, 64 or 128 bits SHALL be that constant. `@hasDecl`, `@hasField` and `@inComptime` SHALL be any bool, and `@src`, `@typeInfo`, `@offsetOf`, `@field` and `@sizeOf` of other types any value of an opaque type. A `comptime` block SHALL do nothing.
+In a checked function, `@branchHint`, `@setEvalBranchQuota`, `@setRuntimeSafety` and `@setFloatMode` SHALL do nothing, and so SHALL a `comptime` block.
+
+#### Scenario: Hint in a branch
+- **WHEN** a checked function runs `@branchHint(.cold)` where `xs.len == 0`, returns there, and then reads `xs[1]`
+- **THEN** zct reports only the index
+
+### Requirement: Built-ins that only give a value
+`@bitSizeOf` and `@sizeOf` of an integer type of 8, 16, 32, 64 or 128 bits SHALL be that constant. `@hasDecl`, `@hasField` and `@inComptime` SHALL be any bool, and `@src`, `@typeInfo`, `@offsetOf`, `@field`, and `@bitSizeOf` and `@sizeOf` of other types any value of an opaque type. zct SHALL assume that code may write a field through what `@field` gives.
 
 #### Scenario: Tracing call on the first line
 - **WHEN** a checked function starts with `const zone = trace(@src());` and later leaks an allocation
@@ -44,6 +51,10 @@ In a checked function, `@branchHint`, `@setEvalBranchQuota`, `@setRuntimeSafety`
 #### Scenario: Size of an integer
 - **WHEN** a checked function reads `xs[n]` where only `n > @bitSizeOf(u64)` is known
 - **THEN** zct reports the index, with `n > 64` among the known facts
+
+#### Scenario: Write through a field by name
+- **WHEN** a checked function sets `p.x = 1`, calls `set(&@field(p, "x"))`, and then reads `xs[0]` where `p.x != 1`
+- **THEN** zct reports the index, since `set` may have changed `p.x`
 
 #### Scenario: Cast of a pointer
 - **WHEN** a checked function uses `@ptrCast`

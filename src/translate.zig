@@ -70,15 +70,14 @@
 //! compound assignments of the operators below, `if`, `switch` on integers,
 //! enums and bools, blocks, `while` and `for` over slices and ranges, with
 //! a continue expression, `else` and a label, `break` and `continue`,
-//! calls to the file's functions, `assert`, `comptime assert`, `@memcpy`,
-//! `unreachable`, `return` and ghost code of `const`, `if`, `switch`,
-//! blocks, `assert` and `unreachable`, with
-//! expressions of parameters, locals, the file's integer constants,
-//! integer, char, bool and enum literals, `+`, `-`, `*`, their wrapping
+//! calls to the file's functions, `assert`, `comptime assert` and
+//! blocks, `@memcpy`, `unreachable`, `return` and ghost code of `const`,
+//! `if`, `switch`, blocks, `assert` and `unreachable`, with expressions
+//! of parameters, locals, the file's integer constants, integer, char, bool and enum literals, `+`, `-`, `*`, their wrapping
 //! forms, `/`, `%`, `<<`, `>>`, unary `-` and `-%`, `@divTrunc`,
 //! `@divFloor`, `@rem`, `@mod`, `@intCast`, `@truncate`, indexing, slicing,
 //! comparisons, `and`, `or`, `!` and `.len`. Any other construct is an
-//! error at it, and the first one ends that function's translation.
+//! error at it and ends the paths that reach it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -763,6 +762,9 @@ pub fn operatorsOf(arena: Allocator, tree: Ast) Allocator.Error![]const Node.Opt
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
             .call_one, .call_one_comma, .call, .call_comma, .address_of, .slice_open, .slice, .slice_sentinel, .assign_destructure => operators[tree.nodeMainToken(node)] = node.toOptional(),
+            .builtin_call_two, .builtin_call_two_comma => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) {
+                operators[tree.nodeMainToken(node)] = node.toOptional();
+            },
             else => |tag| if (isAssignmentNode(tag)) {
                 operators[tree.nodeMainToken(node)] = node.toOptional();
             },
@@ -6029,7 +6031,12 @@ pub const Translation = struct {
             },
             .@"comptime" => {
                 if (ghost) return t.unsupportedAt(tree.nodeMainToken(node), "'comptime' in ghost code", .{});
-                const cond = try t.file.assertCondition(tree, tree.nodeData(node).node) orelse return t.unsupported(node);
+                const child = tree.nodeData(node).node;
+                const cond = try t.file.assertCondition(tree, child) orelse {
+                    // Zig runs the block, which can change nothing at run time.
+                    var buffer: [2]Node.Index = undefined;
+                    return if (tree.blockStatements(&buffer, child) != null) null else t.unsupported(node);
+                };
                 return try t.assertion(node, cond, rest, true);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
@@ -6037,6 +6044,9 @@ pub const Translation = struct {
                 const params = tree.builtinCallParams(&buffer, node).?;
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
                 if (try t.stopped(node, t.return_motive)) |end| return end;
+                for ([_][]const u8{ "@branchHint", "@setEvalBranchQuota", "@setRuntimeSafety", "@setFloatMode" }) |builtin| {
+                    if (std.mem.eql(u8, name, builtin)) return null;
+                }
                 const set = std.mem.eql(u8, name, "@memset");
                 if ((!set and !std.mem.eql(u8, name, "@memcpy")) or params.len != 2) return t.unsupported(node);
                 if (ghost) return t.failAt(tree.nodeMainToken(node), "ghost code cannot write to '{s}'", .{t.text(params[0])});
@@ -6788,6 +6798,8 @@ pub const Translation = struct {
             const node = t.file.operators[token].unwrap() orelse continue;
             const operand = switch (tree.nodeTag(node)) {
                 .address_of => tree.nodeData(node).node,
+                // `@field(x, name)`, which code may write.
+                .builtin_call_two, .builtin_call_two_comma => tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse continue,
                 // A slice of an array points at the array.
                 .slice_open, .slice, .slice_sentinel => sliced: {
                     const sliced = tree.fullSlice(node).?.ast.sliced;
@@ -9101,6 +9113,29 @@ pub const Translation = struct {
         const text_ty: Type = .{ .slice = .{ .name = "[]const u8", .elem = &byte, .mutable = false } };
         for ([_][]const u8{ "@typeName", "@embedFile" }) |builtin| {
             if (std.mem.eql(u8, name, builtin)) return try t.anyValue(text_ty, source);
+        }
+        const in_bits = std.mem.eql(u8, name, "@bitSizeOf");
+        if (in_bits or std.mem.eql(u8, name, "@sizeOf")) {
+            const ty = try t.typeOf(params[0]);
+            if (ty == .int) switch (ty.int.width()) {
+                8, 16, 32, 64, 128 => |width| return .{ .operand = .{ .int = if (in_bits) width else width / 8 }, .ty = .comptime_int },
+                else => {},
+            };
+            return try t.anyValue(t.untyped(), source);
+        }
+        for ([_][]const u8{ "@hasDecl", "@hasField", "@inComptime" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return try t.anyValue(.bool, source);
+        }
+        const field = std.mem.eql(u8, name, "@field");
+        // Code may write the field through what this gives.
+        if (field and try t.localHolding(params[0]) != null) {
+            var address: ?Address = null;
+            _ = try t.addressOf(params[0], params[0], null, &address);
+            if (address) |a| try t.escaped(a);
+        }
+        if (field) return try t.anyValue(t.untyped(), source);
+        for ([_][]const u8{ "@src", "@typeInfo", "@offsetOf" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return try t.anyValue(t.untyped(), source);
         }
         if (params.len != 1) return null;
         for ([_][]const u8{ "@clz", "@ctz", "@popCount" }) |builtin| if (std.mem.eql(u8, name, builtin)) {
