@@ -1095,7 +1095,10 @@ fn bindingsText(arena: Allocator, bindings: []const TypeBinding) Allocator.Error
 fn typeText(arena: Allocator, ty: Type) Allocator.Error![]const u8 {
     return switch (ty) {
         .slice => |s| std.fmt.allocPrint(arena, "[]{s}{s}", .{ if (s.mutable) "" else "const ", try typeText(arena, s.elem.*) }),
-        .array => |a| std.fmt.allocPrint(arena, "[{d}]{s}", .{ a.len, try typeText(arena, a.elem.*) }),
+        .array => |a| if (a.named) |constant|
+            std.fmt.allocPrint(arena, "[{s}]{s}", .{ constant.name, try typeText(arena, a.elem.*) })
+        else
+            std.fmt.allocPrint(arena, "[{d}]{s}", .{ a.len, try typeText(arena, a.elem.*) }),
         .optional => |o| std.fmt.allocPrint(arena, "?{s}", .{try typeText(arena, o.child.*)}),
         .error_union => |e| std.fmt.allocPrint(arena, "{s}!{s}", .{ e.name[0 .. std.mem.indexOfScalar(u8, e.name, '!') orelse 0], try typeText(arena, e.payload.*) }),
         .pointer => |p| std.fmt.allocPrint(arena, "*{s}{s}", .{ if (p.mutable) "" else "const ", try typeText(arena, p.child.*) }),
@@ -1109,7 +1112,7 @@ fn copyType(arena: Allocator, ty: Type) Allocator.Error!Type {
     return switch (ty) {
         .int, .comptime_int, .bool, .float, .void, .error_set, .unknown => ty,
         .slice => |s| .{ .slice = .{ .name = s.name, .elem = try copyPointer(arena, s.elem.*), .mutable = s.mutable } },
-        .array => |a| .{ .array = .{ .name = a.name, .len = a.len, .elem = try copyPointer(arena, a.elem.*) } },
+        .array => |a| .{ .array = .{ .name = a.name, .len = a.len, .named = a.named, .elem = try copyPointer(arena, a.elem.*) } },
         .enumeration => |e| .{ .enumeration = try copyContainer(arena, e) },
         .optional => |o| .{ .optional = .{ .name = o.name, .child = try copyPointer(arena, o.child.*) } },
         .error_union => |e| .{ .error_union = .{ .name = e.name, .payload = try copyPointer(arena, e.payload.*) } },
@@ -2458,6 +2461,20 @@ fn knownBoth(a: ?bool, b: ?bool) ?bool {
     return true;
 }
 
+/// An integer constant of the standard library whose value zct cannot work
+/// out, such as `std.Io.Dir.max_path_bytes`, which depends on the target:
+/// `decl` in the tree of `unit`. `name` is the source that names it.
+/// Provisional name.
+const LibraryConstant = struct {
+    name: []const u8,
+    unit: u32,
+    decl: Node.Index,
+
+    fn same(a: LibraryConstant, b: LibraryConstant) bool {
+        return a.unit == b.unit and a.decl == b.decl;
+    }
+};
+
 /// The Zig type of a value the body computes.
 pub const Type = union(enum) {
     int: Int,
@@ -2467,7 +2484,8 @@ pub const Type = union(enum) {
     float: Float,
     /// `[]T` or `[]const T`.
     slice: Slice,
-    /// `[n]T`, with `n` a literal.
+    /// `[n]T`, with `n` a number zct knows, or a constant of the standard
+    /// library.
     array: Array,
     void,
     /// An exhaustive `enum`, as a sum of unit variants.
@@ -2491,7 +2509,19 @@ pub const Type = union(enum) {
 
     const Float = struct { name: []const u8, bits: u8 };
     const Slice = struct { name: []const u8, elem: *const Type, mutable: bool };
-    const Array = struct { name: []const u8, len: u64, elem: *const Type };
+    /// `named` is the constant that is the length, if zct does not know
+    /// the number, and `len` then says nothing.
+    const Array = struct {
+        name: []const u8,
+        len: u64,
+        named: ?LibraryConstant = null,
+        elem: *const Type,
+
+        fn same(a: Array, b: Array) bool {
+            if ((a.named == null) != (b.named == null)) return false;
+            return (if (a.named) |x| x.same(b.named.?) else a.len == b.len) and a.elem.same(b.elem.*);
+        }
+    };
     const Optional = struct { name: []const u8, child: *const Type };
     const ErrorUnion = struct { name: []const u8, payload: *const Type };
     const ErrorSet = struct { name: []const u8 };
@@ -2545,7 +2575,7 @@ pub const Type = union(enum) {
             .bool => to == .bool,
             .float => |a| to == .float and a.bits == to.float.bits,
             .slice => |a| to == .slice and (a.mutable or !to.slice.mutable) and a.elem.same(to.slice.elem.*),
-            .array => |a| to == .array and a.len == to.array.len and a.elem.same(to.array.elem.*),
+            .array => |a| to == .array and a.same(to.array),
             .void => to == .void,
             .enumeration => |a| to == .enumeration and a.same(to.enumeration),
             .optional => |a| to == .optional and a.child.becomes(to.optional.child.*),
@@ -2579,7 +2609,7 @@ pub const Type = union(enum) {
             .bool => b == .bool,
             .float => |x| b == .float and x.bits == b.float.bits,
             .slice => |x| b == .slice and x.mutable == b.slice.mutable and x.elem.same(b.slice.elem.*),
-            .array => |x| b == .array and x.len == b.array.len and x.elem.same(b.array.elem.*),
+            .array => |x| b == .array and x.same(b.array),
             .void => b == .void,
             .enumeration => |x| b == .enumeration and x.same(b.enumeration),
             .optional => |x| b == .optional and x.child.same(b.optional.child.*),
@@ -3690,6 +3720,11 @@ pub const Translation = struct {
     loops: u32 = 0,
     /// The declarations whose types are being found, innermost last.
     resolving: std.ArrayList(Declared) = .empty,
+    /// The constants of the standard library that zct made a number for,
+    /// each with the address it is read through, and those that are the
+    /// length of an array type of the file, once code reads one.
+    library_numbers: std.ArrayList(struct { of: LibraryConstant, k: Number }) = .empty,
+    library_lengths: ?[]const LibraryConstant = null,
     /// How many functions that return a type are being read, each for the
     /// type the one before returns. Provisional name.
     returning: u32 = 0,
@@ -4362,8 +4397,12 @@ pub const Translation = struct {
             },
             .array_type, .array_type_sentinel => {
                 const array = tree.fullArrayType(node).?;
-                const len = std.math.cast(u64, try t.constantInteger(array.ast.elem_count) orelse return null) orelse return null;
-                return .{ .array = .{ .name = t.text(node), .len = len, .elem = try t.typePointer(try t.typeOf(array.ast.elem_type)) } };
+                var named: ?LibraryConstant = null;
+                const len = if (try t.constantInteger(array.ast.elem_count)) |n| std.math.cast(u64, n) orelse return null else len: {
+                    named = try t.libraryConstant(array.ast.elem_count) orelse return null;
+                    break :len 0;
+                };
+                return .{ .array = .{ .name = t.text(node), .len = len, .named = named, .elem = try t.typePointer(try t.typeOf(array.ast.elem_type)) } };
             },
             .optional_type => return .{ .optional = .{ .name = t.text(node), .child = try t.typePointer(try t.typeOf(tree.nodeData(node).node)) } },
             .error_union => return .{ .error_union = .{ .name = t.text(node), .payload = try t.typePointer(try t.typeOf(tree.nodeData(node).node_and_node[1])) } },
@@ -4476,7 +4515,103 @@ pub const Translation = struct {
             try t.readType(type_node)
         else
             try t.literalType(decl.ast.init_node.unwrap() orelse return null);
-        return if (ty) |x| if (x == .array) x.array.len else null else null;
+        return if (ty) |x| if (x == .array and x.array.named == null) x.array.len else null else null;
+    }
+
+    /// The constant of the standard library that `node` names, by itself or
+    /// through other constants.
+    fn libraryConstant(t: *Translation, node: Node.Index) Allocator.Error!?LibraryConstant {
+        const tree = t.source.tree;
+        const d = switch (tree.nodeTag(node)) {
+            .grouped_expression => return t.libraryConstant(tree.nodeData(node).node_and_token[0]),
+            .identifier => try t.declaredAt(tree.nodeMainToken(node)),
+            .field_access => declared: {
+                const lhs, const name = tree.nodeData(node).node_and_token;
+                break :declared switch (try t.readType(lhs) orelse return null) {
+                    .structure, .enumeration, .tagged_union => |c| try t.memberOf(c, tree.tokenSlice(name)),
+                    else => null,
+                };
+            },
+            else => null,
+        } orelse return null;
+        var found = try t.libraryConstantAt(d) orelse return null;
+        found.name = t.text(node);
+        return found;
+    }
+
+    fn libraryConstantAt(t: *Translation, d: Declared) Allocator.Error!?LibraryConstant {
+        const source = try t.sourceOf(d.unit);
+        const decl = source.tree.fullVarDecl(d.decl) orelse return null;
+        if (source.tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+        for (t.resolving.items) |r| if (r.unit == d.unit and r.decl == d.decl) return null;
+        try t.resolving.append(t.c.arena, d);
+        defer _ = t.resolving.pop();
+        const saved = t.source;
+        t.source = source;
+        defer t.source = saved;
+        if (try t.libraryConstant(decl.ast.init_node.unwrap() orelse return null)) |other| return other;
+        if (t.file.libraryFile(d.unit) == null) return null;
+        return .{ .name = source.tree.tokenSlice(decl.ast.mut_token + 1), .unit = d.unit, .decl = d.decl };
+    }
+
+    /// The constant `d`, if an array type of the file has it as its length,
+    /// so that it is a number.
+    fn libraryLength(t: *Translation, d: Declared) Allocator.Error!?LibraryConstant {
+        const constant_ = try t.libraryConstantAt(d) orelse return null;
+        const lengths = t.library_lengths orelse lengths: {
+            const saved = t.source;
+            defer t.source = saved;
+            t.source = try t.sourceOf(t.root);
+            const tree = t.source.tree;
+            var list: std.ArrayList(LibraryConstant) = .empty;
+            for (0..tree.nodes.len) |i| {
+                const node: Node.Index = @fromBackingInt(@intCast(i));
+                switch (tree.nodeTag(node)) {
+                    .array_type, .array_type_sentinel => {},
+                    else => continue,
+                }
+                const count = tree.fullArrayType(node).?.ast.elem_count;
+                if (try t.constant(count) != null) continue;
+                try list.append(t.c.arena, try t.libraryConstant(count) orelse continue);
+            }
+            t.library_lengths = list.items;
+            break :lengths list.items;
+        };
+        for (lengths) |length_| if (length_.same(constant_)) return length_;
+        return null;
+    }
+
+    /// Some `usize` that `of` is, the same each time, with its bounds.
+    fn libraryNumber(t: *Translation, of: LibraryConstant) Allocator.Error!Term {
+        const k = for (t.library_numbers.items) |known| {
+            if (known.of.same(of)) break known.k;
+        } else k: {
+            const k = t.newVersion();
+            try t.addresses.put(t.c.arena, k, of.name);
+            try t.library_numbers.append(t.c.arena, .{ .of = of, .k = k });
+            break :k k;
+        };
+        const ty = try t.refined(.{ .int = usize_type });
+        return t.call(.load, &.{ ty, try t.call(.addr, &.{ ty, try t.c.int(k) }), try t.c.int(k) });
+    }
+
+    /// The length of the array type `array`, as a term.
+    fn arrayLength(t: *Translation, array: Type.Array) Allocator.Error!Term {
+        const of = array.named orelse return t.c.int(array.len);
+        const ty: Type = .{ .int = usize_type };
+        const bounds = (t.resultPredicate(ty, &.{}, &.{}, t.depth()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // With no postcondition, there is nothing to translate.
+            error.Split, error.Unsupported => unreachable,
+        }).?;
+        return t.call(.value, &.{ try t.coreType(ty), bounds, try t.libraryNumber(of) });
+    }
+
+    /// The length of the array type `array`, as a value.
+    fn arrayLengthValue(t: *Translation, array: Type.Array) Allocator.Error!Value {
+        const ty: Type = .{ .int = usize_type };
+        if (array.named) |of| return t.unpack(try t.libraryNumber(of), ty);
+        return .{ .operand = .{ .int = array.len }, .ty = ty };
     }
 
     /// The value of the `const` `d`, if `constant` gives it one, which its
@@ -4726,7 +4861,7 @@ pub const Translation = struct {
             .bool => t.c.builtin(.Bool),
             .float => |float| t.call(.Float, &.{try t.c.int(float.bits)}),
             .slice => |slice| t.call(if (slice.mutable) .Slice else .SliceConst, &.{try t.refined(slice.elem.*)}),
-            .array => |array| t.call(.Array, &.{ try t.c.int(array.len), try t.refined(array.elem.*) }),
+            .array => |array| t.call(.Array, &.{ try t.arrayLength(array), try t.refined(array.elem.*) }),
             .void => t.c.recordType(&.{}),
             .optional => |o| t.call(.Option, &.{try t.refined(o.child.*)}),
             .error_union => |e| t.call(.Result, &.{ try t.c.recordType(&.{}), try t.refined(e.payload.*) }),
@@ -5229,7 +5364,7 @@ pub const Translation = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 if (std.mem.eql(u8, tree.tokenSlice(field), "len")) if (try t.placeIn(e.at(lhs), scope, at)) |p| switch (p.ty) {
                     .slice => |slice| return .{ .term = try t.call(.len, &.{ try t.refined(slice.elem.*), p.term }) },
-                    .array => |array| return .{ .term = try t.c.int(array.len) },
+                    .array => |array| return .{ .term = try t.arrayLength(array) },
                     else => {},
                 };
                 if (try t.placeIn(e, scope, at)) |p| switch (p.ty) {
@@ -6214,7 +6349,7 @@ pub const Translation = struct {
         const how: Part.How = .{ .element = .{ .version = null, .index = .{ .int = i } } };
         if (t.partRead(value.operand, how)) |item| return item;
         return switch (value.ty) {
-            .array => |array| if (i < array.len) t.notePart(value.operand, how, try t.anyValue(array.elem.*, try std.fmt.allocPrint(t.file.arena, "{s}[{d}]", .{ try collapsed(t.file.arena, t.text(node)), i }))) else t.unsupported(node),
+            .array => |array| if (i < array.len and array.named == null) t.notePart(value.operand, how, try t.anyValue(array.elem.*, try std.fmt.allocPrint(t.file.arena, "{s}[{d}]", .{ try collapsed(t.file.arena, t.text(node)), i }))) else t.unsupported(node),
             .unknown => t.partOf(node, value.ty),
             else => t.unsupportedAt(t.source.tree.firstToken(node), "destructuring of '{s}'", .{value.ty.name()}),
         };
@@ -7218,7 +7353,7 @@ pub const Translation = struct {
             const value: Value = switch (input.source) {
                 .items => |xs| switch (xs.ty) {
                     .slice => |slice| try t.unpack(try t.call(.at, &.{ try t.refined(slice.elem.*), try t.ref(xs.operand), try t.memoryOf(slice.elem.*, xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), slice.elem.*),
-                    .array => |array| try t.unpack(try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), array.elem.*),
+                    .array => |array| try t.unpack(try t.call(.atArray, &.{ try t.arrayLength(array), try t.refined(array.elem.*), try t.ref(xs.operand), try t.ref(n), try t.assumedHole(at), try t.assumedHole(at) }), array.elem.*),
                     else => unreachable,
                 },
                 // Which element it points at does not matter to what zct
@@ -8213,7 +8348,7 @@ pub const Translation = struct {
                 return t.initValue(node, ty);
             },
             .array => |array| {
-                if (elements.len != array.len) return t.unsupported(node);
+                if (elements.len != array.len or array.named != null) return t.unsupported(node);
                 return t.arrayValue(node, elements, ty);
             },
             .unknown => {
@@ -8270,7 +8405,7 @@ pub const Translation = struct {
             .len = elements.len,
             .elem = try t.typePointer(try t.typeOf(array.ast.elem_type)),
         } } else try t.typeOf(type_expr);
-        if (ty != .array or ty.array.len != elements.len) return t.unsupported(node);
+        if (ty != .array or ty.array.len != elements.len or ty.array.named != null) return t.unsupported(node);
         return t.arrayValue(node, elements, ty);
     }
 
@@ -8282,7 +8417,7 @@ pub const Translation = struct {
             .slice => |slice| {
                 const elements = try t.literalElements(operand);
                 for (elements) |element_| _ = try t.expressionAs(element_, slice.elem.*, .plain);
-                return t.anySlice(node, ty, elements.len, source);
+                return t.anySlice(node, ty, try t.c.int(elements.len), source);
             },
             .pointer => |pointer| {
                 _ = try t.expressionAs(operand, pointer.child.*, .plain);
@@ -8297,10 +8432,10 @@ pub const Translation = struct {
     }
 
     /// Any slice of type `ty` with `len` items, printed as `source`.
-    fn anySlice(t: *Translation, node: Node.Index, ty: Type, len: Number, source: []const u8) Allocator.Error!Value {
+    fn anySlice(t: *Translation, node: Node.Index, ty: Type, len: Term, source: []const u8) Allocator.Error!Value {
         const value = try t.anyValue(ty, source);
         const l = (try t.length(value)).?;
-        try t.fact(t.offset(t.source.tree.firstToken(node)), try t.intEq(try t.ref(l.operand), try t.c.int(len)));
+        try t.fact(t.offset(t.source.tree.firstToken(node)), try t.intEq(try t.ref(l.operand), len));
         return value;
     }
 
@@ -8321,7 +8456,7 @@ pub const Translation = struct {
             for (first..last + 1) |token| len += std.mem.trimEnd(u8, tree.tokenSlice(@intCast(token)), "\r\n").len - 2;
             len += last - first;
         }
-        return t.anySlice(node, .{ .slice = .{ .name = "[]const u8", .elem = &byte, .mutable = false } }, len, try collapsed(t.file.arena, t.text(node)));
+        return t.anySlice(node, .{ .slice = .{ .name = "[]const u8", .elem = &byte, .mutable = false } }, try t.c.int(len), try collapsed(t.file.arena, t.text(node)));
     }
 
     /// `value`, a pointer to an array, as the slice of all of it, or null if
@@ -8331,7 +8466,7 @@ pub const Translation = struct {
         const array = value.ty.pointer.child.array;
         const mutable = value.ty.pointer.mutable;
         const name = try std.fmt.allocPrint(t.file.arena, "[]{s}{s}", .{ if (mutable) "" else "const ", array.elem.name() });
-        return try t.anySlice(node, .{ .slice = .{ .name = name, .elem = array.elem, .mutable = mutable } }, array.len, try collapsed(t.file.arena, t.text(node)));
+        return try t.anySlice(node, .{ .slice = .{ .name = name, .elem = array.elem, .mutable = mutable } }, try t.arrayLength(array), try collapsed(t.file.arena, t.text(node)));
     }
 
     /// `value`, of the expression `node`, as a value of type `ty`, which
@@ -9258,6 +9393,7 @@ pub const Translation = struct {
         const is_constant = declaring.tree.tokenTag(decl.ast.mut_token) == .keyword_const;
         const init = decl.ast.init_node.unwrap();
         if (try t.constantAt(d)) |x| return x.typed();
+        if (try t.libraryLength(d)) |of| return try t.unpack(try t.libraryNumber(of), .{ .int = usize_type });
         var own: std.ArrayList(TypeBinding) = .empty;
         try own.appendSlice(t.c.arena, d.args);
         const ty: Type = if (decl.ast.type_node.unwrap()) |type_node|
@@ -11828,8 +11964,8 @@ pub const Translation = struct {
                 return .{ .operand = .{ .level = len }, .ty = .{ .int = usize_type } };
             },
             // Zig knows an array's length at compile time.
-            .array => |array| return .{ .operand = .{ .int = array.len }, .ty = .{ .int = usize_type } },
-            .pointer => |p| return if (p.child.* == .array) .{ .operand = .{ .int = p.child.array.len }, .ty = .{ .int = usize_type } } else null,
+            .array => |array| return try t.arrayLengthValue(array),
+            .pointer => |p| return if (p.child.* == .array) try t.arrayLengthValue(p.child.array) else null,
             else => return null,
         }
     }
@@ -11857,8 +11993,13 @@ pub const Translation = struct {
                 return .{ .term = term, .elem = slice.elem.*, .base = base, .index = i };
             },
             .array => |array| {
-                const u = try t.claimed(node, try t.call(.lt, &.{ try t.ref(i.operand), try t.c.int(array.len) }), "{s} < {d}", .{ index, array.len }, kind);
-                const term = try t.call(.atArray, &.{ try t.c.int(array.len), try t.refined(array.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, try t.ref(u) });
+                const len = try t.arrayLengthValue(array);
+                const goal = try t.call(.lt, &.{ try t.ref(i.operand), try t.ref(len.operand) });
+                const u = if (array.named != null)
+                    try t.claimed(node, goal, "{s} < {s}.len", .{ index, t.text(lhs) }, kind)
+                else
+                    try t.claimed(node, goal, "{s} < {d}", .{ index, array.len }, kind);
+                const term = try t.call(.atArray, &.{ try t.arrayLength(array), try t.refined(array.elem.*), try t.ref(base.operand), try t.ref(i.operand), l, try t.ref(u) });
                 return .{ .term = term, .elem = array.elem.*, .base = base, .index = i };
             },
             else => unreachable,
