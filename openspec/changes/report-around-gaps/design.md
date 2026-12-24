@@ -34,8 +34,8 @@ As today. The analysis reads the whole function, so past the construct it guesse
 
 ### D3: False alarms
 
-- The analysis takes `p.deinit()` for the end of `p`, not of `p.*`. The value and the allocation become two resources, as for a struct with a `deinit` of its own.
-- ⚠️ `flow.zig` takes a `return` for an error if it is an `error.Name` literal or its type is an error set. The type of a name inside a set is probably unknown there. Task 2.2 confirms the cause first.
+- The analysis took `p.deinit()` for the end of `p`, not of `p.*`, when `deinit` takes its value and not a pointer, as `ArenaAllocator.deinit` does. The value and the allocation are now two resources, as they were for a `deinit` that takes a pointer.
+- An error named through its set, such as `ReadError.InvalidData`, had an unknown type, so its `return` was no error path. It is now the same value as `error.InvalidData`, also through an alias, a set declared in the function, and the sets of `std`.
 
 ### D4: Contracts
 

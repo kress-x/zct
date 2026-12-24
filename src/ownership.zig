@@ -153,6 +153,10 @@ pub const Call = struct {
     /// The index of the argument that the call deinitializes, as `x` in
     /// `x.deinit()`.
     ends: ?usize = null,
+    /// Whether that argument is a pointer to what the call deinitializes:
+    /// the pointer stays, and what it points at must still be destroyed.
+    /// Provisional name.
+    through: bool = false,
     /// The cell that gets the result, if it may hold a pointer, and whether
     /// it is a value of a type with a `deinit`.
     to: ?Cell,
@@ -1847,7 +1851,7 @@ const Analysis = struct {
         for (c.args, 0..) |arg, i| {
             const use_: Use = if (callee) |s| s.uses[i] else .{};
             // The value that a `deinit` ends.
-            const ended: ?Cell = if (c.ends != i) null else if (arg.cell) |x| if (arg.address or !arg.mutable) x else try a.child(x, "*", null) else null;
+            const ended: ?Cell = if (c.ends != i) null else if (arg.cell) |x| if (c.through) try a.child(x, "*", null) else x else null;
             if (ended) |x| if (try a.use(x, .deinitialized)) continue;
             var taken = false;
             // The parts before what they are parts of.

@@ -4107,7 +4107,9 @@ pub const Translation = struct {
         const table = t.file.table;
         if (table.declaration(try t.namesUnderStd(path))) |node| {
             const decl = table.tree.fullVarDecl(node) orelse return unknown;
-            return try t.tableStruct(path, &.{}, decl.ast.init_node.unwrap() orelse return unknown) orelse unknown;
+            const init = decl.ast.init_node.unwrap() orelse return unknown;
+            if (table.tree.nodeTag(init) == .error_set_decl) return .{ .error_set = .{ .name = path } };
+            return try t.tableStruct(path, &.{}, init) orelse unknown;
         }
         const ty = try t.declaredType(try t.libraryMember(path) orelse return unknown) orelse return unknown;
         // Named by its path, it can be told from others of its name.
@@ -9079,10 +9081,7 @@ pub const Translation = struct {
                 const operand = tree.nodeData(node).node;
                 return if (dotLiteral(tree, operand)) t.literalAddress(node, operand, t.untyped()) else t.addressValue(node);
             },
-            .error_value => {
-                const name = try std.fmt.allocPrint(t.file.arena, "error{{{s}}}", .{tree.tokenSlice(tree.nodeMainToken(node) + 2)});
-                return .{ .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) }, .ty = .{ .error_set = .{ .name = name } } };
-            },
+            .error_value => return t.errorValue(tree.tokenSlice(tree.nodeMainToken(node) + 2)),
             else => return t.unsupported(node),
         }
     }
@@ -9170,19 +9169,29 @@ pub const Translation = struct {
         }
         const ty = try t.readType(node) orelse return null;
         return switch (ty) {
-            .structure, .enumeration, .tagged_union, .unknown => ty,
+            .structure, .enumeration, .tagged_union, .error_set, .unknown => ty,
             else => null,
         };
     }
 
+    /// `error.name`.
+    fn errorValue(t: *Translation, name: []const u8) Error!Value {
+        return .{
+            .operand = .{ .level = try t.bind(.let, .many, "_", try t.unit()) },
+            .ty = .{ .error_set = .{ .name = try std.fmt.allocPrint(t.file.arena, "error{{{s}}}", .{name}) } },
+        };
+    }
+
     /// The value of `T.name` (`node`), where `T` names the type `ty`: a
-    /// variant of an enum, a variant of a union with no payload, or a
-    /// `const` of the type, whose value zct knows only if `constant` gives it
-    /// one.
+    /// variant of an enum, a variant of a union with no payload, an error of
+    /// an error set, or a `const` of the type, whose value zct knows only if
+    /// `constant` gives it one.
     fn declaredValue(t: *Translation, node: Node.Index, ty: Type, name: []const u8) Error!Value {
         const field = t.source.tree.nodeData(node).node_and_token[1];
         const c = switch (ty) {
             .enumeration, .structure, .tagged_union => |c| c,
+            // Zig checks that the set has it.
+            .error_set => return t.errorValue(name),
             // Zig checks that an opaque namespace declares it.
             .unknown => return t.anyValue(.{ .unknown = .{ .name = t.text(node), .unit = t.source.unit } }, t.text(node)),
             else => return t.unsupported(node),

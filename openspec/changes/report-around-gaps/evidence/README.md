@@ -27,3 +27,11 @@ One run each, so the times are rough.
 
 - The trial's notes suggested that giving up on functions explains 19 of the 32 misses. Mostly it does not: with the functions read to their end, 14 of the 19 are still missed.
 - The first version crashed on four of the six projects, since it kept the state of a statement that had ended half-way.
+
+## Ownership errors before and after the two fixes
+
+All files of the six projects, compared with the commit before. Each error that went was read.
+
+- A value in an allocation: 10 went, none came. http.zig `t.zig:148` and `worker.zig:1946`; libvaxis `InternalScreen.zig:171` and `:189`; ghostty `OpenURI.zig:260` and `Screen.zig:204`, `:741`, `:1672`, `:2881`, `:2920`. All were false: each deinitializes the value and then destroys the allocation.
+- An error named through its set: 7 went and 2 came, all in zigimg. 3 were false: `farbfeld.zig:88`, `jpeg/huffman.zig:64`, `tiff.zig:360`, each with an `errdefer`. The other 4 are about `encoder` in `gif.zig`, which nothing deinitializes. zct now names it once per function, at the first exit (`:1645` and `:1777`), instead of twice.
+- The 13 crashes and 4 leaks of the trial are all still named (`real-projects/bugs.py`).

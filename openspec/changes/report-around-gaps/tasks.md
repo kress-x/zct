@@ -9,10 +9,10 @@
 
 ## 2. False alarms
 
-- [ ] 2.1 Tell a value from the allocation it is in (design D3); verify with a case for each scenario of the spec
-- [ ] 2.2 Find why an error named through its set is not an error path, and fix it; verify with a case for each scenario of the spec
-- [ ] 2.3 Compare the ownership errors on the six projects before and after; verify by reading each that is gone that it was false, and that the four leaks of the trial are still reported
-- [ ] 2.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 2.1 Tell a value from the allocation it is in (design D3); verify with a case for each scenario of the spec
+- [x] 2.2 Find why an error named through its set is not an error path, and fix it; verify with a case for each scenario of the spec
+- [x] 2.3 Compare the ownership errors on the six projects before and after; verify by reading each that is gone that it was false, and that the four leaks of the trial are still reported
+- [x] 2.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 3. Contracts
 

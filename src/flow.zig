@@ -739,6 +739,7 @@ const Builder = struct {
             .borrows = try b.arena.dupe(u32, called.borrows),
             .inside = inside,
             .ends = if (ends) 0 else null,
+            .through = ends and kinds.items.len > 0 and kinds.items[0] == .pointer,
             .to = to,
             .value = !called.stored and try b.deinitOf(ret) != null,
             .owned = owned,
