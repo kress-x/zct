@@ -152,7 +152,9 @@ fn initial(p: [*]const u8) u8 {
 /// cannot read, keeps the plain one.
 //@ check
 fn opening(s: []const u8, big: bool) u64 {
-    // expect: 157:21: error: unsupported construct: field access
+    // expect: 158:21: error: unsupported construct: call of 'pick', whose return type 'if (big) u64 else u8' needs comptime evaluation
+    // expect: 158:21: note: to call it from checked code, wrap it in a '//@ trusted' function with a contract
+    // expect: 159:21: error: unsupported construct: field access
     if (big) return pick(true);
     return initial(s.ptr);
 }

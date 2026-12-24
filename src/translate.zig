@@ -1656,7 +1656,7 @@ const File = struct {
             error.Split => unreachable,
             error.Unsupported => supported = false,
         };
-        if (kind == .code and supported and f.output.found == null) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
+        if (kind == .code and supported and !t.partial and f.output.found == null) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
         if (kind != .spec or f.output.messages.items.len > messages) return;
         const token = f.tree.fullFnProto(&buffer, node).?.ast.fn_token;
         const name = f.functions[index].name;
@@ -3491,6 +3491,10 @@ const max_statements = 200;
 /// call. Provisional name.
 const max_unfolded = 2000;
 
+/// The same before zct ends every path of a function with a construct it
+/// cannot read. Provisional name.
+const max_partial = 2000;
+
 /// How many prongs of a `switch` go on with the same code before zct
 /// translates it once for all of them. Provisional name.
 const max_repeats = 4;
@@ -3718,8 +3722,15 @@ pub const Translation = struct {
     /// What a destructuring assigns after the current item: each target and
     /// its value.
     following: []const [2]Node.Index = &.{},
+    /// Whether a path ended at code zct cannot read, so that the translation
+    /// has not all of the function. Provisional name.
+    partial: bool = false,
+    /// Whether it says that it left more paths out (`enough`). Provisional
+    /// name.
+    shortened: bool = false,
 
-    /// `Unsupported` means the error is reported and the translation ends.
+    /// `Unsupported` means the error is reported and the path ends
+    /// (`Point.end`), or the translation where it follows no path.
     /// `Split` means that the current statement goes on once for each path
     /// of `split` (`guard`).
     const Error = Allocator.Error || error{ Unsupported, Split };
@@ -3731,6 +3742,8 @@ pub const Translation = struct {
         t.real = file_source;
         try t.unit_sources.put(t.c.arena, t.file.index, file_source);
         t.source = file_source;
+        // Until the first statement, an error is about the function.
+        t.step.s = .{ .node = t.node, .source = file_source };
         const table_source = try t.c.arena.create(Source);
         table_source.* = .{ .tree = t.file.table.tree, .base = 0, .ghost = false, .unit = Table.std_unit };
         t.table_source = table_source;
@@ -3796,8 +3809,7 @@ pub const Translation = struct {
             // A malformed block keeps the function from being translated.
             const e = block.text orelse continue;
             if (t.measure != null) {
-                try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: a second 'decreases'", .{});
-                return error.Unsupported;
+                return t.refuse(wordOffset(t.file.tree.source, block.start), "unsupported construct: a second 'decreases'", .{}, false);
             }
             t.measure = .{ .tree = e.tree, .base = e.base, .node = e.node, .unit = t.file.index };
         }
@@ -5400,9 +5412,21 @@ pub const Translation = struct {
             // The rest of a `defer`'s frame is not deferred again.
             const rest = try t.framePointer(.{ .statements = frame.statements[1..], .next = frame.next, .back = frame.back, .exit = frame.exit, .then = frame.then, .block = frame.block });
             t.translated += 1;
+            if (t.partial and t.translated > max_partial) return t.enough();
             if (try t.statement(frame.statements[0], rest)) |term| return t.close(mark, term);
             frame = rest.*;
         }
+    }
+
+    /// Ends the path, since zct translated enough of a function that it
+    /// reports as unread anyway, and says so once. Provisional name.
+    fn enough(t: *Translation) Error {
+        if (t.visit == null and !t.shortened) {
+            t.shortened = true;
+            const root = t.file.functions[t.index];
+            try t.file.note(t.file.tree.tokenStart(t.fn_token), "zct checked only the first {d} statements of '{s}', counted on each path", .{ max_partial, root.name });
+        }
+        return error.Unsupported;
     }
 
     /// The deferred code that a path leaving the blocks of `from` runs,
@@ -5613,6 +5637,7 @@ pub const Translation = struct {
             t.source = source;
             t.step = step;
         }
+        const point = t.pointHere();
         t.source = s.source;
         t.step = .{ .s = s, .rest = rest };
         if (s.source.ghost and annotations.isLog(s.source.tree, s.node)) {
@@ -5622,8 +5647,8 @@ pub const Translation = struct {
             }
         } else try t.shareMemory(s.node);
         return t.stepOn() catch |err| switch (err) {
-            error.Split => return try t.splitThen(&k_step),
-            else => |e| return e,
+            error.Split => t.splitThen(&k_step) catch |e| try point.end(t, e),
+            else => |e| try point.end(t, e),
         };
     }
 
@@ -6495,14 +6520,12 @@ pub const Translation = struct {
                 .invariant => try invariants.append(t.c.arena, .{ .capture = block.capture, .expr = expr }),
                 .decreases => {
                     if (measure != null) {
-                        try t.file.fail(at, "unsupported construct: a second 'decreases'", .{});
-                        return error.Unsupported;
+                        return t.refuse(at, "unsupported construct: a second 'decreases'", .{}, false);
                     }
                     measure = expr;
                 },
                 else => {
-                    try t.file.fail(at, "unsupported construct: '{t}'", .{word});
-                    return error.Unsupported;
+                    return t.refuse(at, "unsupported construct: '{t}'", .{word}, false);
                 },
             }
         }
@@ -7771,12 +7794,52 @@ pub const Translation = struct {
     /// split in it.
     fn guard(t: *Translation, k: *const K) Error!Term {
         const mark = t.binders.items.len;
+        const point = t.pointHere();
         const term = t.runK(k, t.return_motive) catch |err| switch (err) {
-            error.Split => try t.splitThen(k),
-            else => |e| return e,
+            error.Split => t.splitThen(k) catch |e| try point.end(t, e),
+            else => |e| try point.end(t, e),
         };
         return t.close(mark, term);
     }
+
+    /// A place where the rest of a path starts, which ends the path if zct
+    /// cannot read what follows. Null in the code of a callee, where the
+    /// caller falls back to the contract, in a law, and while zct looks for a
+    /// rule, which needs the whole function. Provisional name.
+    fn pointHere(t: *Translation) Point {
+        return .{ .context = if (t.kind == .code and t.visit == null and t.file.output.found == null) .of(t) else null, .mark = t.binders.items.len, .joining = t.joining };
+    }
+
+    const Point = struct {
+        context: ?Context,
+        mark: usize,
+        joining: @FieldType(Translation, "joining"),
+
+        /// The end of the path that started at `p` and met `err`, after what
+        /// it claimed first. Nothing is known of what follows, so this
+        /// claims nothing.
+        fn end(p: Point, t: *Translation, err: Error) Error!Term {
+            const context = p.context orelse return err;
+            if (err != error.Unsupported) return err;
+            context.enter(t);
+            t.joining = p.joining;
+            t.expected = null;
+            t.following = &.{};
+            t.failed = std.math.maxInt(u32);
+            t.partial = true;
+            // What an expression that the path is inside of claims in one of
+            // its own paths goes with that expression.
+            for (t.binders.items[p.mark..], p.mark..) |b, i| if (b.kind != .let) {
+                t.unbind(i);
+                break;
+            };
+            t.source = t.real;
+            defer t.source = context.source;
+            const term = try t.absurdAt(t.fn_token, t.return_motive, "", "assumed", true, null);
+            try t.c.left.put(t.c.arena, @intCast(t.obligations.items.len - 1), {});
+            return term;
+        }
+    };
 
     /// The paths of the current split, each going on with `k`, which
     /// translates again the code that the split is in.
@@ -10464,10 +10527,11 @@ pub const Translation = struct {
         for (t.saved.items[locals.at..][t.base..locals.len]) |local| if (local.memory != null) try t.locals.append(t.c.arena, local);
         visit.from.enter(t);
         const mark = t.binders.items.len;
+        const point = t.pointHere();
         const term = switch (visit.to) {
             .k => |k| t.guard(k),
             .call => |c| t.unfolded(c, value.?),
-        } catch |err| {
+        } catch |e| point.end(t, e) catch |err| {
             if (err == error.Unsupported) t.failed = @min(t.failed, visit.depth - 1);
             return err;
         };
@@ -12633,8 +12697,7 @@ pub const Translation = struct {
             if (block.token != token or block.start < t.start or block.start >= t.end) continue;
             const word = block.word orelse continue;
             if (word == .ignore) continue;
-            try t.file.fail(wordOffset(t.file.tree.source, block.start), "unsupported construct: '{t}'", .{word});
-            return error.Unsupported;
+            return t.refuse(wordOffset(t.file.tree.source, block.start), "unsupported construct: '{t}'", .{word}, false);
         }
     }
 
@@ -12646,11 +12709,7 @@ pub const Translation = struct {
             .call_one, .call_one_comma, .call, .call_comma => {
                 var buffer: [1]Node.Index = undefined;
                 const fn_expr = tree.fullCall(&buffer, node).?.ast.fn_expr;
-                if (t.quiet) return error.Unsupported;
-                const at = t.offset(tree.firstToken(node));
-                try t.file.fail(at, "unsupported construct: call to '{s}'", .{t.text(fn_expr)});
-                try t.file.note(at, "to call it from checked code, wrap it in a '//@ trusted' function with a contract", .{});
-                return error.Unsupported;
+                return t.refuse(t.placeOfToken(tree.firstToken(node)), "unsupported construct: call to '{s}'", .{t.text(fn_expr)}, true);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return t.unsupportedAt(main, "'{s}'", .{tree.tokenSlice(main)}),
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => return t.unsupportedAt(main, "'{s}' declaration", .{tree.tokenSlice(main)}),
@@ -12674,15 +12733,9 @@ pub const Translation = struct {
     /// have to evaluate comptime code to tell it, the error says so
     /// (zig-subset spec, "Calls to unchecked functions").
     fn returnTypeError(t: *Translation, token: Ast.TokenIndex, name: []const u8, tree: Ast, ret: Node.Index) Error {
-        if (t.quiet) return error.Unsupported;
-        const at = t.offset(token);
-        if (comptimeType(tree, ret)) {
-            try t.file.fail(at, "unsupported construct: call of '{s}', whose return type '{s}' needs comptime evaluation", .{ name, nodeText(tree, ret) });
-        } else {
-            try t.file.fail(at, "unsupported construct: call of '{s}', whose return type is '{s}'", .{ name, nodeText(tree, ret) });
-        }
-        try t.file.note(at, "to call it from checked code, wrap it in a '//@ trusted' function with a contract", .{});
-        return error.Unsupported;
+        const at = t.placeOfToken(token);
+        if (comptimeType(tree, ret)) return t.refuse(at, "unsupported construct: call of '{s}', whose return type '{s}' needs comptime evaluation", .{ name, nodeText(tree, ret) }, true);
+        return t.refuse(at, "unsupported construct: call of '{s}', whose return type is '{s}'", .{ name, nodeText(tree, ret) }, true);
     }
 
     fn unsupportedType(t: *Translation, node: Node.Index) Error {
@@ -12693,10 +12746,9 @@ pub const Translation = struct {
         return t.failAt(token, "unsupported construct: " ++ format, args);
     }
 
-    /// Reports an error at `token` and ends the translation.
+    /// Reports an error at `token` and ends the path.
     fn failAt(t: *Translation, token: Ast.TokenIndex, comptime format: []const u8, args: anytype) Error {
-        if (!t.quiet) try t.file.fail(t.offset(token), format, args);
-        return error.Unsupported;
+        return t.refuse(t.placeOfToken(token), format, args, false);
     }
 
     /// The offset in the file of `token` of the source being translated.
@@ -12704,9 +12756,33 @@ pub const Translation = struct {
         return t.source.base + t.source.tree.tokenStart(token);
     }
 
+    /// Where the function's file has `token` of the source being translated.
+    /// The default of a field may be in another file: then where the
+    /// statement starts that uses it. Provisional name.
+    fn placeOfToken(t: *Translation, token: Ast.TokenIndex) usize {
+        if (t.source.unit == t.file.index) return t.offset(token);
+        const s = t.step.s;
+        if (s.source.unit == t.file.index) return s.source.base + s.source.tree.tokenStart(s.source.tree.firstToken(s.node));
+        return t.file.tree.tokenStart(t.fn_token);
+    }
+
     /// Like `unsupportedAt`, at `token` of the contract expression `e`.
     fn unsupportedIn(t: *Translation, e: Expr, token: Ast.TokenIndex, comptime format: []const u8, args: anytype) Error {
-        if (!t.quiet) try t.file.fail(e.offset(token), "unsupported construct: " ++ format, args);
+        return t.refuse(e.offset(token), "unsupported construct: " ++ format, args, false);
+    }
+
+    /// Reports the error at `offset`, once however many paths reach it, and
+    /// ends the path. `wrappable` says whether a `trusted` wrapper is a way around
+    /// it. Provisional name.
+    fn refuse(t: *Translation, at: usize, comptime format: []const u8, args: anytype, wrappable: bool) Error {
+        if (t.quiet) return error.Unsupported;
+        const messages = t.file.output.messages.items;
+        const message = try std.fmt.allocPrint(t.file.arena, format, args);
+        for (messages) |m| {
+            if (m.kind == .@"error" and m.offset == at and m.unit == null and std.mem.eql(u8, m.text, message)) return error.Unsupported;
+        }
+        try t.file.fail(at, "{s}", .{message});
+        if (wrappable) try t.file.note(at, "to call it from checked code, wrap it in a '//@ trusted' function with a contract", .{});
         return error.Unsupported;
     }
 

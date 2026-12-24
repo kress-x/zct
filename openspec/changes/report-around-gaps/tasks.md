@@ -2,10 +2,10 @@
 
 ## 1. Unread constructs
 
-- [ ] 1.1 End only the path at an unread construct (design D1), with no ownership errors in that function (D2); verify with a case for each scenario of the spec
+- [x] 1.1 End only the path at an unread construct (design D1), with no ownership errors in that function (D2); verify with a case for each scenario of the spec
 - [ ] 1.2 Check the six projects of the trial at their commits; verify that no run crashes, that no error zct reports today is gone, and that each project takes at most twice the time and memory, five runs each
-- [ ] 1.3 Run `replay.py`; verify that zct finds the 18 past bugs it finds today and the 4 that the prototype adds
-- [ ] 1.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 1.3 Run `replay.py`; verify that zct finds the 18 past bugs it finds today and the 4 that the prototype adds
+- [x] 1.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 2. False alarms
 

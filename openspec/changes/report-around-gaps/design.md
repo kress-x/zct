@@ -25,6 +25,9 @@ The statement that fails becomes the end of its path, as code after `unreachable
 - The state of a statement that ended half-way must go: the prototype crashed on that. The code of a callee that zct reads in place still falls back to the call's contract, as today.
 - Each construct is reported once, however many paths reach it.
 
+- A few functions have so many paths that they cost more than all others together, such as `prepareHeader` of http.zig. So zct stops after 2,000 statements once a construct ended a path, which cuts 10 functions of the six projects short. Without the limit ghostty took 3,557 against 576 MB. Limits of 200 to 1,600 were tried too, and find fewer errors for little time.
+- The default of a field may be code of another file. zct then reported an error at a place of the wrong file, 20 times in the six projects. It now names the statement that uses the default.
+
 ### D2: No ownership errors in such a function (Claude's call)
 
 As today. The analysis reads the whole function, so past the construct it guesses. The prototype adds 564 ownership errors to the six projects; the ones looked at are mostly false, and none of the bugs it finds is among them. ⚠️ How many are true was not counted.
@@ -41,8 +44,10 @@ They go into `std_table.zig` as `ensures` lines. Each is tested against the real
 ## Risks / Trade-offs
 
 - [More errors on code zct reads badly: 1,845 more on the six projects without ownership, against 8,224 today] → They are errors that zct already reports in functions it can read. `//@ trusted` skips a function, as before.
-- [Time and memory: ghostty takes 3.98 against 1.24 s, and 3.7 GB against 0.56 GB in the prototype] → At most twice the time and twice the memory on each of the six projects, over five runs. If that fails, zct stops at a fixed number of paths in such a function and says so.
+- [Time and memory: ghostty takes 3.98 against 1.24 s, and 3.7 GB against 0.56 GB in the prototype] → At most twice the time and twice the memory on each of the six projects, over five runs. The limit of D1 keeps to that.
 - [An error zct reports now could disappear] → Tests compare the errors on the six projects before and after. The only ones that may go are the two false alarms and what the contracts prove, and each is read.
+
+- [One very long function crashes zct] → Old: it recurses once per statement, and 10,000 in a row exhaust the stack, before this change too. Not fixed here.
 
 ## Provisional names
 

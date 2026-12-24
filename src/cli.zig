@@ -657,6 +657,55 @@ test "functions that ask for more instances than there may be get the error at t
     }
 }
 
+test "an unread default of another file's struct is reported where the struct is used" {
+    try expectFiles(&.{
+        .{ "src/size.zig", "// A long line, so that no place in the other file is as far in as the default is here.\npub const Size = struct { width: u8, scale: f32 = 1 };\n" },
+        .{
+            "src/main.zig",
+            \\const Size = @import("size.zig").Size;
+            \\
+            \\//@ check
+            \\fn f() u8 {
+            \\    const s: Size = .{ .width = 2 };
+            \\    return s.width;
+            \\}
+            \\
+        },
+    }, .errors, &.{ "check", "src/main.zig" },
+        \\src/main.zig:5:5: error: unsupported construct: 'comptime_int' where 'f32' is expected
+        \\zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
+        \\
+    );
+}
+
+test "zct says when it leaves statements of a long function with unread code out" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { usize, bool }{ .{ 10, false }, .{ 200, true } }) |case| {
+        const branches, const cut = case;
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "//@ check\nfn f(xs: []const u8, n: u8, stop: bool) u8 {\n    var x = xs[0];\n    if (stop) {} else asm volatile (\"\");\n");
+        for (0..branches) |i| {
+            try text.print(a, "    if (n == {d}) {{\n", .{i});
+            for (0..20) |_| try text.appendSlice(a, "        x +%= 1;\n");
+            try text.appendSlice(a, "        return x;\n    }\n");
+        }
+        try text.appendSlice(a, "    return xs[1];\n}\n");
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = text.items });
+        var stdout: Io.Writer.Allocating = .init(a);
+        var stderr: Io.Writer.Allocating = .init(a);
+        try testing.expectEqual(.errors, try run(testing.allocator, testing.io, tmp.dir, &.{ "check", "a.zig" }, &stdout.writer, &stderr.writer));
+        const found = stderr.written();
+        try testing.expectEqual(1, std.mem.count(u8, found, "a.zig:3:15: error: cannot prove 0 < xs.len (index out of bounds)\n"));
+        try testing.expectEqual(1, std.mem.count(u8, found, "a.zig:4:23: error: unsupported construct: 'asm'\n"));
+        try testing.expectEqual(@intFromBool(cut), std.mem.count(u8, found, "a.zig:2:1: note: zct checked only the first 2000 statements of 'f', counted on each path\n"));
+        try testing.expectEqual(@intFromBool(!cut), std.mem.count(u8, found, "error: cannot prove 1 < xs.len (index out of bounds)\n"));
+    }
+}
+
 test "'--jobs' takes a whole number of at least 1" {
     for ([_][]const [:0]const u8{ &.{ "check", "--jobs", "0", "src" }, &.{ "check", "--jobs", "two", "src" }, &.{ "check", "--jobs", "-1", "src" }, &.{ "check", "src", "--jobs" } }) |args| {
         try expectRun(.cannot_run, args, true, "zct: error: '--jobs' takes a whole number of at least 1\n" ++ usage);

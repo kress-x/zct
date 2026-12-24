@@ -17,6 +17,20 @@ An unsupported construct in a checked function SHALL end only the paths that rea
 - **WHEN** a checked function uses inline assembly, and then reads `xs[3]` on the same path
 - **THEN** zct reports the inline assembly, and nothing about the index
 
+### Requirement: Limit on functions with an unread construct
+In a function with an unsupported construct, zct SHALL stop after 2,000 statements, counting a statement again on each path that reaches it, and SHALL say so in one note that names the function.
+
+#### Scenario: Function with many paths
+- **WHEN** a checked function uses inline assembly on its first path, and its other paths have 4,000 statements
+- **THEN** zct reports the inline assembly, notes that it checked only the first 2,000 statements, and reports nothing about the last ones
+
+### Requirement: Place of an error in another file's default
+An unsupported construct in the default value of a field that another file declares SHALL be reported at the statement of the checked function that uses the default.
+
+#### Scenario: Default from an import
+- **WHEN** a checked function writes `.{ .width = 2 }` for a struct of an imported file whose other field defaults to an `f32` of `1`
+- **THEN** zct reports the error at that statement, in the function's own file
+
 ### Requirement: Results of searches and trims
 The standard library table SHALL also hold `std.mem.startsWith`, `endsWith`, `findScalar`, `findScalarPos`, `findScalarLast`, `find`, `findPos`, `trim`, `trimStart` and `trimEnd`, and the older names that Zig keeps for them. Checked code SHALL know from them that an index found is in bounds, that a match found fits in the slice after that index, that a slice is at least as long as a prefix or suffix it has, and that a trimmed slice is at most as long as before.
 
