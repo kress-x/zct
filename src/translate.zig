@@ -3333,7 +3333,9 @@ const Frame = struct {
 
 /// The end of a labeled block, or of any block or loop that yields a value,
 /// as `yields` says. Provisional name.
-const Ending = struct { label: ?[]const u8, yields: ?*const Yield = null };
+/// A `continue` goes to the head of the loop `again`, for a labeled
+/// `switch`.
+const Ending = struct { label: ?[]const u8, yields: ?*const Yield = null, again: ?*const Loop = null };
 
 /// The statement being translated, what follows it, and the values of its
 /// parts so far, which code that translates it `again` after a split reads
@@ -3435,6 +3437,9 @@ const Loop = struct {
     body: Frame,
     /// The inputs of a `for` loop.
     inputs: []const Input,
+    /// The local, by index in `locals`, of what a labeled `switch` tests,
+    /// which a `continue` gives a value.
+    tested: ?usize = null,
 };
 
 /// What holds at the head of a loop of the unsigned local `local`, by index
@@ -6028,7 +6033,8 @@ pub const Translation = struct {
             return try t.branch(.{ .expr = node }, try t.kPointer(.{ .frame = t.step.rest.* }), fails, t.return_motive);
         }
         const branches = switch (tag) {
-            .@"if", .if_simple, .@"switch", .switch_comma => true,
+            .@"if", .if_simple => true,
+            .@"switch", .switch_comma => !totality.goesRound(tree, node),
             else => false,
         };
         const merge = branches and !ghost and pathsThrough(tree, node) > 1 and
@@ -6206,11 +6212,24 @@ pub const Translation = struct {
                 const opt_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
                 const target = try t.exited(rest, opt_label.unwrap(), node);
                 if (opt_rhs.unwrap()) |rhs| {
+                    if (tag == .@"continue") {
+                        const l = switch (target) {
+                            .loop => null,
+                            .block => |frame| frame.block.?.again,
+                        } orelse return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
+                        const ty = t.locals.items[l.tested.?].value.ty;
+                        const value = try t.expressionAs(rhs, ty, .plain);
+                        t.locals.items[l.tested.?].value = try t.assignedAs(rhs, value, ty);
+                        return try t.sequence(.{ .statements = try t.deferredCode(rest, false, target), .next = try t.framePointer(.{
+                            .statements = &.{},
+                            .next = null,
+                            .back = .{ .loop = l, .via = .{ .offset = t.offset(token), .kind = .@"continue" } },
+                        }) });
+                    }
                     const yields = switch (target) {
                         .loop => |l| l.yields,
                         .block => |frame| frame.block.?.yields,
                     };
-                    if (tag == .@"continue") return t.unsupportedAt(tree.firstToken(rhs), "'{s}' with a value", .{word});
                     const y = yields orelse return t.unsupported(node);
                     const value = if (y.of.ty) |ty| try t.expressionAs(rhs, ty, y.of.mode) else try t.expression(rhs);
                     const k = try t.kPointer(.{ .yield = .{ .value = value, .to = y } });
@@ -6624,7 +6643,9 @@ pub const Translation = struct {
     /// its body runs an iteration and calls the function again, or runs the
     /// loop's `else` and then `rest`, or, where the loop yields a value, goes
     /// on after the split `yields`. So a local the loop assigns keeps only
-    /// the range of its type and the invariants at the loop's head.
+    /// the range of its type and the invariants at the loop's head. A labeled
+    /// `switch` that a `continue` names is such a loop too, over what it
+    /// tests as well, and each of its prongs that ends goes on with `rest`.
     fn loop(t: *Translation, node: Node.Index, rest: *const Frame, yields: ?*const Yield) Error!Term {
         const tree = t.source.tree;
         const first = tree.firstToken(node);
@@ -6641,7 +6662,16 @@ pub const Translation = struct {
         var error_capture: ?Ast.TokenIndex = null;
         var for_inputs: []const Node.Index = &.{};
         var capture: Ast.TokenIndex = undefined;
-        if (tree.fullFor(node)) |full| {
+        var tested: ?usize = null;
+        if (tree.fullSwitch(node)) |full| {
+            label = full.label_token;
+            then_expr = node;
+            const value = try t.expression(full.ast.condition);
+            // No Zig name has a space.
+            const name = try std.fmt.allocPrint(t.file.arena, "value of '{s}'", .{tree.tokenSlice(full.label_token.?)});
+            tested = t.locals.items.len;
+            try t.locals.append(t.c.arena, .{ .name = name, .value = .{ .operand = value.operand, .ty = value.ty }, .mutable = true });
+        } else if (tree.fullFor(node)) |full| {
             if (full.inline_token) |token| return t.unsupportedAt(token, "'inline' loop", .{});
             label = full.label_token;
             then_expr = full.ast.then_expr;
@@ -6686,6 +6716,7 @@ pub const Translation = struct {
 
         // The locals the loop assigns. Ghost code assigns none.
         var vars: std.ArrayList(usize) = .empty;
+        if (tested) |index| try vars.append(t.c.arena, index);
         const last = tree.lastToken(then_expr);
         try t.assignedIn(&vars, first, last);
 
@@ -6823,6 +6854,7 @@ pub const Translation = struct {
             .end = end,
             .body = .{ .statements = try t.one(then_expr), .next = cont },
             .inputs = inputs.items,
+            .tested = tested,
         };
         t.loops += 1;
         const iterate = try t.kPointer(.{ .iteration = l });
@@ -6830,7 +6862,18 @@ pub const Translation = struct {
             .{ .arm = .{ .node = else_expr.?, .to = yields.? } }
         else
             .{ .frame = .{ .statements = if (else_expr) |e| try t.one(e) else &.{}, .next = rest } });
-        var body = if (cond_expr) |cond| if (cond_capture) |token|
+        var body = if (tested) |index| body: {
+            const step = t.step;
+            defer t.step = step;
+            const end_ = try t.framePointer(.{
+                .statements = &.{},
+                .next = if (yields) |y| y.step.rest else rest,
+                .then = if (yields) |y| try t.kPointer(.{ .ended = y }) else null,
+                .block = .{ .label = l.label, .yields = yields, .again = l },
+            });
+            if (yields != null) t.step.rest = end_;
+            break :body try t.prongsOf(node, if (yields) |y| .{ .split = y } else .{ .statement = end_ }, t.locals.items[index].value);
+        } else if (cond_expr) |cond| if (cond_capture) |token|
             try t.guard(try t.kPointer(.{ .captured = .{ .node = cond, .capture = token, .err = error_capture, .yes = iterate, .no = exit } }))
         else
             try t.branch(.{ .expr = cond }, iterate, exit, t.return_motive) else try t.decide(.{ .decide = .decideLt, .a = .{ .operand = .{ .level = head_counter }, .ty = usize_ty }, .b = count.? }, iterate, exit, t.return_motive);
@@ -9753,24 +9796,26 @@ pub const Translation = struct {
         if (full.label_token) |token| {
             // `break :label v` leaves it as it leaves a labeled block.
             const label = tree.tokenSlice(token);
-            for (tree.firstToken(node)..tree.lastToken(node)) |at| {
-                if (tree.tokenTag(@intCast(at)) == .keyword_continue and tree.tokenTag(@intCast(at + 1)) == .colon and std.mem.eql(u8, tree.tokenSlice(@intCast(at + 2)), label))
-                    return t.unsupportedAt(token, "'continue' of a labeled switch", .{});
-            }
+            if (totality.goesRound(tree, node)) switch (arm_mode) {
+                .split => |y| return t.loop(node, rest, y),
+                .statement => |after| return t.loop(node, after, null),
+                .value => {},
+            };
             switch (arm_mode) {
                 .split => |y| t.step.rest = try t.framePointer(.{ .statements = &.{}, .next = rest, .then = try t.kPointer(.{ .ended = y }), .block = .{ .label = label, .yields = y } }),
                 .statement => |after| {
                     const end = try t.framePointer(.{ .statements = &.{}, .next = after, .block = .{ .label = label } });
-                    return t.prongsOf(node, .{ .statement = end });
+                    return t.prongsOf(node, .{ .statement = end }, null);
                 },
                 .value => return t.unsupportedAt(token, "labeled switch inside an expression", .{}),
             }
         }
-        return t.prongsOf(node, arm_mode);
+        return t.prongsOf(node, arm_mode, null);
     }
 
-    /// The prongs of the `switch` `node`, as `switchNode` gives them.
-    fn prongsOf(t: *Translation, node: Node.Index, arm_mode: ArmMode) Error!Term {
+    /// The prongs of the `switch` `node`, as `switchNode` gives them. It
+    /// tests `tested` if that is given, and else its operand.
+    fn prongsOf(t: *Translation, node: Node.Index, arm_mode: ArmMode, tested: ?Value) Error!Term {
         const tree = t.source.tree;
         const full = tree.fullSwitch(node).?;
         const cases = try t.c.arena.alloc(Ast.full.SwitchCase, full.ast.cases.len);
@@ -9784,13 +9829,13 @@ pub const Translation = struct {
             .value => |v| try t.refined(v.ty),
         };
         const mark = t.binders.items.len;
-        const scrutinee = try t.expression(full.ast.condition);
+        const scrutinee = tested orelse try t.expression(full.ast.condition);
         for (cases) |case| if (case.payload_token) |token| {
             if (tree.tokenTag(token) == .asterisk) return t.unsupportedAt(token, "capture by pointer", .{});
             if (tree.tokenTag(token + 1) == .comma) return t.unsupportedAt(token + 2, "tag capture", .{});
         };
         const term = switch (scrutinee.ty) {
-            .tagged_union => try t.switchUnion(full, scrutinee, cases, default, arm_mode, motive),
+            .tagged_union => try t.switchUnion(full, scrutinee, if (tested == null) try t.placeOf(full.ast.condition) else null, cases, default, arm_mode, motive),
             .enumeration => term: {
                 const variants = try t.membersOf(scrutinee.ty);
                 const taken = try t.prongsTaken(full, scrutinee, cases, default, variants);
@@ -9860,12 +9905,11 @@ pub const Translation = struct {
     }
 
     /// A `switch` on a value of the union `u`: each variant goes on with
-    /// the prong that names it, or with `else`, where the scrutinee's place,
+    /// the prong that names it, or with `else`, where the scrutinee's `place`,
     /// if it has one, is known to hold that variant, and the capture, if
     /// any, names its payload. A known variant goes on with its prong only.
-    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, cases: []const Ast.full.SwitchCase, default: ?Ast.full.SwitchCase, arm_mode: ArmMode, motive: Term) Error!Term {
+    fn switchUnion(t: *Translation, full: Ast.full.Switch, scrutinee: Value, place: ?Place, cases: []const Ast.full.SwitchCase, default: ?Ast.full.SwitchCase, arm_mode: ArmMode, motive: Term) Error!Term {
         const tree = t.source.tree;
-        const place = try t.placeOf(full.ast.condition);
         const source = try operandText(t.file.arena, tree, full.ast.condition);
         const variants = try t.membersOf(scrutinee.ty);
         const taken = try t.prongsTaken(full, scrutinee, cases, default, variants);

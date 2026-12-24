@@ -4,8 +4,8 @@
 //! cannot prove to end. Provisional name.
 //!
 //! A function is total when each of its loops has a `decreases` measure or
-//! is a `for` loop over a range or slice, and each of its recursive calls
-//! has a measure. The call graph is syntactic, and spans the files of the
+//! is a `for` loop over a range or slice, no `continue` names a labeled
+//! `switch`, and each of its recursive calls has a measure. The call graph is syntactic, and spans the files of the
 //! run: a call `f(...)` names the function `f` of the caller's container or
 //! of the file, as the translator finds callees, `util.f(...)` one of the
 //! file that `util` imports, and any other call `x.f(...)` may be of each
@@ -226,6 +226,10 @@ const Graph = struct {
                     }
                     g.unmeasured[caller] = true;
                 },
+                .@"switch", .switch_comma => {
+                    const caller = owner[tree.firstToken(node)];
+                    if (caller != none and goesRound(tree, node)) g.unmeasured[caller] = true;
+                },
                 .call_one, .call_one_comma, .call, .call_comma => {
                     const caller = owner[tree.firstToken(node)];
                     if (caller != none) try g.call(i, caller, tree, 0, node, false);
@@ -424,6 +428,18 @@ const Graph = struct {
         return out;
     }
 };
+
+/// Whether the `switch` `node` is a loop: it has a label that a `continue`
+/// in it names.
+pub fn goesRound(tree: Ast, node: Node.Index) bool {
+    const label = tree.tokenSlice(tree.fullSwitch(node).?.label_token orelse return false);
+    var token = tree.firstToken(node);
+    const last = tree.lastToken(node);
+    while (token + 2 < last) : (token += 1) {
+        if (tree.tokenTag(token) == .keyword_continue and tree.tokenTag(token + 1) == .colon and std.mem.eql(u8, tree.tokenSlice(token + 2), label)) return true;
+    }
+    return false;
+}
 
 /// What stands for an import of the standard library in a path of names.
 const std_import = "@import(\"std\")";

@@ -12,6 +12,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const ownership = @import("ownership.zig");
 const timing = @import("timing.zig");
+const totality = @import("totality.zig");
 const translate = @import("translate.zig");
 const Cell = ownership.Cell;
 const Place = ownership.Place;
@@ -98,6 +99,11 @@ const Scope = struct {
     after: ?u32 = null,
     again: ?u32 = null,
     result: ?Cell = null,
+    /// The cell that a `continue` of a labeled `switch` gives a value.
+    tested: ?Cell = null,
+    /// The prongs of that `switch`, and where each starts.
+    prongs: []const Node.Index = &.{},
+    starts: []const u32 = &.{},
 };
 
 const Builder = struct {
@@ -1053,14 +1059,36 @@ const Builder = struct {
         const full = tree.fullSwitch(node).?;
         const ty = b.typeOf(node);
         const to: ?Cell = if (try b.holds(ty)) try b.temporary(try b.text(node)) else null;
-        const of = try b.located(full.ast.condition);
-        if (of.place) |p| try b.emit(tree.firstToken(full.ast.condition), .{ .read = p });
-        const from = b.here;
+        const start = tree.firstToken(full.ast.condition);
+        var of = try b.located(full.ast.condition);
+        if (of.place) |p| try b.emit(start, .{ .read = p });
         const after = try b.newBlock();
-        for (full.ast.cases) |case_node| {
+        const again: ?u32 = if (totality.goesRound(tree, node)) try b.newBlock() else null;
+        if (again) |head| {
+            // Each round tests another value.
+            if (try b.holds(of.ty)) {
+                const cell = try b.temporary(try b.text(full.ast.condition));
+                const x: Value = if (of.place) |p| try b.load(start, p, of.ty, try b.text(full.ast.condition)) else plain(of.ty);
+                try b.give(start, cell, .{ .cell = x.cell, .ty = of.ty });
+                of.place = .{ .cell = cell };
+            } else of.place = null;
+            try b.jump(head);
+            b.here = head;
+        }
+        const starts = try b.arena.alloc(u32, full.ast.cases.len);
+        for (starts) |*start_| start_.* = try b.fork();
+        try b.open(.{
+            .prongs = full.ast.cases,
+            .starts = starts,
+            .label = if (full.label_token) |l| tree.tokenSlice(l) else null,
+            .after = after,
+            .again = again,
+            .result = to,
+            .tested = if (of.place) |p| p.cell else null,
+        });
+        for (full.ast.cases, starts) |case_node, start_| {
             const case = tree.fullSwitchCase(case_node).?;
-            b.here = from;
-            b.here = try b.fork();
+            b.here = start_;
             var payload_ = of;
             // The code says nothing about another variant, so what it owns
             // is not known. A `deinit` would say it.
@@ -1079,6 +1107,7 @@ const Builder = struct {
             };
             try b.arm(case.ast.target_expr, case.payload_token, payload_, to, after);
         }
+        _ = b.scopes.pop();
         b.here = after;
         return .{ .cell = to, .ty = ty };
     }
@@ -1341,8 +1370,32 @@ const Builder = struct {
             b.here = null;
             return;
         };
-        if (!again) if (target.result) |to| try b.give(token, to, x orelse plain(.void));
+        if (if (again) target.tested else target.result) |to| try b.give(token, to, x orelse plain(.void));
         try b.unwind(i + 1, .jump, token);
-        try b.jump(if (again) target.again.? else target.after.?);
+        const to = if (!again) target.after.? else b.prongOf(target, operand.unwrap()) orelse target.again.?;
+        try b.jump(to);
+    }
+
+    /// Where the prong starts that a `continue` with the value `operand`
+    /// goes to, if the source says which one: the states of a machine that
+    /// name the next one would otherwise all follow each other.
+    fn prongOf(b: *Builder, scope: Scope, operand: ?Node.Index) ?u32 {
+        const tree = b.tree;
+        const value_ = operand orelse return null;
+        switch (tree.nodeTag(value_)) {
+            .enum_literal, .number_literal, .char_literal => {},
+            else => return null,
+        }
+        var default: ?u32 = null;
+        for (scope.prongs, scope.starts) |prong, start| {
+            const case = tree.fullSwitchCase(prong).?;
+            if (case.ast.values.len == 0) default = start;
+            for (case.ast.values) |item| {
+                // Another spelling may be the same value.
+                if (tree.nodeTag(item) != tree.nodeTag(value_)) return null;
+                if (std.mem.eql(u8, translate.nodeText(tree, item), translate.nodeText(tree, value_))) return start;
+            }
+        }
+        return default;
     }
 };
