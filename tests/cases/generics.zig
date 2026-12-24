@@ -1,8 +1,8 @@
 //! Generic functions: zct checks a generic function once for each list of
 //! types that checked code calls it with, as Zig compiles it once for each,
 //! and adds to each error in its body a note that names the call. A
-//! generic function that no checked code calls is unchecked, and the
-//! summary lists it.
+//! generic function that no checked code calls is checked for any type, as
+//! any_type.zig shows.
 //@ check
 const std = @import("std");
 const assert = std.debug.assert;
@@ -175,7 +175,7 @@ fn atMost(comptime T: type, x: T, hi: T) T {
     return @min(x, hi);
 }
 
-/// No checked code calls it, so zct does not check it.
+/// No checked code calls it, so zct assumes that `a + 1` does not trap.
 fn idle(comptime T: type, a: T) T {
     return a + 1;
 }
@@ -235,8 +235,8 @@ fn user(a: u8, b: u8, c: i32, d: i32, e: u16, xs: []const u8) i32 {
 }
 
 // expect: 174:1: note: 'atMost' is trusted: zct does not check its body
-// expect: 179:1: note: 'idle' is unchecked: no checked code calls this generic function
-// expect: zct: 20 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps
+// expect: 180:14: note: 'T' is a type zct cannot read, so it assumes that operations on its values do not trap
+// expect: zct: 21 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 unchecked operation, 0 ownership gaps
 
 test "each function runs on values that do not trap" {
     const xs = [_]u8{ 1, 2 };

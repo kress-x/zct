@@ -14,7 +14,7 @@ A construct zct cannot translate in a checked function SHALL be an error at that
 - **THEN** zct reports no error for it, because it does not check trusted bodies
 
 ### Requirement: Generic functions checked per instantiation
-A function with `comptime T: type` or `anytype` parameters SHALL be checked once for each concrete type a checked caller passes. An error in its body SHALL carry a note naming the instantiation and the call that caused it. A generic function that no checked code calls SHALL be checked once with each such parameter opaque, and an error in it SHALL carry a note saying that no checked code calls it.
+A function with `comptime T: type` or `anytype` parameters SHALL be checked once for each concrete type a checked caller passes. An error in its body SHALL carry a note naming the instantiation and the call that caused it. A generic function that no checked code of its file calls with types zct knows SHALL be checked once with each such parameter opaque, and an error in it SHALL carry a note saying so.
 
 #### Scenario: Numeric generic
 - **WHEN** checked code calls `max(u8, a, b)` and `max(i32, c, d)` on `fn max(comptime T: type, a: T, b: T) T`
@@ -27,6 +27,10 @@ A function with `comptime T: type` or `anytype` parameters SHALL be checked once
 #### Scenario: No checked caller
 - **WHEN** `fn Ring(comptime T: type) type` returns a struct whose method computes `self.len + n` on two `usize`, and no checked code uses `Ring`
 - **THEN** zct reports the overflow, with a note that no checked code calls the method
+
+#### Scenario: Known type from a function without a caller
+- **WHEN** a generic function that no checked code calls itself calls `next(u8, n)`
+- **THEN** zct checks `next` with `T = u8` alone
 
 #### Scenario: Arithmetic on the unknown type
 - **WHEN** a generic function that no checked code calls adds two values of type `T`

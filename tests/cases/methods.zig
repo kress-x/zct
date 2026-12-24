@@ -401,7 +401,7 @@ fn clearedThrough(r: *Register) void {
     r.clear();
     assert(r.n == 3);
 }
-// expect: 274:9: note: 'idle' is unchecked: no checked code calls this generic function
+// expect: 275:29: note: 'T' is a type zct cannot read, so it assumes that operations on its values do not trap
 // expect: 298:9: note: 'wild' is unchecked: zct does not check a function declared in the body of another
 // expect: 298:9: note: 'wild' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 343:19: note: 'f' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
@@ -411,4 +411,4 @@ fn clearedThrough(r: *Register) void {
 // expect: lib/geometry.zig:45:13: note: 'at' is unchecked: zct assumes only its signature where checked code calls it
 // expect: 218:5: note: 's.reset' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 225:12: note: 'xs.at' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: zct: 42 functions checked, 0 laws proven, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 1 unchecked operation, 2 ownership gaps
+// expect: zct: 43 functions checked, 0 laws proven, 0 trusted, 6 unchecked calls, 0 calls from unchecked code, 2 unchecked operations, 2 ownership gaps

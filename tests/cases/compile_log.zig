@@ -188,11 +188,25 @@ fn otherErrors(xs: []const u8, i: usize, a: u8) u8 {
 }
 
 fn generic(comptime T: type, x: T) T {
-    // expect: 194:9: error: found compile log statement
-    // expect: 194:9: note: zct did not check this code
-    // expect: 190:1: note: 'generic' is unchecked: no checked code calls this generic function
+    // expect: 193:9: error: found compile log statement
+    // expect: 193:21: note: no known facts about 'x'
     //@ @compileLog(x);
     return x;
+}
+
+/// zct does not check a function in the body of another.
+fn outer(x: u8) u8 {
+    // expect: 205:17: error: found compile log statement
+    // expect: 205:17: note: zct did not check this code
+    // expect: 204:9: note: 'inner' is unchecked: zct does not check a function declared in the body of another
+    // expect: 204:9: note: 'inner' is unchecked: zct assumes only its signature where checked code calls it
+    const S = struct {
+        fn inner(y: u8) u8 {
+            //@ @compileLog(y);
+            return y;
+        }
+    };
+    return S.inner(x);
 }
 
 test "a law's hypotheses" {

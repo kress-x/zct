@@ -256,6 +256,8 @@ mise run ci                       # every check CI runs
 
 `zct check` reads each `.zig` file it is given, and every `.zig` file under each directory it is given. It also reads and checks each file that one of those imports with a relative `@import("x.zig")`, and each file named by `--module <name>=<path>`, which `@import("<name>")` then resolves to, as `zig build` modules do. A call through an `@import` that zct cannot resolve is a call to a function zct does not check: its result may be any value of the type the code declares for it, as in `const n: u32 = extra.count(s);`. It exits with status 0 when it finds no error, 1 when it finds one (a parse error counts), and 2 when it cannot run, such as with bad arguments or a path it cannot read.
 
+Give it every file of the project, as in `zct check src`, not only the ones you changed. A callee or a type in a file that it was not given is unknown to it, and some errors then go unseen.
+
 A run starts on one core. One that is still checking after 10 ms goes on with a thread for each core of the machine, or with at most `n` threads under `zct check --jobs <n> <paths...>`. The output is the same for every number of threads.
 
 Each error is a Zig-style `file:line:col: error:` line with notes after it: the facts zct knew, values those facts allow that break the claim, the declaration a precondition comes from, and a hint to fix it. Notes after the errors name each trusted function, and each function zct does not check that checked code calls. A `warning:` line marks a call from code zct does not check to a checked function with a precondition, as the known gaps below say, an `ignore` comment that hides nothing, or a borrow conflict under `--borrows warning`. The last line counts the functions checked, the laws proven, the trusted functions, the calls from checked code to functions zct does not check, the calls that zct warns about, and the ownership gaps, and ends with the start of the [laws digest](#the-laws-digest).
@@ -321,7 +323,7 @@ A passing run proves less than it seems in these cases:
 - A call to a function zct does not check gives any value of its return type. The summary line counts these calls, and a note names each such function.
 - Code zct does not check may call a checked function without meeting its precondition. zct warns at each such call that it can name without type inference, as in `f(...)`, `mod.f(...)` and `Type.f(...)`, and the summary line counts these calls. It does not see other calls, such as method calls `x.f()`, calls through an alias such as `const fetch = get;` and paths of more than two names such as `mod.Type.f(...)`, and calls in a `test` block, such as the example's, are exempt. Warnings leave the exit status 0.
 - zct takes `usize` and `isize` as 64 bits wide.
-- zct checks a generic function only for the types that checked code calls it with. It lists a generic function that no checked code calls as unchecked.
+- zct checks a generic function for the types that checked code of its file calls it with. One that no such code calls gets checked once, for any type: zct then assumes that operations on values of that type do not trap, so an overflow of `a + b` with two values of type `T` goes unseen.
 - `@memcpy` does not check that its source and destination do not overlap.
 - A call writes only what its slice and pointer arguments reach: zct does not see an unchecked callee write through a pointer it kept in a global variable.
 - zct assumes one thread: it does not see another thread change memory.

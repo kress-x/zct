@@ -81,3 +81,21 @@ Lines are those of the checked copies, which have a `//@ check` line more.
 The first version moved the arena into the literal at `.arena = arena.state`. That gave false errors where a later field of the literal fails, or where the list it is appended to cannot grow, since the `errdefer` then ends an arena that zct took for moved: two in ghostty's `viewer.zig`, two in zls's `main.zig`. Now the arena stays the function's until memory that lives on gets the state. All four are gone, and nothing else changed.
 
 `promote` has no contract. A state that is promoted again in the same function counts as a leak of the arena.
+
+### Generic functions without a caller (task 3.1)
+
+All files of the six projects, before and after: 971 new errors, none gone. 570 are constructs zct cannot read, 334 are claims it cannot prove, 67 are about ownership. They were not read one by one.
+
+| Project | Errors | Instructions, billions |
+|---|---|---|
+| http.zig | 475 to 584 | 3.52 to 4.30 |
+| websocket.zig | 330 to 395 | 1.71 to 2.18 |
+| libvaxis | 1,353 to 1,376 | 26.67 to 27.30 |
+| zigimg | 1,329 to 1,467 | 8.06 to 8.40 |
+| ghostty | 5,938 to 6,521 | 68.58 to 71.85 |
+| zls | 1,333 to 1,386 | 19.84 to 20.03 |
+
+Two things the prototype got wrong:
+
+- A generic function that only another uncalled one calls, say as `next(u8, n)`, was checked twice, for `u8` and for any type: 20 errors came double, each with a note that was not true. What a check for any type finds now waits until all others are done, and is dropped if a call has given the function a type.
+- The note said that no checked code calls the function. zct queues no check for a call from another file, so the note now says "in this file".

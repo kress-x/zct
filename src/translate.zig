@@ -419,9 +419,11 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
         try f.bodiless();
         try f.checkRules(&warm);
     }
-    // Checking an instance may queue more, which are the next round.
+    // Checking an instance may queue more, which are the next round. The
+    // generic functions still without one follow the last.
     const queued = try arena.alloc(usize, files.len);
     @memset(queued, 0);
+    var any_type = false;
     while (true) {
         round.jobs.clearRetainingCapacity();
         for (outputs, queued, 0..) |output, *done, i| {
@@ -430,14 +432,24 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
             }
             done.* = output.instances.items.len;
         }
-        if (round.jobs.items.len == 0) break;
+        if (round.jobs.items.len == 0) {
+            if (any_type) break;
+            any_type = true;
+            for (files, outputs) |file, *output| {
+                var visits: Visits = .{ .arena = arena };
+                const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
+                try f.queueForAnyType();
+            }
+            continue;
+        }
         try round.run(escalation);
     }
+    try round.release();
     for (files, outputs) |*file, *output| {
         var visits: Visits = .{ .arena = arena };
         const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
         try f.lawsProven();
-        try f.uncalled();
+        try f.declaredInBodies();
         try f.uncheckedCallees();
         try f.uncheckedOperations();
         try f.callsFromUnchecked();
@@ -466,6 +478,9 @@ const Round = struct {
     order: std.ArrayList(u32) = .empty,
     /// The memory of each thread.
     warm: std.ArrayList(Warm) = .empty,
+    /// The generic functions checked for unknown types. What they found
+    /// waits for `release`, since code checked later may call them.
+    any_type: std.ArrayList(Job) = .empty,
 
     /// The function `function` of the file `file` to check: the instance
     /// `instance` of the file's queue, if it is generic. Provisional name.
@@ -484,12 +499,31 @@ const Round = struct {
         std.mem.sort(u32, r.order.items, r, longer);
         try escalation.run(r, r.jobs.items.len);
         for (r.jobs.items) |*job| {
-            const output = &r.outputs[job.file];
-            if (try output.add(r.arena, job.output)) continue;
+            if (try r.found(job)) continue;
             // The functions before this one left no room for an instance
             // that it calls, which it now sees.
             job.output = .{};
             try r.check(&r.warm.items[0], job);
+            std.debug.assert(try r.found(job));
+        }
+    }
+
+    /// Adds what `job` found to that of its file, as `Output.add` does.
+    fn found(r: *Round, job: *const Job) Allocator.Error!bool {
+        const output = &r.outputs[job.file];
+        const waits = if (job.instance) |i| output.instances.items[i].call == null else false;
+        if (!waits) return output.add(r.arena, job.output);
+        if (!try output.add(r.arena, .{ .instances = job.output.instances })) return false;
+        try r.any_type.append(r.arena, job.*);
+        return true;
+    }
+
+    /// Adds what the functions checked for unknown types found, but for
+    /// those that a call then gave a type.
+    fn release(r: *Round) Allocator.Error!void {
+        outer: for (r.any_type.items) |job| {
+            const output = &r.outputs[job.file];
+            for (output.instances.items) |inst| if (inst.function == job.function and inst.call != null) continue :outer;
             std.debug.assert(try output.add(r.arena, job.output));
         }
     }
@@ -1036,9 +1070,9 @@ pub const TypeBinding = struct {
 
 /// An instance of a checked generic function to check: the function's
 /// index in `File.functions`, the types of its `comptime T: type` and
-/// `anytype` parameters, and the offset of the call that caused it.
-/// Provisional name.
-const Instance = struct { function: u32, bindings: []const TypeBinding, call: usize };
+/// `anytype` parameters, and the offset of the call that caused it, or null
+/// for one that no call did, whose types are unknown. Provisional name.
+const Instance = struct { function: u32, bindings: []const TypeBinding, call: ?usize };
 
 /// The most instances a generic function may have: one that calls itself
 /// with an ever larger type, such as `?T`, has no end of them, and checking
@@ -1047,12 +1081,13 @@ const max_instances = 32;
 
 /// Whether `queues` hold the instance of the generic function `function`
 /// with the types `bindings`, or have a free place for it, or none because
-/// the function has as many instances as it may. Provisional name.
+/// the function has as many instances as it may. One for unknown types holds
+/// for all others. Provisional name.
 fn placeOf(queues: []const []const Instance, function: u32, bindings: []const TypeBinding) enum { held, free, none } {
     var count: usize = 0;
     for (queues) |queue| for (queue) |inst| {
         if (inst.function != function) continue;
-        if (sameBindings(inst.bindings, bindings)) return .held;
+        if (sameBindings(inst.bindings, bindings) or (inst.call == null and unknownTypes(bindings))) return .held;
         count += 1;
     };
     return if (count < max_instances) .free else .none;
@@ -1073,6 +1108,11 @@ fn bindingIn(bindings: []const TypeBinding, name: []const u8, kind: @FieldType(T
 fn sameBindings(a: []const TypeBinding, b: []const TypeBinding) bool {
     std.debug.assert(a.len == b.len);
     for (a, b) |x, y| if (!x.ty.same(y.ty)) return false;
+    return true;
+}
+
+fn unknownTypes(bindings: []const TypeBinding) bool {
+    for (bindings) |b| if (b.ty != .unknown) return false;
     return true;
 }
 
@@ -1304,15 +1344,22 @@ const File = struct {
 
     /// Checks the instance `queued[i]` of a generic function, and adds
     /// after each error it finds a note that names the instance and the
-    /// call that caused it (zig-subset spec, "Generic functions").
+    /// call that caused it, or says that none did (zig-subset spec, "Generic
+    /// functions").
     fn instance(f: File, warm: *Warm, i: usize) Allocator.Error!void {
         const inst = f.queued[i];
         const first = for (f.queued[0..i]) |other| {
-            if (other.function == inst.function) break false;
+            if (other.function == inst.function and other.call != null) break false;
         } else true;
         try f.translate(warm, inst.function, inst.bindings, first);
-        const text = try std.fmt.allocPrint(f.arena, "when '{s}' is called here with {s}", .{ f.functions[inst.function].name, try bindingsText(f.arena, inst.bindings) });
-        const called: Message = .{ .kind = .note, .offset = inst.call, .text = text };
+        const name = f.functions[inst.function].name;
+        const called: Message = if (inst.call) |call|
+            .{ .kind = .note, .offset = call, .text = try std.fmt.allocPrint(f.arena, "when '{s}' is called here with {s}", .{ name, try bindingsText(f.arena, inst.bindings) }) }
+        else called: {
+            var buffer: [1]Node.Index = undefined;
+            const proto = f.tree.fullFnProto(&buffer, f.functions[inst.function].node).?;
+            break :called .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = try f.anyTypeText(name, inst.bindings) };
+        };
         for (f.output.flows.items) |*made| made.instance = called;
         const found = f.output.messages.items;
         if (found.len == 0) return;
@@ -1337,23 +1384,58 @@ const File = struct {
         return true;
     }
 
-    /// Lists in the summary each checked generic function that no checked
-    /// code calls, and each that another function's body declares, which
-    /// zct therefore does not check.
-    fn uncalled(f: File) Allocator.Error!void {
+    /// What the note says about the function `name` that zct checks for
+    /// unknown types.
+    fn anyTypeText(f: File, name: []const u8, bindings: []const TypeBinding) Allocator.Error![]const u8 {
+        if (bindings.len == 0) return std.fmt.allocPrint(f.arena, "no checked code in this file calls '{s}'", .{name});
+        const parts = try f.arena.alloc([]const u8, bindings.len);
+        for (bindings, parts) |b, *part| part.* = switch (b.kind) {
+            .type => b.name,
+            .value => try std.fmt.allocPrint(f.arena, "@TypeOf({s})", .{b.name}),
+        };
+        return std.fmt.allocPrint(f.arena, "'{s}' is checked for any {s}: no checked code in this file calls it with a known type", .{ name, try std.mem.join(f.arena, ", ", parts) });
+    }
+
+    /// Queues each checked generic function that has no instance, once, with
+    /// an unknown type for each of its generic parameters and those of the
+    /// functions around it. Provisional name.
+    fn queueForAnyType(f: File) Allocator.Error!void {
+        const count = f.output.instances.items.len;
         outer: for (f.functions, 0..) |function_, index| {
-            if (function_.status != .checked or !f.generic(function_.node)) continue;
             // The functions of the container that `List(T)` returns are
-            // listed, not `List`.
-            if (function_.returns_container) continue;
-            for (f.output.instances.items) |inst| {
-                if (inst.function == index) continue :outer;
+            // checked, not `List`.
+            if (function_.status != .checked or !f.generic(function_.node) or function_.returns_container) continue;
+            for (f.output.instances.items[0..count]) |inst| if (inst.function == index) continue :outer;
+            const start = f.tree.tokenStart(f.tree.firstToken(function_.node));
+            var innermost: ?ContainerDecl = null;
+            for (f.unitAt(f.index).containers) |container| {
+                if (container.outer == null or !encloses(f.tree, container.node, start)) continue;
+                if (innermost == null or f.tree.firstToken(container.node) > f.tree.firstToken(innermost.?.node)) innermost = container;
             }
+            var bindings: std.ArrayList(TypeBinding) = .empty;
+            if (innermost) |container| for (container.outer.?) |name| try bindings.append(f.arena, f.unknownBinding(name, .type));
             var buffer: [1]Node.Index = undefined;
             const proto = f.tree.fullFnProto(&buffer, function_.node).?;
-            const text = try std.fmt.allocPrint(f.arena, "'{s}' is unchecked: no checked code calls this generic function", .{function_.name});
-            try f.output.summary.notes.append(f.arena, .{ .kind = .note, .offset = f.tree.tokenStart(proto.ast.fn_token), .text = text });
+            var it = proto.iterate(&f.tree);
+            while (it.next()) |param| {
+                const name = if (param.name_token) |token| f.tree.tokenSlice(token) else "_";
+                if (typeParameter(f.tree, param)) {
+                    try bindings.append(f.arena, f.unknownBinding(name, .type));
+                } else if (param.anytype_ellipsis3) |token| if (f.tree.tokenTag(token) == .keyword_anytype) {
+                    try bindings.append(f.arena, f.unknownBinding(name, .value));
+                };
+            }
+            try f.output.instances.append(f.arena, .{ .function = @intCast(index), .bindings = bindings.items, .call = null });
         }
+    }
+
+    fn unknownBinding(f: File, name: []const u8, kind: @FieldType(TypeBinding, "kind")) TypeBinding {
+        return .{ .name = name, .ty = .{ .unknown = .{ .name = name, .unit = f.index } }, .kind = kind };
+    }
+
+    /// Lists in the summary each checked function that another function's
+    /// body declares, which zct therefore does not check.
+    fn declaredInBodies(f: File) Allocator.Error!void {
         for (0..f.tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (f.tree.nodeTag(node) != .fn_decl or f.by_node.contains(node) or f.status(node) != .checked) continue;
@@ -1426,8 +1508,7 @@ const File = struct {
     /// precondition, which nothing then checks, and counts these calls in
     /// the summary (zig-subset spec, "Calls from unchecked code").
     /// Unchecked code is the body of a function that zct does not check: an
-    /// unchecked or trusted one, a checked generic one that no checked code
-    /// calls, and one declared in a function's body. A call in a `test`
+    /// unchecked or trusted one, and one declared in a function's body. A call in a `test`
     /// block, or in a function declared in one, is exempt. Only calls whose
     /// callee zct can name without type inference are seen
     /// (`calleeOf`).
@@ -1487,17 +1568,10 @@ const File = struct {
         }
     }
 
-    /// Whether zct checks the body of the function `node` of the file: one
-    /// of its functions that is checked, and that checked code calls if it
-    /// is generic.
+    /// Whether zct checks the body of the function `node` of the file.
     fn checks(f: File, node: Node.Index) bool {
         const index = f.by_node.get(node) orelse return false;
-        if (f.functions[index].status != .checked) return false;
-        if (!f.generic(node)) return true;
-        for (f.output.instances.items) |inst| {
-            if (inst.function == index) return true;
-        }
-        return false;
+        return f.functions[index].status == .checked;
     }
 
     /// The declaration that the call `node` names as its callee and its

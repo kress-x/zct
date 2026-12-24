@@ -76,15 +76,15 @@ fn local(xs: []const u8) u8 {
     return S.g(xs);
 }
 
-/// A checked generic function that no checked code calls is unchecked.
+/// zct checks a generic function that no checked code calls, for any type.
 //@ check
 fn firstOf(x: anytype, xs: []const u8) u8 {
     _ = x;
-    // expect: 84:12: warning: call of 'get' from unchecked code: zct does not check its precondition here
+    // expect: 84:12: error: cannot prove 0 < xs.len (precondition)
     return get(xs, 0);
 }
 
-/// One that checked code calls is checked, and so are its calls.
+/// One that checked code calls is checked for the types of the call.
 //@ check
 fn lastOf(x: anytype, xs: []const u8) u8 {
     assert(xs.len > 0);
@@ -165,4 +165,4 @@ test "calls in a test block are exempt" {
     _ = early;
 }
 
-// expect: zct: 6 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 9 calls from unchecked code, 0 ownership gaps
+// expect: zct: 7 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 8 calls from unchecked code, 0 ownership gaps

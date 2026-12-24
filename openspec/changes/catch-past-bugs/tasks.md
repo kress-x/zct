@@ -16,8 +16,8 @@
 
 ## 3. Generic functions without a caller
 
-- [ ] 3.1 Check each once with opaque types (design D1); verify with a case for each scenario
-- [ ] 3.2 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 3.1 Check each once with opaque types (design D1); verify with a case for each scenario
+- [x] 3.2 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 4. Integration
 
