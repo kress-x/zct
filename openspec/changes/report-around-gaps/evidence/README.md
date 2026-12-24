@@ -2,14 +2,14 @@
 
 `prototype.patch` applies to `b2dc7f7`. It has no tests. `real-projects/` holds the trial that led to this change.
 
-Two versions were tried on the six projects and on the 32 past bugs that zct had missed:
+Two versions were tried on the six projects and on the 31 past bugs that zct had missed:
 
 - **Stop** (`go_on = false`): the path ends at the construct zct cannot read. The errors before it, and those of other paths, are reported.
 - **Go on** (`go_on = true`): the construct is a value zct knows nothing of, and the path goes on.
 
 | | Today | Stop | Go on |
 |---|---|---|---|
-| Past bugs found, of 50 | 18 | 22 | 23 |
+| Past bugs found, of 50 | 19 | 23 | 24 |
 | http.zig, with its tests and examples | 0.29 s, 91 MB | 1.25 s, 207 MB | 1.16 s, 220 MB |
 | websocket.zig, the same | 0.15 s, 55 MB | 0.11 s, 67 MB | 0.39 s, 385 MB |
 | libvaxis, the same | 1.52 s, 1,350 MB | 2.94 s, 2,530 MB | 2.48 s, 2,575 MB |
@@ -25,7 +25,7 @@ One run each, so the times are rough.
 
 ## Mistakes on the way
 
-- The trial's notes suggested that giving up on functions explains 19 of the 32 misses. Mostly it does not: with the functions read to their end, 14 of the 19 are still missed.
+- The trial's notes suggested that giving up on functions explains 19 of the 31 misses. Mostly it does not: with the functions read to their end, 14 of the 19 are still missed.
 - The first version crashed on four of the six projects, since it kept the state of a statement that had ended half-way.
 
 ## Ownership errors before and after the two fixes
@@ -65,5 +65,7 @@ Five runs each, in turns, on a Mac that was busy with other programs, so the ins
 | ghostty | 1.34-3.02 to 1.38-4.04 s | 600 to 626 MB | 50.56 to 65.80 (1.30 times) |
 | zls | 0.25-0.47 to 0.32-0.47 s | 245 to 350 MB (1.43 times) | 9.48 to 14.90 (1.57 times) |
 
-`replay_built.txt` is the replay of the past bugs with the finished change: 22 of 50 found, the 18 of before and the 4 of "stop".
+`replay_built.txt` is the replay of the past bugs with the finished change: 23 of 50 found, the 19 of before and the 4 of "stop".
+
+These counts were one lower until 2026-12-24. libvaxis `8d842c8` had been judged a miss, but zct names `col + w` on the line that the fix changes, before this change too.
 

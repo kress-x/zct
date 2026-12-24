@@ -21,7 +21,7 @@ See proposal.md for the reason, `evidence/real-projects/README.md` for the trial
 
 The statement that fails becomes the end of its path, as code after `unreachable` is, without a claim of its own. What was translated before it stays.
 
-- Over going on with an unknown value: 22 against 23 past bugs of 50, while zigimg takes 0.35 against 39.81 s, since each unread test makes two paths.
+- Over going on with an unknown value: 23 against 24 past bugs of 50, while zigimg takes 0.35 against 39.81 s, since each unread test makes two paths.
 - The state of a statement that ended half-way must go: the prototype crashed on that. The code of a callee that zct reads in place still falls back to the call's contract, as today.
 - Each construct is reported once, however many paths reach it.
 

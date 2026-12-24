@@ -1,0 +1,40 @@
+//@ check
+const std = @import("std");
+fn a(xs: []const u8, n: usize) u8 {
+    const zone = trace(@src());
+    defer zone.end();
+    comptime {
+        std.debug.assert(@sizeOf(u8) == 1);
+    }
+    @branchHint(.cold);
+    if (n > @bitSizeOf(u64)) return xs[n];
+    return xs[60];
+}
+extern fn trace(s: anytype) Zone;
+const Zone = struct { fn end(z: Zone) void { _ = z; } };
+fn lab(xs: []const u8, i: usize) u8 {
+    var at = i;
+    tag: switch (xs[0]) {
+        'a' => { at -= 1; return xs[0]; },
+        'b' => { continue :tag 'a'; },
+        else => return 0,
+    }
+}
+fn Buf(comptime T: type, comptime default: T) type {
+    return struct {
+        const Self = @This();
+        items: []T,
+        head: usize,
+        fn grow(b: *Self, n: usize) usize {
+            return b.head + n;
+        }
+        fn first(b: *Self) T {
+            if (b.head == 0) return default;
+            return b.items[0];
+        }
+    };
+}
+fn any(x: anytype, i: usize) usize {
+    _ = x;
+    return i - 1;
+}

@@ -1,0 +1,136 @@
+   new src/testing.zig:149:29 'aw' changes while 'self.req.body_buffer' still borrows from it
+   new src/worker.zig:1146:17 'tail' leads back to 'node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/worker.zig:1153:13 'node' changes while 'self.head' still borrows from it
+   new src/worker.zig:1153:13 'node' changes while 'self.tail' still borrows from it
+   new src/worker.zig:559:51 'self' changes while 'thread_pool' still borrows from it
+   new src/worker.zig:589:36 'self' changes while 'thread_pool' still borrows from it
+   new src/worker.zig:662:33 'self' changes while 'thread_pool' still borrows from it
+   new src/worker.zig:958:29 'hc' changes while 'ws_conn' still borrows from it
+   new src/server/handshake.zig:394:13 'state' leads back to 'states', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/server/server.zig:1365:17 'h' leads back to 'h.pool.states', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/server/server.zig:2002:17 'tail' leads back to 'node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/server/server.zig:2009:13 'node' changes while 'self.head' still borrows from it
+   new src/server/server.zig:2009:13 'node' changes while 'self.tail' still borrows from it
+   new src/server/server.zig:2020:17 'node.next' changes through 'next.prev' while 'self.head' still borrows from it
+   new src/server/server.zig:452:19 'reader_buf' is freed while 'hc.reader' still borrows from it
+   new src/server/server.zig:539:31 leak: 'base.small_buffer_pool' is not freed if this fails
+   new src/server/server.zig:646:13 'self' changes through 'cm.lock' while 'cm' still borrows from it
+   new src/server/server.zig:666:21 'h' leads back to 'h.pool.states', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/server/server.zig:724:12 'dataAvailable' uses up 'hc.handshake' on some paths only, so its caller cannot know who owns it
+   new src/server/server.zig:752:17 'hc' changes while 'conn' still borrows from it
+   new src/server/server.zig:882:37 use after free: 'reader.static' is already deinitialized
+   new src/server/server.zig:884:25 double free: 'reader.static' is already deinitialized
+   new src/c_api.zig:267:9 'self' is deinitialized while 'allocator' still borrows from it
+   new src/loop.zig:181:21 'self.vaxis' changes while 'parser.cursor_position_requests' still borrows from it
+   new src/loop.zig:193:33 'self' changes while 'parser.cursor_position_requests' still borrows from it
+   new src/loop.zig:254:33 'self.vaxis' changes while 'parser.cursor_position_requests' still borrows from it
+   new src/loop.zig:299:8 'handleEventGeneric' uses up 'event' on some paths only, so its caller cannot know who owns it
+   new src/loop.zig:299:8 'handleEventGeneric' uses up 'event.clipboard' on some paths only, so its caller cannot know who owns it
+   new src/loop.zig:299:8 'handleEventGeneric' uses up 'event.clipboard_types' on some paths only, so its caller cannot know who owns it
+   new src/loop.zig:299:8 'handleEventGeneric' uses up 'event.paste' on some paths only, so its caller cannot know who owns it
+   new src/compressions/deflate/BlockWriter.zig:334:16 'self' changes while 'distance_encoding' still borrows from it
+   new src/compressions/deflate/BlockWriter.zig:334:16 'self' changes while 'literal_encoding' still borrows from it
+   new src/formats/tiff.zig:352:13 'read_stream' changes while 'self.ifd' still borrows from it
+   new src/formats/tiff.zig:360:73 'read_stream' changes while 'self.ifd' still borrows from it
+   new src/apprt/gtk/ext/slice.zig:36:9 'self' is deinitialized while 'alloc' still borrows from it
+   new src/benchmark/cli.zig:104:13 leak: 'iter.iterator' is not freed if this fails
+   new src/benchmark/cli.zig:105:9 leak: 'iter.iterator' is not freed before it goes out of scope
+   new src/cli/new_tab.zig:47:48 leak: 'self.checkArg(alloc, arg)' is not freed if this fails
+   new src/cli/new_tab.zig:52:17 leak: 'alloc.dupeSentinel(u8, param, 0)' is not freed if this fails
+   new src/cli/new_tab.zig:57:17 leak: 'alloc.dupeSentinel(u8, param, 0)' is not freed if this fails
+   new src/cli/new_tab.zig:60:54 leak: 'self.checkArg(alloc, param)' is not freed if this fails
+   new src/cli/new_window.zig:48:48 leak: 'self.checkArg(alloc, arg)' is not freed if this fails
+   new src/cli/new_window.zig:53:17 leak: 'alloc.dupeSentinel(u8, param, 0)' is not freed if this fails
+   new src/cli/new_window.zig:58:17 leak: 'alloc.dupeSentinel(u8, param, 0)' is not freed if this fails
+   new src/cli/new_window.zig:61:54 leak: 'self.checkArg(alloc, param)' is not freed if this fails
+   new src/cli/ssh.zig:89:17 leak: 'alloc.dupe(u8, rest)' is not freed if this fails
+   new src/cli/ssh.zig:95:13 leak: 'alloc.dupe(u8, arg)' is not freed if this fails
+   new src/cli/ssh.zig:97:17 leak: 'alloc.dupe(u8, rest)' is not freed if this fails
+   new src/config/Config.zig:5045:13 leak: 'copy' is not freed if this fails
+   new src/config/Config.zig:5050:13 leak: '.{ .location = try cli.Location.fromIter(iter, alloc), .m....message' is not freed if this fails
+   new src/config/Config.zig:5057:14 leak: '.{ .location = try cli.Location.fromIter(iter, alloc), .m....message' is not freed before it goes out of scope
+   new src/config/Config.zig:5059:13 leak: 'command' is not deinitialized before this return
+   new src/config/Config.zig:5072:9 leak: 'command' is not deinitialized before this return
+   new src/config/Config.zig:5076:5 leak: '.{ .arg = try alloc.dupeSentinel(u8, arg, 0) }.arg' is not freed if this fails
+   new src/datastruct/intrusive_linked_list.zig:32:17 'new_node' leads back to 'next_node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:38:13 'new_node' leads back to 'node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:51:17 'new_node' leads back to 'prev_node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:57:13 'new_node' leads back to 'node', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:67:17 'new_node' leads back to 'last', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:67:17 'new_node' leads back to 'last.next', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:81:17 'new_node' leads back to 'first', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:81:17 'new_node' leads back to 'first.prev', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+   new src/datastruct/intrusive_linked_list.zig:86:17 'new_node' changes while 'list.first' still borrows from it
+   new src/datastruct/intrusive_linked_list.zig:86:17 'new_node' changes while 'list.last' still borrows from it
+   new src/datastruct/intrusive_linked_list.zig:87:17 'new_node' changes while 'list.first' still borrows from it
+   new src/datastruct/intrusive_linked_list.zig:87:17 'new_node' changes while 'list.last' still borrows from it
+   new src/datastruct/split_tree.zig:602:22 use after move: 'arena' is already moved
+   new src/datastruct/split_tree.zig:628:13 leak: 'result' is not deinitialized if this fails
+   new src/inspector/widgets/termio.zig:534:9 leak: 'arena' is not deinitialized before this return
+   new src/inspector/widgets/termio.zig:864:13 leak: 'ev.raw_description' is not freed before this return
+   new src/inspector/widgets/termio.zig:872:17 leak: 'ev.raw_description' is not freed if this fails
+   new src/terminal/c/abi/check.zig:640:13 leak: 'names' is not deinitialized if this fails
+   new src/terminal/c/abi/check.zig:646:5 leak: 'names' is not deinitialized before this return
+   new src/terminal/tmux/viewer.zig:424:17 leak: 'arena' is not deinitialized before this return
+   new src/terminal/tmux/viewer.zig:429:21 leak: 'arena' is not deinitialized before this return
+   new src/terminal/tmux/viewer.zig:643:13 leak: 'arena' is not deinitialized before this jump
+   new src/terminal/tmux/viewer.zig:651:17 leak: 'arena' is not deinitialized if this fails
+   new src/terminal/tmux/viewer.zig:662:9 leak: 'arena' is not deinitialized if this fails
+   new src/terminal/tmux/viewer.zig:666:5 leak: 'arena' is not deinitialized before it goes out of scope
+   new src/terminal/tmux/viewer.zig:804:9 leak: 'arena' is not deinitialized if this fails
+   new src/terminal/tmux/viewer.zig:819:9 'self' is deinitialized while 'replacement.alloc' still borrows from it
+   new src/terminal/tmux/viewer.zig:819:9 'self' is deinitialized while 'replacement.io' still borrows from it
+   new src/terminal/tmux/viewer.zig:819:9 'self.alloc' is deinitialized while 'replacement.alloc' still borrows from it
+   new src/terminal/tmux/viewer.zig:819:9 'self.io' is deinitialized while 'replacement.io' still borrows from it
+   new src/terminal/tmux/viewer.zig:826:5 leak: 'arena' is not deinitialized before it goes out of scope
+   new src/terminal/tmux/viewer.zig:949:22 'arena' is deinitialized while 'windows' still borrows from it
+   new src/terminal/tmux/viewer.zig:969:9 leak: 'arena' is not deinitialized before it goes out of scope
+   new src/termio/Termio.zig:399:9 'self' changes while 'data' still borrows from it
+   new src/termio/message.zig:112:9 leak: 'WriteReq.init(alloc, data)' is not deinitialized before this return
+   new src/termio/message.zig:112:9 leak: 'WriteReq.init(alloc, data)' is not deinitialized if this fails
+   new src/DiagnosticsCollection.zig:86:82 'duped_uri' is deinitialized while 'collection.outdated_files' still borrows from it
+   new src/DiagnosticsCollection.zig:87:5 leak: 'duped_uri' is not deinitialized before it goes out of scope
+   new src/DiagnosticsCollection.zig:93:9 'duped_uri' is deinitialized while 'gop_file' still borrows from it
+   new src/DocumentStore.zig:1389:47 use after move: 'cfg.value.relative_builtin_path' is already moved
+   new src/DocumentStore.zig:1461:15 'store' changes through 'store.mutex' while 'handle_future: { try store.mutex.lock(store.io); defer st...' still borrows from it
+   new src/DocumentStore.zig:464:9 leak: 'nodes' is not deinitialized if this fails
+   new src/DocumentStore.zig:466:9 leak: 'nodes' is not deinitialized before this return
+   new src/DocumentStore.zig:466:9 leak: 'tokens' is not deinitialized before this return
+   new src/DocumentStore.zig:820:50 leak: 'duped_text' is not freed if this fails
+   new src/DocumentStore.zig:823:1 leak: 'duped_text' is not freed before it goes out of scope
+   new src/Server.zig:1448:5 leak: 'arena_allocator' is not deinitialized before it goes out of scope
+   new src/analyser/string_pool.zig:95:13 'pool' changes through 'pool.bytes' while 'adapter.bytes' still borrows from it
+   new src/analysis.zig:1787:22 'decl_handle.handle' changes through '.{ .decl = func_decl, .handle = decl_handle.handle, .cont...' while 'tree' still borrows from it
+   new src/analysis.zig:1812:35 'analyser' changes while 'refs.items' still borrows from it
+   new src/analysis.zig:6117:28 'container_type.data.container' changes through 'container_scope' while 'document_scope' still borrows from it
+   new src/analysis.zig:6156:48 'container_type.data.container' changes through 'decl_with_handle' while 'document_scope' still borrows from it
+   new src/analysis.zig:6156:48 'container_type.data.container' changes through 'decl_with_handle' while 'tree' still borrows from it
+   new src/analysis.zig:6189:12 'handle' changes through 'scope_iterator' while 'document_scope' still borrows from it
+   new src/analysis.zig:6192:26 'handle' changes through 'document_scope.declarations' while 'scope_iterator.document_scope' still borrows from it
+   new src/analysis.zig:6245:12 'handle' changes through 'scope_iterator' while 'document_scope' still borrows from it
+   new src/analysis.zig:6247:26 'handle' changes through 'document_scope.declarations' while 'scope_iterator.document_scope' still borrows from it
+   new src/analysis.zig:6251:5 leak: 'scope_iterator.next()' is not freed before it goes out of scope
+   new src/analysis.zig:6290:12 'handle' changes through 'scope_iterator' while 'document_scope' still borrows from it
+   new src/analysis.zig:6337:12 'handle' changes through 'scope_iterator' while 'document_scope' still borrows from it
+   new src/analysis.zig:6979:21 'analyser' changes while 'ty.data.container.scope_handle.handle' still borrows from it
+   new src/configuration.zig:44:9 leak: 'arena_allocator' is not deinitialized before this return
+   new src/features/code_actions.zig:385:23 'builder.handle' changes while 'tree' still borrows from it
+   new src/features/code_actions.zig:450:23 'builder.handle' changes while 'tree' still borrows from it
+   new src/features/code_actions.zig:666:25 'builder' changes while 'tree' still borrows from it
+   new src/features/completions.zig:695:9 leak: 'decls' is not deinitialized if this fails
+   new src/features/completions.zig:698:1 leak: 'decls' is not deinitialized before it goes out of scope
+   new src/features/document_symbol.zig:287:46 'symbol_buffer' changes while 'root_document_symbols' still borrows from it
+   new src/features/folding_range.zig:164:9 leak: 'result_ranges' is not freed before this return
+   new src/features/goto.zig:212:24 'handle' changes while 'tree' still borrows from it
+   new src/features/hover.zig:349:5 leak: 'def_str' is not freed before this return
+   new src/features/hover.zig:353:26 leak: 'def_str' is not freed if this fails
+   new src/features/hover.zig:92:28 'decl_handle' changes while 'tree' still borrows from it
+   new src/features/inlay_hints.zig:443:17 'builder' changes while 'tree' still borrows from it
+   new src/features/inlay_hints.zig:444:13 leak: 'typeStrOfToken(builder, name_token)' is not freed if this fails
+   new src/features/inlay_hints.zig:449:9 leak: 'typeStrOfToken(builder, name_token)' is not freed before it goes out of scope
+   new src/main.zig:306:11 double free: 'scanner' is already deinitialized
+   new src/main.zig:319:43 leak: 'scanner' is not deinitialized if this fails
+   new src/main.zig:338:9 leak: 'arena_allocator' is not deinitialized before this return
+   new src/main.zig:338:9 leak: 'eb' is not deinitialized before this return
+   new src/main.zig:341:5 leak: 'arena_allocator' is not deinitialized before this return
+   new src/main.zig:363:27 leak: 'result.success.path' is not freed before this jump

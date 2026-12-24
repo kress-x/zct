@@ -44,8 +44,8 @@ Setting `pos + 1 == fields.len` in the check above `request.zig:483` makes that 
 
 `replay.py` checks the files of a past fix before and after it: 54 commits whose message names an overflow, a leak or the like. One touches no source file that was checked, and three are in files that Zig 0.17.1 cannot parse.
 
-- Of the other 50, zct names the bug at the changed code in 18. That was judged by reading each one, among all other errors of the file.
-- 19 of the 32 misses are in code where zct had given up on the function (or type). `why.py` lists them. Keeping the rest of the function finds only 4 of the 32, see `../README.md`.
+- Of the other 50, zct names the bug at the changed code in 19 (18 until libvaxis `8d842c8` was read again). That was judged by reading each one, among all other errors of the file.
+- 19 of the 31 misses are in code where zct had given up on the function (or type). `why.py` lists them. Keeping the rest of the function finds only 4 of the 31, see `../README.md`.
 
 ## What zct gets wrong
 

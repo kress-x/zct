@@ -1,0 +1,79 @@
+//@ check
+const std = @import("std");
+const D = struct {
+    list: std.ArrayList(u8),
+    next: u13,
+    p: *u8,
+    fn a(self: *D, allocator: std.mem.Allocator) !void {
+        if (self.next < 4096) {
+            try self.list.append(allocator, 1);
+            self.next += 1;
+        }
+    }
+    fn b(self: *D) void {
+        if (self.next < 4096) {
+            self.list.clearRetainingCapacity();
+            self.next += 1;
+        }
+    }
+    fn c(self: *D) void {
+        if (self.next < 4096) {
+            _ = self.list.pop();
+            self.next += 1;
+        }
+    }
+    fn d(self: *D, allocator: std.mem.Allocator) !void {
+        if (self.next < 4096) {
+            const x = try allocator.alloc(u8, 4);
+            allocator.free(x);
+            self.next += 1;
+        }
+    }
+    fn e(self: *D, o: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        if (self.next < 4096) {
+            try o.append(allocator, 1);
+            self.next += 1;
+        }
+    }
+    fn f(allocator: std.mem.Allocator) !void {
+        var self: D = undefined;
+        self.next = 1;
+        if (self.next < 4096) {
+            try self.list.append(allocator, 1);
+            self.next += 1;
+        }
+    }
+};
+const W = struct { id: usize };
+const SA = struct { windows: []const W };
+const UA = union(enum) { windows: []const W, exit };
+fn r1(gpa: std.mem.Allocator, out: *SA) !void {
+    var windows: std.ArrayList(W) = .empty;
+    defer windows.deinit(gpa);
+    try windows.append(gpa, .{ .id = 1 });
+    out.* = .{ .windows = windows.items };
+}
+fn r2(gpa: std.mem.Allocator, out: *UA) !void {
+    var windows: std.ArrayList(W) = .empty;
+    defer windows.deinit(gpa);
+    try windows.append(gpa, .{ .id = 1 });
+    out.* = .{ .windows = windows.items };
+}
+fn r3(gpa: std.mem.Allocator, out: *std.ArrayList(SA)) !void {
+    var windows: std.ArrayList(W) = .empty;
+    defer windows.deinit(gpa);
+    try windows.append(gpa, .{ .id = 1 });
+    try out.append(gpa, .{ .windows = windows.items });
+}
+fn r4(gpa: std.mem.Allocator) !UA {
+    var windows: std.ArrayList(W) = .empty;
+    defer windows.deinit(gpa);
+    try windows.append(gpa, .{ .id = 1 });
+    return .{ .windows = windows.items };
+}
+fn r5(gpa: std.mem.Allocator) !SA {
+    var windows: std.ArrayList(W) = .empty;
+    defer windows.deinit(gpa);
+    try windows.append(gpa, .{ .id = 1 });
+    return .{ .windows = windows.items };
+}

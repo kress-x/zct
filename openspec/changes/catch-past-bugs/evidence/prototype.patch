@@ -1,0 +1,346 @@
+diff --git a/src/flow.zig b/src/flow.zig
+index 17f00ae..22367b3 100644
+--- a/src/flow.zig
++++ b/src/flow.zig
+@@ -875,6 +875,16 @@ const Builder = struct {
+             .free, .destroy => {
+                 const x = try b.located(b.whole(nodes[1]));
+                 if (x.place) |p| if (p.deref or p.path.len > 0) try b.emit(token, .{ .read = p });
++                if (translate.on("D") and does == .destroy and x.ty == .pointer and x.ty.pointer.child.* == .structure) if (b.exact(x.place)) |c| {
++                    const whole_ = try b.child(c, "*", if (try b.deinitOf(x.ty.pointer.child.*)) |d| d.key else null);
++                    var fields: std.ArrayList(Cell) = .empty;
++                    for (try b.t.membersOf(x.ty.pointer.child.*)) |m| {
++                        if (m.ty.* == .pointer) continue;
++                        const d = try b.deinitOf(m.ty.*) orelse continue;
++                        try fields.append(b.arena, try b.child(whole_, m.name, d.key));
++                    }
++                    if (fields.items.len > 0) try b.emit(token, .{ .unfinished = .{ .of = c, .whole = whole_, .fields = fields.items } });
++                };
+                 if (b.exact(x.place)) |c| try b.emit(token, .{ .take = .{ .of = c, .how = if (does == .free) .freed else .destroyed } });
+                 return plain(.void);
+             },
+diff --git a/src/ownership.zig b/src/ownership.zig
+index b091bea..02547a5 100644
+--- a/src/ownership.zig
++++ b/src/ownership.zig
+@@ -204,6 +204,7 @@ pub const Op = union(enum) {
+     /// What `from` is goes into a part of `to` that has no cell.
+     store: struct { to: Cell, from: Cell },
+     /// The resource at the cell is used up.
++    unfinished: struct { of: Cell, whole: Cell, fields: []const Cell },
+     take: struct { of: Cell, how: How },
+     /// The cell turned out to be `null` or an error, or not to be.
+     absent: Cell,
+@@ -1410,7 +1411,7 @@ const Analysis = struct {
+                 .assign => |x| .{ a.touches(x.from, c), a.within(c, x.to) },
+                 .store => |x| .{ a.touches(x.from, c), false },
+                 .take => |t| .{ a.touches(t.of, c), false },
+-                .absent, .present => .{ false, false },
++                .absent, .present, .unfinished => .{ false, false },
+                 .call => |made| used: {
+                     for (made.args) |arg| {
+                         if (arg.cell) |x| if (a.touches(x, c)) break :used .{ true, false };
+@@ -1503,6 +1504,23 @@ const Analysis = struct {
+                 to.holds = try unite(a.arena, to.holds, loans);
+                 try a.setCell(x.to, to);
+             },
++            .unfinished => |u| {
++                const own = (try a.cell(u.of)).own;
++                if (own.len != 1 or a.resources.items[own[0]].param == null) return;
++                const w = try a.cell(u.whole);
++                if (w.spent != null) return;
++                for (w.own) |x| if (isUsedUp(a.resource(x).flags)) return;
++                for (u.fields) |f| {
++                    const fs = try a.cell(f);
++                    if (fs.spent != null) continue;
++                    const used = for (fs.own) |x| {
++                        if (!a.resource(x).flags.contains(.held)) break true;
++                    } else false;
++                    if (used) continue;
++                    if (a.messages == null) continue;
++                    _ = try a.report("leak: '{s}' is not deinitialized before '{s}' is destroyed", .{ a.info(f).name, a.info(u.of).name });
++                }
++            },
+             .take => |t| try a.take(t.of, t.how),
+             .absent => |c| try a.isAbsent(c),
+             .present => |c| {
+@@ -1765,6 +1783,7 @@ const Analysis = struct {
+         const s = try a.cell(from);
+         var loans = try unite(a.arena, s.loans, s.holds);
+         for (try a.ownParts(from)) |part| {
++            if (@import("translate.zig").on("P")) loans = try unite(a.arena, loans, (try a.cell(part)).loans);
+             for ((try a.cell(part)).own) |r| {
+                 try a.keep(r, owned);
+                 if (owned) continue;
+@@ -1845,7 +1864,8 @@ const Analysis = struct {
+     }
+ 
+     fn call(a: *Analysis, event: *const Event, c: *const Call) Allocator.Error!void {
+-        const callee = if (c.callee) |key| a.solver.summaryOf(key) else null;
++        const summary_ = if (c.callee) |key| a.solver.summaryOf(key) else null;
++        const callee = if (summary_) |x| (if (x.uses.len == c.args.len) summary_ else null) else null;
+         const arenas = try a.arenasOf(c.source);
+         const arena_only = c.source.arena or arenas.len > 0;
+         for (c.args, 0..) |arg, i| {
+diff --git a/src/translate.zig b/src/translate.zig
+index bc49ce1..5283011 100644
+--- a/src/translate.zig
++++ b/src/translate.zig
+@@ -392,6 +392,12 @@ pub const Checked = struct {
+ /// `escalation` says on how many threads. `gpa` backs what the functions
+ /// need, which is freed at the end; the messages are allocated from
+ /// `arena`. Both must be safe to use from several threads.
++/// Prototype switches in ZX: letters.
++pub fn on(comptime letter: []const u8) bool {
++    const text = std.mem.span(@as([*:0]const u8, @ptrCast(std.c.getenv("ZX") orelse return true)));
++    return std.mem.find(u8, text, letter) != null;
++}
++
+ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Checked, escalation: Escalation) Allocator.Error!void {
+     const classified = try units.classify();
+     _ = try units.declared();
+@@ -423,6 +429,7 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
+     // Checking an instance may queue more, which are the next round.
+     const queued = try arena.alloc(usize, files.len);
+     @memset(queued, 0);
++    var open = !on("G");
+     while (true) {
+         round.jobs.clearRetainingCapacity();
+         for (outputs, queued, 0..) |output, *done, i| {
+@@ -431,7 +438,16 @@ pub fn checkFiles(gpa: Allocator, arena: Allocator, units: *Units, files: []Chec
+             }
+             done.* = output.instances.items.len;
+         }
+-        if (round.jobs.items.len == 0) break;
++        if (round.jobs.items.len == 0) {
++            if (open) break;
++            open = true;
++            for (files, outputs) |file, *output| {
++                var visits: Visits = .{ .arena = arena };
++                const f = try fileAt(gpa, arena, units, file.unit, output, &visits);
++                try f.queueOpen();
++            }
++            continue;
++        }
+         try round.run(escalation);
+     }
+     for (files, outputs) |*file, *output| {
+@@ -1332,6 +1348,34 @@ const File = struct {
+         return true;
+     }
+ 
++    fn queueOpen(f: File) Allocator.Error!void {
++        const count = f.output.instances.items.len;
++        outer: for (f.functions, 0..) |function_, index| {
++            if (function_.status != .checked or !f.generic(function_.node) or function_.returns_container) continue;
++            for (f.output.instances.items[0..count]) |inst| if (inst.function == index) continue :outer;
++            var bindings: std.ArrayList(TypeBinding) = .empty;
++            const at = f.tree.tokenStart(f.tree.firstToken(function_.node));
++            var innermost: ?ContainerDecl = null;
++            for (f.unitAt(f.index).containers) |container| {
++                if (encloses(f.tree, container.node, at) and container.outer != null and (innermost == null or f.tree.firstToken(container.node) > f.tree.firstToken(innermost.?.node))) innermost = container;
++            }
++            if (innermost) |c| for (c.outer.?) |name| try bindings.append(f.arena, .{ .name = name, .ty = .{ .unknown = .{ .name = name, .unit = f.index } }, .kind = .type });
++            var buffer: [1]Node.Index = undefined;
++            const proto = f.tree.fullFnProto(&buffer, function_.node).?;
++            var it = proto.iterate(&f.tree);
++            while (it.next()) |param| {
++                const name = if (param.name_token) |token| f.tree.tokenSlice(token) else "_";
++                const ty: Type = .{ .unknown = .{ .name = name, .unit = f.index } };
++                if (typeParameter(f.tree, param)) {
++                    try bindings.append(f.arena, .{ .name = name, .ty = ty, .kind = .type });
++                } else if (param.anytype_ellipsis3) |token| if (f.tree.tokenTag(token) == .keyword_anytype) {
++                    try bindings.append(f.arena, .{ .name = name, .ty = ty, .kind = .value });
++                };
++            }
++            try f.output.instances.append(f.arena, .{ .function = @intCast(index), .bindings = bindings.items, .call = f.tree.tokenStart(proto.ast.fn_token) });
++        }
++    }
++
+     /// Lists in the summary each checked generic function that no checked
+     /// code calls, and each that another function's body declares, which
+     /// zct therefore does not check.
+@@ -6029,7 +6073,7 @@ pub const Translation = struct {
+             },
+             .@"comptime" => {
+                 if (ghost) return t.unsupportedAt(tree.nodeMainToken(node), "'comptime' in ghost code", .{});
+-                const cond = try t.file.assertCondition(tree, tree.nodeData(node).node) orelse return t.unsupported(node);
++                const cond = try t.file.assertCondition(tree, tree.nodeData(node).node) orelse return if (on("C")) null else t.unsupported(node);
+                 return try t.assertion(node, cond, rest, true);
+             },
+             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+@@ -6037,6 +6081,9 @@ pub const Translation = struct {
+                 const params = tree.builtinCallParams(&buffer, node).?;
+                 const name = tree.tokenSlice(tree.nodeMainToken(node));
+                 if (try t.stopped(node, t.return_motive)) |end| return end;
++                if (on("B")) for ([_][]const u8{ "@branchHint", "@setEvalBranchQuota", "@setRuntimeSafety", "@setFloatMode", "@compileError" }) |nothing| {
++                    if (std.mem.eql(u8, name, nothing)) return null;
++                };
+                 const set = std.mem.eql(u8, name, "@memset");
+                 if ((!set and !std.mem.eql(u8, name, "@memcpy")) or params.len != 2) return t.unsupported(node);
+                 if (ghost) return t.failAt(tree.nodeMainToken(node), "ghost code cannot write to '{s}'", .{t.text(params[0])});
+@@ -8176,6 +8223,11 @@ pub const Translation = struct {
+                 for ([_][]const u8{ "@sizeOf", "@alignOf", "@bitSizeOf" }) |builtin| {
+                     if (std.mem.eql(u8, name, builtin) and (ty == .int or ty == .unknown)) return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
+                 }
++                if (on("A")) for ([_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@bitCast", "@floatFromInt", "@floatCast", "@ptrFromInt", "@enumFromInt", "@volatileCast" }) |builtin| {
++                    if (!std.mem.eql(u8, name, builtin) or params.len != 1) continue;
++                    _ = if (tree.nodeTag(params[0]) == .builtin_call_two) try t.expressionAs(params[0], t.untyped(), .plain) else try t.expression(params[0]);
++                    return t.anyValue(ty, try collapsed(t.file.arena, t.text(node)));
++                };
+                 const truncate = std.mem.eql(u8, name, "@truncate");
+                 if ((truncate or std.mem.eql(u8, name, "@intCast")) and params.len == 1) return t.cast(node, truncate, params[0], ty);
+                 if (std.mem.eql(u8, name, "@splat") and params.len == 1 and (ty == .array or ty == .unknown)) {
+@@ -9015,7 +9067,10 @@ pub const Translation = struct {
+                 if (target.ty == .pointer and target.ty.pointer.child.* != .array) target = t.withHeld(try t.pointee(target));
+                 switch (target.ty) {
+                     .structure => |st| {
+-                        const m = memberNamed(try t.membersOf(target.ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
++                        const m = memberNamed(try t.membersOf(target.ty), name) orelse {
++                            if (st.table() and on("F")) return t.anyValue(t.untyped(), try collapsed(t.file.arena, t.text(node)));
++                            return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
++                        };
+                         return t.fieldOf(target, name, m.ty.*);
+                     },
+                     .tagged_union => |u| return t.variantOf(node, target, u),
+@@ -9025,6 +9080,15 @@ pub const Translation = struct {
+                 if (!std.mem.eql(u8, name, "len")) return t.unsupported(node);
+                 return try t.length(target) orelse t.unsupported(node);
+             },
++            .@"comptime" => if (on("T")) {
++                const child = tree.nodeData(node).node;
++                if (try t.evaluated(child)) |n| return .{ .operand = .{ .int = n }, .ty = .comptime_int };
++                const is_bool = switch (tree.nodeTag(child)) {
++                    .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .bool_and, .bool_or, .bool_not => true,
++                    else => false,
++                };
++                return t.anyValue(if (is_bool) .bool else t.untyped(), try collapsed(t.file.arena, t.text(node)));
++            } else return t.unsupported(node),
+             .grouped_expression => return t.expression(tree.nodeData(node).node_and_token[0]),
+             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .bit_xor, .div, .mod, .shl, .shr => {
+                 const lhs, const rhs = tree.nodeData(node).node_and_node;
+@@ -9102,6 +9166,30 @@ pub const Translation = struct {
+         for ([_][]const u8{ "@typeName", "@embedFile" }) |builtin| {
+             if (std.mem.eql(u8, name, builtin)) return try t.anyValue(text_ty, source);
+         }
++        if (on("B")) {
++            if (std.mem.eql(u8, name, "@bitSizeOf") or std.mem.eql(u8, name, "@sizeOf")) {
++                const ty = try t.typeOf(params[0]);
++                if (ty == .int and std.math.isPowerOfTwo(ty.int.width()) and ty.int.width() >= 8) {
++                    const n: Number = if (name[1] == 'b') ty.int.width() else ty.int.width() / 8;
++                    return .{ .operand = .{ .int = n }, .ty = .comptime_int };
++                }
++            }
++            for ([_][]const u8{ "@src", "@sizeOf", "@alignOf", "@bitSizeOf", "@offsetOf", "@typeInfo", "@returnAddress", "@frameAddress", "@field" }) |builtin| {
++                if (std.mem.eql(u8, name, builtin)) return try t.anyValue(t.untyped(), source);
++            }
++            for ([_][]const u8{ "@hasDecl", "@hasField", "@inComptime" }) |builtin| {
++                if (std.mem.eql(u8, name, builtin)) return try t.anyValue(.bool, source);
++            }
++            if (std.mem.eql(u8, name, "@intFromPtr")) {
++                _ = try t.expression(params[0]);
++                return try t.anyValue(.{ .int = Int.named("usize").? }, source);
++            }
++            if (on("A")) for ([_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@bitCast", "@floatFromInt", "@floatCast", "@ptrFromInt", "@enumFromInt", "@fieldParentPtr", "@volatileCast", "@round", "@floor", "@ceil", "@sqrt" }) |builtin| {
++                if (!std.mem.eql(u8, name, builtin)) continue;
++                _ = try t.expression(params[params.len - 1]);
++                return try t.anyValue(t.untyped(), source);
++            };
++        }
+         if (params.len != 1) return null;
+         for ([_][]const u8{ "@clz", "@ctz", "@popCount" }) |builtin| if (std.mem.eql(u8, name, builtin)) {
+             const x = try t.expression(params[0]);
+@@ -9579,7 +9667,7 @@ pub const Translation = struct {
+             // `break :label v` leaves it as it leaves a labeled block.
+             const label = tree.tokenSlice(token);
+             for (tree.firstToken(node)..tree.lastToken(node)) |at| {
+-                if (tree.tokenTag(@intCast(at)) == .keyword_continue and tree.tokenTag(@intCast(at + 1)) == .colon and std.mem.eql(u8, tree.tokenSlice(@intCast(at + 2)), label))
++                if (!on("L") and tree.tokenTag(@intCast(at)) == .keyword_continue and tree.tokenTag(@intCast(at + 1)) == .colon and std.mem.eql(u8, tree.tokenSlice(@intCast(at + 2)), label))
+                     return t.unsupportedAt(token, "'continue' of a labeled switch", .{});
+             }
+             switch (arm_mode) {
+@@ -9844,7 +9932,9 @@ pub const Translation = struct {
+         if (t.visit == null and f.unstated_pre.len > 0) try t.unclaimed(node, f);
+         const value = try t.callResult(node, args, null);
+         const lent = try t.lentBy(node, args);
++        const beside = if (lent.len == 0) try t.besideOf(args.addressed) else &.{};
+         if (!t.freesOwn(args)) try t.called(f.params, args.addressed);
++        if (beside.len > 0) try t.keepRest(args, beside);
+         if (lent.len > 0) {
+             try t.keepRest(args, lent);
+             try t.claimLent(node, lent);
+@@ -10062,7 +10152,9 @@ pub const Translation = struct {
+             f.unfoldable = false;
+         }
+         call_.lent = try t.lentBy(node, args);
++        const beside = if (call_.lent.len == 0) try t.besideOf(args.addressed) else &.{};
+         if (!t.freesOwn(args)) try t.called(f.params, args.addressed);
++        if (beside.len > 0) try t.keepRest(args, beside);
+         if (call_.lent.len > 0) try t.keepRest(args, call_.lent);
+         try t.pointAt(args);
+         return t.resumed(call_, whole);
+@@ -10117,16 +10209,45 @@ pub const Translation = struct {
+         return false;
+     }
+ 
++    /// Prototype K: like `lentBy`, for any struct, with no rule.
++    fn besideOf(t: *Translation, addressed: []const ?Address) Error![]const Lent {
++        if (!on("K") or t.visit != null) return &.{};
++        var lent: std.ArrayList(Lent) = .empty;
++        outer: for (addressed) |a| {
++            const address = a orelse continue;
++            if (!address.mutable or address.child == .array) continue;
++            const path = address.path orelse continue;
++            const n = path.names.len;
++            if (n == 0) continue;
++            const structs = try t.c.arena.alloc(Type.Container, n);
++            const olds = try t.c.arena.alloc(Value, n);
++            var value = if (address.local) |l| t.locals.items[l.index].value else try t.pointee(path.root.?);
++            for (path.names, structs, olds) |name, *st, *old| {
++                if (value.ty != .structure) continue :outer;
++                st.* = value.ty.structure;
++                old.* = value;
++                const m = memberNamed(try t.membersOf(value.ty), name) orelse continue :outer;
++                value = try t.fieldOf(value, name, m.ty.*);
++            }
++            try lent.append(t.c.arena, .{ .address = address, .structs = structs, .names = path.names, .olds = olds });
++        }
++        return lent.items;
++    }
++
+     /// After the call that `lent` is about: the fields beside those that the
+     /// callee got the address of are what they were, if the callee cannot
+     /// write to one as another part of its arguments. Provisional name.
+     fn keepRest(t: *Translation, args: Arguments, lent: []const Lent) Allocator.Error!void {
++        return t.keepRestOf(args.callee.params, args.addressed, lent, false);
++    }
++
++    fn keepRestOf(t: *Translation, params: []const Type, addressed: []const ?Address, lent: []const Lent, library: bool) Allocator.Error!void {
+         const at = t.offset(t.source.tree.firstToken(t.step.s.node));
+         for (lent) |x| {
+             // What `x` points at is no part of the fields beside it.
+             var seen: std.ArrayList(Type) = .empty;
+             var types: std.ArrayList(Type) = .empty;
+-            for (args.callee.params, args.addressed) |ty, a| {
++            for (params, addressed) |ty, a| {
+                 const own = if (a) |address| address.operand == x.address.operand else false;
+                 try t.writable(if (own) x.address.child else ty, &seen, &types);
+             }
+@@ -10138,6 +10259,7 @@ pub const Translation = struct {
+                     const same = t.partRead(old.operand, .{ .field = m.name }) orelse continue;
+                     const written_ = for (types.items) |ty| {
+                         // A value of `ty` holds the field, or is part of it.
++                        if (ty == .unknown and library) continue;
+                         if (ty == .unknown or alike(ty, m.ty.*) or alike(ty, .{ .structure = st })) break true;
+                         if (try t.contains(m.ty.*, ty, 0) or try t.contains(ty, .{ .structure = st }, 0)) break true;
+                     } else false;
+@@ -11045,7 +11167,9 @@ pub const Translation = struct {
+             try t.untypedArgument(arg, &params, &addressed);
+             if (signature) |s| constParameter(s.params[i], params.items[first..], addressed.items[first..]);
+         }
++        const beside = try t.besideOf(addressed.items);
+         try t.called(params.items, addressed.items);
++        if (beside.len > 0) try t.keepRestOf(params.items, addressed.items, beside, gap == .std);
+         try t.file.output.unresolved.put(t.file.arena, node, gap);
+         const source = try collapsed(t.file.arena, t.text(node));
+         if (signature) |s| if (s.ret != .unknown or s.ret.unknown.node != null) return t.anyValue(s.ret, source);

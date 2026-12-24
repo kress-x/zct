@@ -1,0 +1,14 @@
+//@ check
+const std = @import("std");
+const G = std.mem.Allocator;
+const In = struct { b: std.ArrayList(u8), a: G, fn deinit(i: *In) void { i.b.deinit(i.a); } };
+const P = struct { parser: In, paste: ?[]u8, allocator: G,
+  fn deinit(p: *P) void { p.parser.deinit(); }
+  fn good3(p: *P) void { const g = p.allocator; p.deinit(); g.destroy(p); }
+  fn both(p: *P) void { p.deinit(); p.allocator.destroy(p); }
+};
+fn bad(q: ?*P) void { const p = q orelse return; const a = p.allocator; if (p.paste) |x| a.free(x); a.destroy(p); }
+fn bad2(p: *P) void { const a = p.allocator; a.destroy(p); }
+fn good(q: ?*P) void { const p = q orelse return; const a = p.allocator; if (p.paste) |x| a.free(x); p.parser.deinit(); a.destroy(p); }
+fn good2(p: *P) void { const a = p.allocator; p.parser.deinit(); a.destroy(p); }
+fn good4(p: *P) void { p.good3(); }
