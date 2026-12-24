@@ -446,11 +446,15 @@ const pure_builtins: std.StaticStringMap(void) = .initComptime(.{
 /// The functions of `std` that zct knows to compute their results from their
 /// arguments and the memory they lead to alone. Provisional name.
 pub const pure_std = [_][2][]const u8{
-    .{ "debug", "assert" },         .{ "debug", "panic" },  .{ "math", "maxInt" },
-    .{ "math", "minInt" },          .{ "mem", "eql" },      .{ "mem", "indexOfScalar" },
-    .{ "mem", "startsWith" },       .{ "mem", "endsWith" }, .{ "mem", "lastIndexOfScalar" },
-    .{ "mem", "indexOfScalarPos" }, .{ "mem", "count" },    .{ "math", "add" },
-    .{ "math", "sub" },             .{ "math", "mul" },     .{ "math", "cast" },
+    .{ "debug", "assert" },         .{ "debug", "panic" },       .{ "math", "maxInt" },
+    .{ "math", "minInt" },          .{ "mem", "eql" },           .{ "mem", "indexOfScalar" },
+    .{ "mem", "startsWith" },       .{ "mem", "endsWith" },      .{ "mem", "lastIndexOfScalar" },
+    .{ "mem", "indexOfScalarPos" }, .{ "mem", "count" },         .{ "math", "add" },
+    .{ "math", "sub" },             .{ "math", "mul" },          .{ "math", "cast" },
+    .{ "mem", "findScalar" },       .{ "mem", "findScalarPos" }, .{ "mem", "findScalarLast" },
+    .{ "mem", "find" },             .{ "mem", "findPos" },       .{ "mem", "indexOf" },
+    .{ "mem", "indexOfPos" },       .{ "mem", "trim" },          .{ "mem", "trimStart" },
+    .{ "mem", "trimEnd" },
 };
 
 /// Whether the function at `path` from `std` is one of `pure_std`.

@@ -1247,14 +1247,23 @@ pub const Table = struct {
     /// The postcondition of the function `decl`, allocated from `arena`.
     fn contract(table: Table, arena: Allocator, decl: Node.Index) Allocator.Error!Contract {
         var post: std.ArrayList(Ensures) = .empty;
+        var borrows: std.ArrayList(Ensures) = .empty;
         for (table.blocks) |block| {
             if (block.token != table.tree.firstToken(decl) or block.word != .ensures) continue;
             const text = block.text.?;
-            try post.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = std_unit } });
+            const list = if (callsBorrows(text.tree, text.node)) &borrows else &post;
+            try list.append(arena, .{ .capture = block.capture, .expr = .{ .tree = text.tree, .base = text.base, .node = text.node, .unit = std_unit } });
         }
-        return .{ .post = post.items };
+        return .{ .post = post.items, .borrows = borrows.items };
     }
 };
+
+/// Whether `node` is a call of a function called `borrows`.
+fn callsBorrows(tree: Ast, node: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const full = tree.fullCall(&buffer, node) orelse return false;
+    return tree.nodeTag(full.ast.fn_expr) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(full.ast.fn_expr)), "borrows");
+}
 
 const File = struct {
     gpa: Allocator,
@@ -1540,7 +1549,8 @@ const File = struct {
     fn visiting(f: File, u: u32) Allocator.Error!File {
         const visits = f.visits;
         if (visits.files.get(u)) |known| return known;
-        const unit = f.unitAt(u);
+        // The std table is no file of the run. It declares contracts alone.
+        const unit: Unit = if (u == Table.std_unit) .{ .tree = f.table.tree, .blocks = f.table.blocks, .containers = &.{} } else f.unitAt(u);
         var v = f;
         v.index = u;
         v.tree = unit.tree;
@@ -1851,10 +1861,7 @@ const File = struct {
     /// Whether `node` of `text`, the claim of a line before `token`, calls
     /// the built-in spec function `borrows`.
     fn saysBorrows(f: File, text: Ast, node: Node.Index, token: Ast.TokenIndex) bool {
-        var buffer: [1]Node.Index = undefined;
-        const full = text.fullCall(&buffer, node) orelse return false;
-        if (text.nodeTag(full.ast.fn_expr) != .identifier or !std.mem.eql(u8, text.tokenSlice(text.nodeMainToken(full.ast.fn_expr)), "borrows")) return false;
-        return memberAt(f.tree, f.unitAt(f.index).containers, token, "borrows") == null;
+        return callsBorrows(text, node) and memberAt(f.tree, f.unitAt(f.index).containers, token, "borrows") == null;
     }
 
     /// How many of the first statements of the law or lemma `node` are its

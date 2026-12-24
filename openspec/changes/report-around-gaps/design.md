@@ -39,7 +39,12 @@ As today. The analysis reads the whole function, so past the construct it guesse
 
 ### D4: Contracts
 
-They go into `std_table.zig` as `ensures` lines. Each is tested against the real function with random input, so that a wrong contract cannot hide a bug. `parseInt` and `math.cast` return any value of their type, so they need none.
+They go into `std_table.zig` as `ensures` lines. Each is tested against the real function with random input, so that a wrong contract cannot hide a bug. The test's code is written from the table's lines, so it tests what zct assumes and no copy.
+
+- Those of `startsWith`, `endsWith` and `findPos` say `or`, which the table could not say before: zct crashed on it, since it looked for the table among the files of the run.
+- The trims also say what their result borrows from. In the table, a function counts as one that zct knows, so without this a use after free would have gone unnoticed and without a note.
+- A precondition that calls `startsWith` or `endsWith` is now claimed at each call. Before, zct noted that it does not check it. It cannot prove `startsWith(u8, "/", "/")` yet, which gives 28 errors in the tests of zls.
+- `parseInt` and `math.cast` return any value of their type, so they need none.
 
 ## Risks / Trade-offs
 

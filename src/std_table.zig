@@ -25,8 +25,42 @@ pub const math = struct {
 
 pub const mem = struct {
     pub fn eql(comptime T: type, a: []const T, b: []const T) bool;
+    //@ ensures |r| !r or needle.len <= haystack.len
+    pub fn startsWith(comptime T: type, haystack: []const T, needle: []const T) bool;
+    //@ ensures |r| !r or needle.len <= haystack.len
+    pub fn endsWith(comptime T: type, haystack: []const T, needle: []const T) bool;
+    //@ ensures |i| i < slice.len
+    pub fn findScalar(comptime T: type, slice: []const T, value: T) ?usize;
+    //@ ensures |i| start_index <= i and i < slice.len
+    pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, value: T) ?usize;
+    //@ ensures |i| i < slice.len
+    pub fn findScalarLast(comptime T: type, slice: []const T, value: T) ?usize;
+    //@ ensures |i| i + needle.len <= haystack.len
+    pub fn find(comptime T: type, haystack: []const T, needle: []const T) ?usize;
+    // It finds an empty needle at any `start_index`, also past the end.
+    //@ ensures |i| start_index <= i and (needle.len == 0 or i + needle.len <= haystack.len)
+    pub fn findPos(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize;
+    //@ ensures |r| r.len <= slice.len
+    //@ ensures |r| borrows(r, slice)
+    pub fn trim(comptime T: type, slice: []const T, values_to_strip: []const T) []const T;
+    //@ ensures |r| r.len <= slice.len
+    //@ ensures |r| borrows(r, slice)
+    pub fn trimStart(comptime T: type, slice: []const T, values_to_strip: []const T) []const T;
+    //@ ensures |r| r.len <= slice.len
+    //@ ensures |r| borrows(r, slice)
+    pub fn trimEnd(comptime T: type, slice: []const T, values_to_strip: []const T) []const T;
+
+    // Older names that Zig keeps for some of them.
     //@ ensures |i| i < slice.len
     pub fn indexOfScalar(comptime T: type, slice: []const T, value: T) ?usize;
+    //@ ensures |i| start_index <= i and i < slice.len
+    pub fn indexOfScalarPos(comptime T: type, slice: []const T, start_index: usize, value: T) ?usize;
+    //@ ensures |i| i < slice.len
+    pub fn lastIndexOfScalar(comptime T: type, slice: []const T, value: T) ?usize;
+    //@ ensures |i| i + needle.len <= haystack.len
+    pub fn indexOf(comptime T: type, haystack: []const T, needle: []const T) ?usize;
+    //@ ensures |i| start_index <= i and (needle.len == 0 or i + needle.len <= haystack.len)
+    pub fn indexOfPos(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize;
 
     pub const Allocator = struct {
         pub const Error = error{OutOfMemory};

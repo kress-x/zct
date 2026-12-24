@@ -1,0 +1,226 @@
+http.zig 439 -> 475 new {'unproven': 45, 'unread': 10} gone {'unproven': 17, 'ownership': 2}
+   gone src/request.zig:240:70 cannot prove sep <= pair.len (index out of bounds)
+   gone src/request.zig:245:72 cannot prove sep + 1 <= pair.len (index out of bounds)
+   gone src/request.zig:245:77 cannot prove sep + 1 <= 18446744073709551615 (usize overflow)
+   gone src/request.zig:279:70 cannot prove sep <= pair.len (index out of bounds)
+   gone src/request.zig:284:72 cannot prove sep + 1 <= pair.len (index out of bounds)
+   gone src/request.zig:284:77 cannot prove sep + 1 <= 18446744073709551615 (usize overflow)
+   gone src/request.zig:459:38 cannot prove pos <= sep (slice start after end)
+   gone src/request.zig:459:38 cannot prove sep <= fields.len (index out of bounds)
+   gone src/request.zig:462:37 cannot prove sep + 1 <= 18446744073709551615 (usize overflow)
+   gone src/request.zig:468:23 cannot prove value_start < fields.len (index out of bounds)
+   gone src/request.zig:471:31 cannot prove value_end <= fields.len (index out of bounds)
+   gone src/request.zig:907:33 cannot prove end_index + 2 <= 18446744073709551615 (usize overflow)
+   gone src/request.zig:908:32 cannot prove end_index + 1 <= buf.len (index out of bounds)
+   gone src/request.zig:930:38 cannot prove scheme_end <= target.len (index out of bounds)
+   gone src/request.zig:935:50 cannot prove scheme_end + 3 <= 18446744073709551615 (usize overflow)
+   gone src/t.zig:149:31 use after free: 'self.arena' is already deinitialized
+   gone src/worker.zig:1947:9 double free: 'self.conn_arena' is already deinitialized
+   gone test_runner.zig:296:40 cannot prove index + marker.len <= test_name.len (index out of bounds)
+   gone test_runner.zig:296:47 cannot prove index + marker.len <= 18446744073709551615 (usize overflow)
+websocket.zig 271 -> 329 new {'unproven': 53, 'ownership': 1, 'unread': 8} gone {'unproven': 4}
+   gone src/client/client.zig:1065:61 cannot prove client_max_window_bits.len <= param.len (index out of bounds)
+   gone src/server/handshake.zig:196:61 cannot prove server_max_window_bits.len <= param.len (index out of bounds)
+   gone test_runner.zig:296:40 cannot prove index + marker.len <= test_name.len (index out of bounds)
+   gone test_runner.zig:296:47 cannot prove index + marker.len <= 18446744073709551615 (usize overflow)
+libvaxis 1197 -> 1354 new {'unproven': 189, 'unread': 30} gone {'unproven': 49, 'ownership': 2, 'unread': 11}
+   gone src/InternalScreen.zig:172:14 double free: 'arena' is already deinitialized
+   gone src/InternalScreen.zig:190:5 double free: 'self.arena' is already deinitialized
+   gone src/Parser.zig:1157:64 cannot prove 3 <= delim_idx (slice start after end)
+   gone src/Parser.zig:1157:64 cannot prove delim_idx <= input.len (index out of bounds)
+   gone src/Parser.zig:1163:56 cannot prove delim_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:1273:56 cannot prove 3 <= delim_idx (slice start after end)
+   gone src/Parser.zig:1273:56 cannot prove delim_idx <= input.len (index out of bounds)
+   gone src/Parser.zig:1274:66 cannot prove delim_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:1395:44 cannot prove 3 <= delim1 (slice start after end)
+   gone src/Parser.zig:1395:44 cannot prove delim1 <= input.len (index out of bounds)
+   gone src/Parser.zig:1396:64 cannot prove delim1 + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:1397:35 cannot prove delim1 + 1 <= delim2 (slice start after end)
+   gone src/Parser.zig:1397:35 cannot prove delim2 <= input.len (index out of bounds)
+   gone src/Parser.zig:1398:43 cannot prove delim2 + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:531:45 cannot prove meta_end <= body.len (index out of bounds)
+   gone src/Parser.zig:534:25 cannot prove eq <= pair.len (index out of bounds)
+   gone src/Parser.zig:535:27 cannot prove eq + 1 <= pair.len (index out of bounds)
+   gone src/Parser.zig:535:31 cannot prove eq + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:739:25 cannot prove end + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:850:25 cannot prove end + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:910:51 cannot prove 2 <= semicolon_idx (slice start after end)
+   gone src/Parser.zig:910:51 cannot prove semicolon_idx <= sequence.len (index out of bounds)
+   gone src/Parser.zig:917:31 cannot prove semicolon_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:922:25 cannot prove color_idx_delim <= sequence.len (index out of bounds)
+   gone src/Parser.zig:922:25 cannot prove semicolon_idx + 1 <= color_idx_delim (slice start after end)
+   gone src/Parser.zig:925:40 cannot prove color_idx_delim + 1 <= payload_end (slice start after end)
+   gone src/Parser.zig:925:57 cannot prove color_idx_delim + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:941:40 cannot prove semicolon_idx + 1 <= payload_end (slice start after end)
+   gone src/Parser.zig:941:55 cannot prove semicolon_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:982:34 cannot prove semicolon_idx + 1 <= payload_end (slice start after end)
+   gone src/Parser.zig:982:49 cannot prove semicolon_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Parser.zig:995:34 cannot prove semicolon_idx + 1 <= payload_end (slice start after end)
+   gone src/Parser.zig:995:49 cannot prove semicolon_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Vaxis.zig:2054:42 cannot prove shown < virtuals.items.len (index out of bounds)
+   gone src/Vaxis.zig:2054:66 cannot prove n < virtuals.items.len (index out of bounds)
+   gone src/Vaxis.zig:4142:53 cannot prove header_end <= written.len (index out of bounds)
+   gone src/Vaxis.zig:4144:40 cannot prove header_end + 1 <= 18446744073709551615 (usize overflow)
+   gone src/Vaxis.zig:5238:56 cannot prove end <= rest.len (index out of bounds)
+   gone src/Vaxis.zig:5238:63 cannot prove start + 3 <= 18446744073709551615 (usize overflow)
+   gone src/Vaxis.zig:5480:106 cannot prove (std.mem.find(u8, report, ":" ++ key ++ "=") orelse return error.MissingKey) + key.len + 2 <= 18446744073709551615 (usize overflow)
+   gone src/Vaxis.zig:5480:96 cannot prove (std.mem.find(u8, report, ":" ++ key ++ "=") orelse return error.MissingKey) + key.len <= 18446744073709551615 (usize overflow)
+   gone src/graphics/kitty.zig:477:28 cannot prove i + 1 <= rest.len (index out of bounds)
+   gone src/graphics/kitty.zig:477:36 cannot prove i + 1 <= 18446744073709551615 (usize overflow)
+   gone src/graphics/kitty.zig:663:29 cannot prove semi + 1 <= body.len (index out of bounds)
+   gone src/graphics/kitty.zig:663:35 cannot prove semi + 1 <= 18446744073709551615 (usize overflow)
+   gone src/graphics/kitty.zig:681:33 cannot prove (colon orelse message.len) <= message.len (index out of bounds)
+   gone src/graphics/kitty.zig:685:49 cannot prove c + 1 <= message.len (index out of bounds)
+   gone src/graphics/kitty.zig:978:40 cannot prove s <= body.len (index out of bounds)
+   gone src/graphics/kitty.zig:979:40 cannot prove s + 1 <= body.len (index out of bounds)
+   gone src/tty.zig:602:22 cannot prove 2 <= sequence.len (index out of bounds)
+   gone src/vxfw/Center.zig:483:50 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/FlexColumn.zig:451:18 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/FlexRow.zig:442:79 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/ListView.zig:485:42 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/MouseHandler.zig:479:47 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/Padding.zig:502:42 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/RichText.zig:180:31 cannot prove text.len - kept >= 0 (usize overflow)
+   gone src/vxfw/RichText.zig:467:11 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/ScrollBars.zig:340:8 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/ScrollView.zig:473:29 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/SplitView.zig:488:27 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/vxfw/Text.zig:475:30 unsupported construct: 'comptime_int' where 'f32' is expected
+zigimg 1050 -> 1302 new {'unproven': 224, 'unread': 36, 'ownership': 2} gone {'ownership': 7, 'unproven': 3}
+   gone src/formats/farbfeld.zig:89:77 leak: 'pixels' is not deinitialized before this return
+   gone src/formats/gif.zig:1646:38 leak: 'encoder' is not deinitialized before this return
+   gone src/formats/gif.zig:1649:5 leak: 'encoder' is not deinitialized if this fails
+   gone src/formats/gif.zig:1778:38 leak: 'encoder' is not deinitialized before this return
+   gone src/formats/gif.zig:1781:5 leak: 'encoder' is not deinitialized if this fails
+   gone src/formats/jpeg/huffman.zig:65:21 leak: 'huffman_code_map' is not deinitialized before this return
+   gone src/formats/tiff.zig:361:21 leak: 'pixels' is not deinitialized before this return
+   gone tests/formats/gif_test.zig:812:75 cannot prove (equals_sign_position - 1) <= read_line.len (index out of bounds)
+   gone tests/formats/gif_test.zig:813:104 cannot prove equals_sign_position + 1 <= 18446744073709551615 (usize overflow)
+   gone tests/formats/gif_test.zig:813:81 cannot prove (equals_sign_position + 1) <= read_line.len (index out of bounds)
+ghostty 4915 -> 5906 new {'unread': 372, 'unproven': 690, 'ownership': 4} gone {'unproven': 60, 'unread': 9, 'ownership': 6}
+   gone pkg/dcimgui/build.zig:233:64 cannot prove 2 <= flag.len (index out of bounds)
+   gone src/a11y/offsets.zig:58:20 cannot prove i + 1 <= 18446744073709551615 (usize overflow)
+   gone src/a11y/offsets.zig:60:40 cannot prove old_text.len - boundary >= 0 (usize overflow)
+   gone src/apprt/gtk/portal.zig:66:31 cannot prove index + 1 <= request_path.len (index out of bounds)
+   gone src/apprt/gtk/portal.zig:66:38 cannot prove index + 1 <= 18446744073709551615 (usize overflow)
+   gone src/apprt/gtk/portal/OpenURI.zig:261:5 double free: 'entry' is already deinitialized
+   gone src/apprt/gtk/post_fork.zig:111:54 cannot prove index + 1 <= current_cgroup_raw.len (index out of bounds)
+   gone src/apprt/gtk/post_fork.zig:111:61 cannot prove index + 1 <= 18446744073709551615 (usize overflow)
+   gone src/apprt/gtk/pre_exec.zig:72:54 cannot prove index + 1 <= current_cgroup_raw.len (index out of bounds)
+   gone src/apprt/gtk/pre_exec.zig:72:61 cannot prove index + 1 <= 18446744073709551615 (usize overflow)
+   gone src/benchmark/A11yText.zig:350:8 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/benchmark/ScreenClone.zig:301:19 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/benchmark/ShaperRows.zig:329:13 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/build/GitVersion.zig:35:28 cannot prove std.mem.trim(u8, tmp, &std.ascii.whitespace).len <= tmp.len (index out of bounds)
+   gone src/build/InstallDirs.zig:259:35 cannot prove parent.len <= dir.len (index out of bounds)
+   gone src/build/configure_file.zig:144:64 cannot prove open + 1 <= 18446744073709551615 (usize overflow)
+   gone src/build/configure_file.zig:145:30 cannot prove close <= template.len (index out of bounds)
+   gone src/build/configure_file.zig:145:30 cannot prove open + 1 <= close (slice start after end)
+   gone src/build/configure_file.zig:160:23 cannot prove close + 1 <= 18446744073709551615 (usize overflow)
+   gone src/build/configure_file.zig:78:34 cannot prove eql <= arg.len (index out of bounds)
+   gone src/build/configure_file.zig:78:47 cannot prove eql + 1 <= arg.len (index out of bounds)
+   gone src/build/configure_file.zig:78:52 cannot prove eql + 1 <= 18446744073709551615 (usize overflow)
+   gone src/cli/args.zig:1490:30 cannot prove trim.len <= entry.len (index out of bounds)
+   gone src/cli/args.zig:1506:47 cannot prove idx <= entry.len (index out of bounds)
+   gone src/cli/args.zig:1508:51 cannot prove idx + 1 <= entry.len (index out of bounds)
+   gone src/cli/args.zig:1508:56 cannot prove idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/cli/args.zig:1526:22 cannot prove key.len < entry.len (index out of bounds)
+   gone src/cli/ssh-cache/DiskCache.zig:441:22 cannot prove close <= s.len (index out of bounds)
+   gone src/cli/ssh-cache/DiskCache.zig:442:22 cannot prove close + 2 <= s.len (index out of bounds)
+   gone src/cli/ssh-cache/DiskCache.zig:442:29 cannot prove close + 2 <= 18446744073709551615 (usize overflow)
+   gone src/cli/ssh_cache.zig:100:26 cannot prove "--host=".len <= arg.len (index out of bounds)
+   gone src/config/Config.zig:10537:54 cannot prove idx <= input.len (index out of bounds)
+   gone src/config/Config.zig:10538:55 cannot prove idx + 1 <= input.len (index out of bounds)
+   gone src/config/Config.zig:10538:60 cannot prove idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/config/Config.zig:52:61 unsupported construct: 'comptime_int' where 'f32' is expected
+   gone src/config/Config.zig:8554:43 cannot prove eql_idx <= input.len (index out of bounds)
+   gone src/config/Config.zig:8555:45 cannot prove eql_idx + 1 <= input.len (index out of bounds)
+   gone src/config/Config.zig:8555:54 cannot prove eql_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/config/Config.zig:8560:33 cannot prove 2 <= value.len (index out of bounds)
+   gone src/font/shaper/coretext.zig:278:9 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/input/Binding.zig:157:33 cannot prove idx <= input.len (index out of bounds)
+   gone src/input/Binding.zig:183:30 cannot prove idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/input/Binding.zig:184:26 cannot prove idx + 1 <= input.len (index out of bounds)
+   gone src/input/Binding.zig:234:30 cannot prove idx <= rem.len (index out of bounds)
+   gone src/inspector/Inspector.zig:208:16 unsupported construct: 'comptime_int' where 'f64' is expected
+   gone src/os/cgroup.zig:27:40 cannot prove idx + 1 <= contents.len (index out of bounds)
+   gone src/os/cgroup.zig:27:45 cannot prove idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/os/homedir.zig:131:22 cannot prove 1 <= path.len (index out of bounds)
+   gone src/terminal/Screen.zig:1673:9 double free: 'link' is already deinitialized
+   gone src/terminal/Screen.zig:205:13 double free: 'link' is already deinitialized
+   gone src/terminal/Screen.zig:2882:14 double free: 'link' is already deinitialized
+   gone src/terminal/Screen.zig:2921:5 double free: 'self.cursor.hyperlink' is already deinitialized
+   gone src/terminal/Screen.zig:742:9 double free: 'link' is already deinitialized
+   gone src/terminal/c/abi/check.zig:191:47 cannot prove start <= library.len (index out of bounds)
+   gone src/terminal/c/abi/check.zig:193:28 cannot prove len <= library[start..].len (index out of bounds)
+   gone src/terminal/c/abi/check.zig:487:29 cannot prove found + marker.len <= 18446744073709551615 (usize overflow)
+   gone src/terminal/c/abi/check.zig:492:28 cannot prove end <= source.len (index out of bounds)
+   gone src/terminal/c/abi/check.zig:492:28 cannot prove start <= end (slice start after end)
+   gone src/terminal/c/abi/check.zig:560:23 cannot prove end + 2 <= 18446744073709551615 (usize overflow)
+   gone src/terminal/c/abi/check.zig:569:55 cannot prove start - 1 < header.len (index out of bounds)
+   gone src/terminal/c/abi/check.zig:570:43 cannot prove paren <= header.len (index out of bounds)
+   gone src/terminal/c/snapshot.zig:276:110 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/terminal/c/terminal.zig:321:38 unsupported construct: 'comptime_int' where '?usize' is expected
+   gone src/terminal/c/types.zig:357:34 cannot prove "key_".len <= zig_name.len (index out of bounds)
+   gone src/terminal/dcs.zig:257:23 cannot prove idx <= rem.len (index out of bounds)
+   gone src/terminal/kitty/graphics_image.zig:963:34 cannot prove dir.len < path.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:112:26 cannot prove v + 1 <= 18446744073709551615 (usize overflow)
+   gone src/terminal/tmux/control.zig:113:37 cannot prove idx <= written.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:229:30 cannot prove prefix.len <= line.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:234:43 cannot prove split <= rest.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:238:30 cannot prove split + 1 <= rest.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:452:51 cannot prove split <= rest.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:456:50 cannot prove split + 2 <= rest.len (index out of bounds)
+   gone src/terminal/tmux/control.zig:456:57 cannot prove split + 2 <= 18446744073709551615 (usize overflow)
+   gone src/terminal/tmux/viewer.zig:132:75 unsupported construct: 'comptime_int' where '?usize' is expected
+zls 979 -> 1190 new {'unread': 47, 'unproven': 214} gone {'unproven': 50}
+   gone src/analysis.zig:4921:34 cannot prove 1 <= type_str.len (index out of bounds)
+   gone src/analysis.zig:4930:32 cannot prove 1 <= type_str.len (index out of bounds)
+   gone src/analysis.zig:4933:32 cannot prove 6 <= elem_str.len (index out of bounds)
+   gone src/analysis.zig:4951:48 cannot prove bracket_idx <= type_str.len (index out of bounds)
+   gone src/analysis.zig:4953:42 cannot prove colon_idx + 1 <= bracket_idx (slice start after end)
+   gone src/analysis.zig:4953:53 cannot prove colon_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/analysis.zig:4962:38 cannot prove bracket_idx + 1 <= type_str.len (index out of bounds)
+   gone src/analysis.zig:4962:51 cannot prove bracket_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/analysis.zig:4969:32 cannot prove bracket_idx + 1 <= type_str.len (index out of bounds)
+   gone src/analysis.zig:4969:45 cannot prove bracket_idx + 1 <= 18446744073709551615 (usize overflow)
+   gone src/analysis.zig:4972:32 cannot prove 6 <= elem_str.len (index out of bounds)
+   gone src/analysis.zig:5002:31 cannot prove end <= type_name.len (index out of bounds)
+   gone src/analysis.zig:5002:31 cannot prove i <= end (slice start after end)
+   gone src/features/code_actions.zig:1164:47 cannot prove "unused ".len <= msg.len (index out of bounds)
+   gone src/features/code_actions.zig:1168:58 cannot prove "pointless discard of ".len <= msg.len (index out of bounds)
+   gone src/features/code_actions.zig:1172:58 cannot prove "discard of ".len <= msg.len (index out of bounds)
+   gone src/features/code_actions.zig:1216:90 cannot prove autofix_comment_start + "//".len <= 18446744073709551615 (usize overflow)
+   gone src/features/code_actions.zig:1218:88 cannot prove autofix_str_start + "autofix".len <= 18446744073709551615 (usize overflow)
+   gone src/features/code_actions.zig:1251:22 cannot prove (std.mem.findScalarPos(u8, text, start_pipe_position + 1, '|') orelse
+   gone src/features/code_actions.zig:1253:42 cannot prove end_pipe_position - 1 <= text.len (index out of bounds)
+   gone src/features/folding_range.zig:393:29 cannot prove possible_region + "//#".len <= 18446744073709551615 (usize overflow)
+   gone src/features/folding_range.zig:396:47 cannot prove possible_region <= tree.source.len (index out of bounds)
+   gone src/print_ast.zig:639:126 cannot prove index + 1 <= 18446744073709551615 (usize overflow)
+   gone src/print_ast.zig:640:49 cannot prove source_index - line_start_index >= 0 (usize overflow)
+   gone src/testing.zig:265:65 cannot prove i + nl + 1 <= 18446744073709551615 (usize overflow)
+   gone src/testing.zig:265:71 cannot prove nl + 1 <= 18446744073709551615 (usize overflow)
+   gone src/testing.zig:266:30 cannot prove nl <= source[i..].len (index out of bounds)
+   gone tests/analysis_check.zig:299:51 cannot prove "error:".len <= str.len (index out of bounds)
+   gone tests/analysis_check.zig:305:74 cannot prove expected_type_start <= str.len (index out of bounds)
+   gone tests/analysis_check.zig:308:52 cannot prove expected_type_end + 2 <= 18446744073709551615 (usize overflow)
+   gone tests/analysis_check.zig:309:76 cannot prove expected_value_start <= str.len (index out of bounds)
+   gone tests/helper.zig:14:29 cannot prove 1 + (std.mem.findScalarPos(u8, source, start_index + 1, '>') orelse return error.Invalid) <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:14:78 cannot prove start_index + 1 <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:203:11 cannot prove i + 2 <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:208:11 cannot prove i + 1 <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:216:31 cannot prove content_end <= source.len (index out of bounds)
+   gone tests/helper.zig:34:49 cannot prove source_index <= start_index (slice start after end)
+   gone tests/helper.zig:34:49 cannot prove start_index <= source.len (index out of bounds)
+   gone tests/helper.zig:37:26 cannot prove 1 + (std.mem.findScalarPos(u8, source, start_index + 1, '>') orelse return error.Invalid) <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:37:75 cannot prove start_index + 1 <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:82:29 cannot prove 1 + (std.mem.findScalarPos(u8, source, start_index + 1, '>') orelse return error.Invalid) <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:82:78 cannot prove start_index + 1 <= 18446744073709551615 (usize overflow)
+   gone tests/helper.zig:90:28 cannot prove source_index <= start_index (slice start after end)
+   gone tests/helper.zig:90:28 cannot prove start_index <= source.len (index out of bounds)
+   gone tests/lsp_features/hover.zig:1498:62 cannot prove cursor_idx <= source.len (index out of bounds)
+   gone tests/lsp_features/hover.zig:1498:85 cannot prove cursor_idx + "<cursor>".len <= source.len (index out of bounds)
+   gone tests/lsp_features/hover.zig:1498:97 cannot prove cursor_idx + "<cursor>".len <= 18446744073709551615 (usize overflow)
+   gone tests/lsp_features/signature_help.zig:377:62 cannot prove cursor_idx <= source.len (index out of bounds)
+   gone tests/lsp_features/signature_help.zig:377:85 cannot prove cursor_idx + "<cursor>".len <= source.len (index out of bounds)
+   gone tests/lsp_features/signature_help.zig:377:97 cannot prove cursor_idx + "<cursor>".len <= 18446744073709551615 (usize overflow)

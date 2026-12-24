@@ -83,6 +83,29 @@ pub fn build(b: *std.Build) void {
     random_products.addArgs(&.{ "100000", "1" });
     test_step.dependOn(&random_products.step);
 
+    // Zig's own functions keep the contracts that zct's table gives them.
+    // The first program writes the contracts as Zig code for the second.
+    const write_contracts = b.addRunArtifact(b.addExecutable(.{
+        .name = "write_contracts",
+        .root_module = b.createModule(.{ .root_source_file = b.path("tests/write_contracts.zig"), .target = target }),
+    }));
+    write_contracts.addFileArg(b.path("src/std_table.zig"));
+    const random_contracts = b.addRunArtifact(b.addExecutable(.{
+        .name = "random_contracts",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/random_contracts.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "contracts", .module = b.createModule(.{
+                .root_source_file = write_contracts.addOutputFileArg("contracts.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+            }) }},
+        }),
+    }));
+    random_contracts.addArgs(&.{ "100000", "1" });
+    test_step.dependOn(&random_contracts.step);
+
     // `zig build compare` runs the tests and the benchmark again with a zct
     // that records what its normalizer gets, normalizes that with both
     // evaluators, and writes docs/comparison.md.

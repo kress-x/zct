@@ -5,12 +5,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// `startsWith` returns a `bool`, and takes `const` slices, so that it
+/// `lessThan` returns a `bool`, and takes `const` slices, so that it
 /// changes nothing.
-fn prefix(xs: []u8, ys: []const u8) u8 {
+fn smaller(xs: []u8, ys: []const u8) u8 {
     if (xs.len == 0) return 0;
     const before = xs[0];
-    if (!std.mem.startsWith(u8, xs, ys)) return 1;
+    if (!std.mem.lessThan(u8, xs, ys)) return 1;
     assert(xs[0] == before);
     return before;
 }
@@ -85,7 +85,7 @@ fn grown(gpa: std.mem.Allocator, xs: []u8) ![]u8 {
 test "each function runs on values that do not trap" {
     const expectEqual = std.testing.expectEqual;
     var xs = [_]u8{ 1, 2, 1 };
-    try expectEqual(1, prefix(&xs, &.{1}));
+    try expectEqual(1, smaller(&xs, &.{1}));
     reversed(&xs);
     try expectEqual(8, try parsed("7"));
     try expectEqual(1, seconds(.{ .secs = 0 }));
@@ -100,7 +100,7 @@ test "each function runs on values that do not trap" {
     const ys = try grown(gpa, try gpa.alloc(u8, 1));
     try expectEqual(0, ys[3]);
 }
-// expect: 13:10: note: 'std.mem.startsWith' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 13:10: note: 'std.mem.lessThan' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 25:5: note: 'std.mem.reverse' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 36:19: note: 'std.fmt.parseInt' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 55:17: note: 'std.mem.splitScalar' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it

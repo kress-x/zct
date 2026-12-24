@@ -1,0 +1,245 @@
+
+##### http.zig 563afa2 2025-06-14 key_value.zig and params.zig: fix memory leaks and (#138)  files=2
+  errors 6 -> 7, on touched lines 3
+  L src/params.zig:20 leak: 'names' is not freed if this fails 
+  L src/params.zig:39 cannot prove len < values.len (index out of bounds) 
+  L src/params.zig:51 cannot prove i < n.len (index out of bounds) 
+
+##### http.zig c0134f9 2024-09-22 fix overflow if more data on stream than content-length indicates  files=1
+  errors 1 -> 1, on touched lines 0
+
+##### http.zig 0b716e2 2024-07-05 better handling of invalid or overflowing content-length in request  files=3
+  errors 147 -> 144, on touched lines 3
+  L src/request.zig:924 cannot prove b - '0' >= 0 (u8 overflow) 
+  L src/request.zig:928 cannot prove n * 10 <= 18446744073709551615 (usize overflow) 
+  L src/request.zig:928 cannot prove n * 10 + @as(usize, @intCast(d)) <= 18446744073709551615 (usize overflow) 
+
+##### http.zig 06bdfa1 2024-07-17 fix use after free  files=1
+  errors 43 -> 42, on touched lines 1
+  L src/worker.zig:591 use after free: 'c.next' is already used up 
+
+##### http.zig a7f4ee5 2024-02-05 attempt to fix double free  files=1
+  errors 46 -> 47, on touched lines 0
+
+##### http.zig cfc9987 2024-01-03 fix double free when growing buffer  files=1
+  errors 9 -> 9, on touched lines 0
+
+##### websocket.zig 5afb9a3 2026-12-01 guard against overflow on large payloads  files=2
+  errors 68 -> 68, on touched lines 0
+
+##### websocket.zig e1f0ab4 2026-11-22 Fix use-after-free and lost wakeup when stopping the server (#117)  files=1
+  errors 30 -> 30, on touched lines 0
+
+##### libvaxis c9cda4a 2026-12-22 vxfw: Avoid overflow when looking past the cursored item  files=2
+  errors 120 -> 118, on touched lines 2
+  L src/vxfw/ListView.zig:489 cannot prove self.cursor + 1 <= 4294967295 (u32 overflow) (still there)
+  L src/vxfw/ScrollView.zig:777 cannot prove self.cursor + 1 <= 4294967295 (u32 overflow) (still there)
+
+##### libvaxis cf6e419 2026-12-09 c_api: free a paste still being collected when freeing the parser  files=1
+  errors 87 -> 87, on touched lines 0
+
+##### libvaxis 32ba2b8 2026-12-06 vxfw: size surface buffers in usize  files=1
+  errors 24 -> 20, on touched lines 7
+  L src/vxfw/vxfw.zig:365 cannot prove size.width * size.height <= 65535 (u16 overflow) 
+  L src/vxfw/vxfw.zig:396 cannot prove row * self.size.width <= 65535 (u16 overflow) 
+  L src/vxfw/vxfw.zig:396 cannot prove (row * self.size.width) + col <= 65535 (u16 overflow) 
+  L src/vxfw/vxfw.zig:414 cannot prove self.size.width * height <= self.buffer.len (index out of bounds) 
+  L src/vxfw/vxfw.zig:414 cannot prove self.size.width * height <= 65535 (u16 overflow) 
+  L src/vxfw/vxfw.zig:440 cannot prove self.buffer.len == self.size.width * self.size.height (assert) 
+  L src/vxfw/vxfw.zig:440 cannot prove self.size.width * self.size.height <= 65535 (u16 overflow) 
+
+##### libvaxis 038af16 2026-12-06 vxfw/Spinner: guard grapheme and draw against shorter or empty frames  files=1
+  errors 4 -> 3, on touched lines 2
+  L src/vxfw/Spinner.zig:45 cannot prove self.frame < self.frames.len (index out of bounds) 
+  L src/vxfw/Spinner.zig:74 cannot prove self.frame + 1 <= 18446744073709551615 (usize overflow) (still there)
+
+##### libvaxis 35252a3 2026-11-11 gwidth: saturate the width of a string wider than u16  files=1
+  errors 6 -> 4, on touched lines 3
+  L src/gwidth.zig:106 cannot prove total + @max(0, width) <= 65535 (u16 overflow) 
+  L src/gwidth.zig:123 unsupported construct: operand of '@max' that zct cannot tell is known at compile time or not (still there)
+  L src/gwidth.zig:131 cannot prove result + gwidth(s, .unicode) <= 65535 (u16 overflow) 
+
+##### libvaxis ca781b3 2026-06-18 fix: prevent arena leak on allocation failure  files=1
+  errors 7 -> 6, on touched lines 0
+  G src/InternalScreen.zig:56 leak: 'arena' is not destroyed if this fails
+
+##### libvaxis a367b89 2026-05-25 fix(vxfw): out of bounds panic on ScrollBars  files=1
+  errors 10 -> 10, on touched lines 0
+
+##### libvaxis ba5be67 2026-05-15 fix: possible leak on base64 decode failure  files=1
+  errors 52 -> 51, on touched lines 2
+  L src/Parser.zig:316 cannot prove paste_allocator != null (null unwrap) (still there)
+  L src/Parser.zig:317 leak: 'text' is not freed if this fails 
+
+##### libvaxis bef52fd 2025-06-06 vxfw(FlexRow): fix integer overflow  files=1
+  errors 10 -> 9, on touched lines 1
+  L src/vxfw/FlexRow.zig:61 cannot prove ctx.max.width.? - first_pass_width >= 0 (u16 overflow) 
+
+##### libvaxis 4e07fb9 2025-02-20 vxfw(ListView): fix integer overflow  files=1
+  errors 31 -> 30, on touched lines 1
+  L src/vxfw/ListView.zig:353 cannot prove max_size.width - child_offset >= 0 (u16 overflow) (still there)
+
+##### libvaxis 5a8112b 2024-12-03 fix: integer overflow crash when screen w * h > max(u16)  files=5
+  errors 161 -> 149, on touched lines 13
+  L src/InternalScreen.zig:50 cannot prove w * h <= 65535 (u16 overflow) 
+  L src/InternalScreen.zig:90 cannot prove row * self.width <= 65535 (u16 overflow) (still there)
+  L src/InternalScreen.zig:90 cannot prove (row * self.width) + col <= 65535 (u16 overflow) (still there)
+  L src/Screen.zig:36 cannot prove w * h <= 65535 (u16 overflow) 
+  L src/Screen.zig:56 cannot prove row * self.width <= 65535 (u16 overflow) 
+  L src/Screen.zig:56 cannot prove (row * self.width) + col <= 65535 (u16 overflow) 
+  L src/Screen.zig:65 cannot prove row * self.width <= 65535 (u16 overflow) 
+  L src/Screen.zig:65 cannot prove (row * self.width) + col <= 65535 (u16 overflow) 
+  L src/Vaxis.zig:318 cannot prove self.screen.buf.len == self.screen.width * self.screen.height (assert) 
+  L src/Vaxis.zig:318 cannot prove self.screen.width * self.screen.height <= 65535 (u16 overflow) 
+  G src/Window.zig:213 cannot prove first_col + (row * self.screen.width) <= 65535 (u16 overflow)
+  G src/Window.zig:204 cannot prove first_row * self.width <= 65535 (u16 overflow)
+  G src/Window.zig:213 cannot prove row * self.screen.width <= 65535 (u16 overflow)
+
+##### libvaxis 8d842c8 2024-05-12 Added some various integer overflow protections  files=3
+  errors 49 -> 48, on touched lines 1
+  L src/Window.zig:436 cannot prove col + w <= 18446744073709551615 (usize overflow) (still there)
+
+##### libvaxis 72d9663 2024-07-03 fix(Parser): prevent index out of bounds error in skipUntilST  files=1
+  errors 48 -> 47, on touched lines 2
+  L src/Parser.zig:215 cannot prove end + 1 + 1 <= input.len (index out of bounds) (still there)
+  L src/Parser.zig:215 cannot prove end + 1 + 1 <= 18446744073709551615 (usize overflow) (still there)
+
+##### libvaxis 3a382ea 2024-06-10 widgets(terminal): fix overflow in CUP  files=1
+  errors 18 -> 18, on touched lines 0
+
+##### libvaxis 9cbcc92 2024-08-01 fix memleak with transmitted image  files=0
+  no files
+
+##### zigimg 9cab251 2026-06-03 Guard GIF LZW decoder against next_code overflow on streams without a clear code  files=1
+  errors 2 -> 2, on touched lines 0
+
+##### zigimg 8a6852b 2026-05-31 Fix JPEG overflow handling  files=3
+  errors 131 -> 128, on touched lines 3
+  L src/formats/jpeg/Frame.zig:261 cannot prove block[sample_id] * quantization_table.q8[sample_id] <= 2147483647 (i32 overflow) 
+  L src/formats/jpeg/Frame.zig:261 cannot prove block[sample_id] * quantization_table.q8[sample_id] >= -2147483648 (i32 overflow) 
+  L src/formats/jpeg/Frame.zig:261 cannot prove quantization_table == .q8 (inactive union field) 
+
+##### zigimg 7b98e82 2026-02-25 Fix crashes on corrupted TIFF data: LZW, PackBits, and strip reader  files=4
+  errors 38 -> 36, on touched lines 3
+  L src/compressions/packbits.zig:18 cannot prove output_offset < temp_buffer.len (index out of bounds) 
+  L src/compressions/packbits.zig:28 cannot prove 257 - control >= 0 (usize overflow) (still there)
+  L src/compressions/packbits.zig:29 cannot prove output_offset < temp_buffer.len (index out of bounds) 
+
+##### zigimg a3793d8 2023-12-20 Fix integer overflow in GIF and add a test that read the rotating earth GIF from the GIF wikipedia entry  files=2
+  errors 44 -> 43, on touched lines 1
+  L src/formats/gif.zig:544 cannot prove sub_image.image_descriptor.height * sub_image.image_descriptor.width <= 65535 (u16 overflow) 
+
+##### zigimg d54b946 2024-02-02 Fix memory leak in png read  files=1
+  errors 1 -> 1, on touched lines 0
+
+##### ghostty 966318548 2026-12-09 terminal: fix out-of-bounds read in large bitmap allocations  files=3
+  errors 145 -> 145, on touched lines 0
+
+##### ghostty 078c188f0 2026-12-19 terminal: don't grow a capacity to a max that adds no room  files=3
+  errors 583 -> 583, on touched lines 0
+
+##### ghostty 5e7714e71 2026-11-01 datastruct: prevent overflow in circular buffer arithmetic  files=1
+  errors 0 -> 0, on touched lines 0
+
+##### ghostty 0aa2f7caf 2026-11-01 datastruct: use checked addition for buffer capacity  files=1
+  errors 0 -> 0, on touched lines 0
+
+##### ghostty 2d1f9cf10 2026-11-04 os: reserve space for executable path terminator  files=1
+  errors 3 -> 3, on touched lines 0
+
+##### ghostty 0d4418ac2 2026-11-01 terminal: fix edge cases in carried page capacity  files=1
+  errors 255 -> 254, on touched lines 3
+  L src/terminal/PageList.zig:4136 cannot prove self.total_rows + 1 <= 18446744073709551615 (usize overflow) (still there)
+  L src/terminal/PageList.zig:4252 cannot prove rows * heap_size <= 18446744073709551615 (usize overflow) (still there)
+  L src/terminal/PageList.zig:4252 cannot prove rows * heap_size * 10 <= 18446744073709551615 (usize overflow) (still there)
+
+##### ghostty 1a93d5395 2026-10-13 terminal/tmux: ignore out of bounds scroll regions in pane state  files=1
+  errors 24 -> 1, on touched lines 0
+  G src/terminal/tmux/viewer.zig:852 'receivedTmuxVersion' uses up 'self.tmux_version' on some paths only, so its caller cannot know who owns it
+  G src/terminal/tmux/viewer.zig:1496 'viewer' changes while 'actions' still borrows from it
+  G src/terminal/tmux/viewer.zig:1211 cannot prove 0 < commands.len (index out of bounds)
+  G src/terminal/tmux/viewer.zig:2465 cannot prove command_index < 7 (index out of bounds)
+  G src/terminal/tmux/viewer.zig:1188 cannot prove layout.height <= 65535 (u16 cast)
+  G src/terminal/tmux/viewer.zig:1187 cannot prove layout.width <= 65535 (u16 cast)
+  G src/terminal/tmux/viewer.zig:274 cannot prove self.output_stream != null (null unwrap)
+  G src/terminal/tmux/viewer.zig:376 cannot prove this path is impossible (unreachable)
+  G src/terminal/tmux/viewer.zig:220 unsupported construct: '@typeInfo'
+  G src/terminal/tmux/viewer.zig:1100 unsupported construct: 'comptime'
+
+##### ghostty 65ff54c67 2026-10-13 terminal: fix use-after-free when scrollback prunes the cursor page  files=2
+  errors 98 -> 98, on touched lines 0
+
+##### ghostty 6f3a4fade 2026-10-09 terminal/snapshot: validate page capacity hints against max page size  files=1
+  errors 6 -> 6, on touched lines 0
+
+##### ghostty 10f6eb460 2026-10-09 cli/list-themes: don't crash when no themes match the search  files=1
+  errors 62 -> 61, on touched lines 5
+  L src/cli/list_themes.zig:470 cannot prove self.filtered.items.len - 1 >= 0 (usize overflow) (still there)
+  L src/cli/list_themes.zig:486 cannot prove self.filtered.items[self.current] < self.themes.len (index out of bounds) (still there)
+  L src/cli/list_themes.zig:486 cannot prove self.current < self.filtered.items.len (index out of bounds) (still there)
+  L src/cli/list_themes.zig:492 cannot prove self.filtered.items[self.current] < self.themes.len (index out of bounds) (still there)
+  L src/cli/list_themes.zig:492 cannot prove self.current < self.filtered.items.len (index out of bounds) (still there)
+
+##### ghostty 7e4cc4fae 2026-10-13 tmux: reject oversized control ids without leaking  files=2
+  errors 87 -> 76, on touched lines 11
+  L src/terminal/tmux/control.zig:374 'self.buffer' changes through 'line' while 'cmd' still borrows from it (still there)
+  L src/terminal/tmux/control.zig:384 cannot prove @intCast(starts[1]) <= @intCast(ends[1]) (slice start after end) (still there)
+  L src/terminal/tmux/control.zig:384 cannot prove @intCast(ends[1]) <= line.len (index out of bounds) (still there)
+  L src/terminal/tmux/control.zig:386 cannot prove std.fmt.parseInt( (still there)
+  L src/terminal/tmux/control.zig:472 'self.buffer' changes through 'line' while 'cmd' still borrows from it (still there)
+  L src/terminal/tmux/control.zig:482 cannot prove @intCast(starts[1]) <= @intCast(ends[1]) (slice start after end) (still there)
+  L src/terminal/tmux/control.zig:482 cannot prove @intCast(ends[1]) <= line.len (index out of bounds) (still there)
+  L src/terminal/tmux/control.zig:484 cannot prove std.fmt.parseInt( (still there)
+  L src/terminal/tmux/control.zig:487 cannot prove @intCast(starts[2]) <= @intCast(ends[2]) (slice start after end) (still there)
+  L src/terminal/tmux/control.zig:487 cannot prove @intCast(ends[2]) <= line.len (index out of bounds) (still there)
+
+##### ghostty b029a3aa2 2026-12-06 cli: free each discovered face in +list-fonts  files=1
+  errors 1 -> 1, on touched lines 0
+
+##### ghostty f6a8f0b71 2026-11-28 apprt: free surface message payloads that are never handled  files=2
+  errors 12 -> 13, on touched lines 0
+
+##### ghostty a41248013 2026-09-16 tmux: fix list-windows action use-after-free  files=1
+  errors 22 -> 22, on touched lines 0
+
+##### ghostty 2d28705f5 2026-12-20 gtk: close dmabuf frame fds on OOM in rebuildDmabufTexture  files=1
+  errors 6 -> 8, on touched lines 0
+
+##### zls 80b8dd1a 2026-11-13 fix integer overflow on dot completions near beginning of file  files=2
+  errors 92 -> 92, on touched lines 0
+
+##### zls d7b2f8e7 2026-01-12 fix memory leak on error when creating config manager  files=1
+  errors 9 -> 9, on touched lines 0
+
+##### zls 1f4560a0 2026-01-08 `args_it` is not freed  files=1
+  errors 144 -> 141, on touched lines 0
+  G src/tools/config_gen.zig:1111 leak: 'args_it' is not deinitialized before it goes out of scope
+  G src/tools/config_gen.zig:1046 leak: 'args_it' is not deinitialized before this return
+  G src/tools/config_gen.zig:1033 leak: 'args_it' is not deinitialized if this fails
+
+##### zls ef89483e 2025-08-03 fix memory leak when modified document exceeds maximum file size  files=1
+  errors 35 -> 35, on touched lines 0
+
+##### zls 2d563137 2025-04-19 Fix out of bounds access in uri.parse  files=1
+  errors 6 -> 5, on touched lines 2
+  L src/uri.zig:75 cannot prove uri.path == .percent_encoded (inactive union field) (still there)
+  L src/uri.zig:75 cannot prove 0 < uri.path.percent_encoded.len (index out of bounds) 
+
+##### zls fd043da6 2023-08-21 fix out of bounds read on for node with invalid capture  files=2
+  errors 26 -> 26, on touched lines 0
+
+##### zls 666f80d6 2023-08-20 fix integer overflow in struct init field completion without lhs  files=2
+  errors 52 -> 51, on touched lines 0
+  G src/features/completions.zig:1134 cannot prove upper_index - 2 >= 0 (u32 overflow)
+
+##### zls 572a4c4b 2023-08-20 fix use after free in PositionContext  files=1
+  errors 223 -> 223, on touched lines 0
+
+##### zls 48c10750 2023-08-20 fix integer overflow on top level container field hover  files=2
+  errors 225 -> 225, on touched lines 0
+
+##### zls a6f7e80e 2023-05-30 fix memory leak on error in `makeInnerScope`  files=1
+  errors 190 -> 190, on touched lines 0
+
+##### zls 290ed6e7 2023-02-13 Avoid integer overflow in `analysis.getPositionContext` (#998)  files=1
+  errors 173 -> 173, on touched lines 0
