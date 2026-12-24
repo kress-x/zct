@@ -6,13 +6,13 @@
 - [x] 1.2 Read fields outside the table, with `arena.state` as a move (design D6); verify with a case for each scenario of both specs
 - [x] 1.3 Give arrays the lengths that std names (design D4); verify with a case for each scenario
 - [x] 1.4 Translate a labeled switch with `continue` as a loop (design D3); verify with a case for each scenario
-- [ ] 1.5 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 1.5 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 2. Borrows in literals
 
-- [ ] 2.1 Unite the loans of a value's parts when it is stored (design D5); verify with a case for each scenario
-- [ ] 2.2 Compare the ownership errors on the six projects before and after; verify by reading each new one, and write into `evidence/` which are false
-- [ ] 2.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 2.1 Unite the loans of a value's parts when it is stored (design D5); verify with a case for each scenario
+- [x] 2.2 Compare the ownership errors on the six projects before and after; verify by reading each new one, and write into `evidence/` which are false
+- [x] 2.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 3. Generic functions without a caller
 

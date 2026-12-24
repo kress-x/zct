@@ -59,3 +59,25 @@ G, B, L, F and P together, one run each, all files of the six projects, against 
 ## To repeat
 
 `all_files.py <zct> <project>:<commit>...` checks all files of a project before and after a fix, and prints what goes and comes. It expects the clones in `oss/` and zct in `bin/`, beside it. `replay.txt` is the replay of all 54 fixes with the prototype, where only the files a fix touches are checked.
+
+## What the build showed
+
+Added while `catch-past-bugs` was built, task by task.
+
+### Borrows in literals (tasks 2.1 and 2.2)
+
+All files of the six projects, before and after. Four errors are new, none is gone, and none of the four is a bug:
+
+| Error | Why it is no bug |
+|---|---|
+| websocket.zig `src/server/handshake.zig:394`, `state` leads back to `states` | Each state points at its pool, which owns the states. A cycle by design, which zct says it does not track. |
+| zigimg `src/formats/tiff.zig:352` and `:360`, `read_stream` changes while `self.ifd` borrows from it | `IFD` keeps the pointer to the stream, but only `readTags` uses it, and that seeks first. |
+| ghostty `src/termio/Termio.zig:399`, `self` changes while `data` borrows from it | `data.mailbox` points at `self.mailbox`. The call gets both and leaves the mailbox alone. |
+
+Lines are those of the checked copies, which have a `//@ check` line more.
+
+### The state of an arena
+
+The first version moved the arena into the literal at `.arena = arena.state`. That gave false errors where a later field of the literal fails, or where the list it is appended to cannot grow, since the `errdefer` then ends an arena that zct took for moved: two in ghostty's `viewer.zig`, two in zls's `main.zig`. Now the arena stays the function's until memory that lives on gets the state. All four are gone, and nothing else changed.
+
+`promote` has no contract. A state that is promoted again in the same function counts as a leak of the arena.

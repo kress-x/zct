@@ -1762,10 +1762,11 @@ const Analysis = struct {
     /// of `from`, and one on each resource that it is and that memory may
     /// now own, for certain if `owned`.
     fn stored(a: *Analysis, event: *const Event, from: Cell, into: []const Target, owned: bool) Allocator.Error!Set {
-        const s = try a.cell(from);
-        var loans = try unite(a.arena, s.loans, s.holds);
+        var loans: Set = &.{};
         for (try a.ownParts(from)) |part| {
-            for ((try a.cell(part)).own) |r| {
+            const s = try a.cell(part);
+            loans = try unite(a.arena, try unite(a.arena, loans, s.loans), s.holds);
+            for (s.own) |r| {
                 try a.keep(r, owned);
                 if (owned) continue;
                 if (a.resources.items[r].param) |p| if (!hasName(a.resources.items[r].path, "*")) try a.record(&a.kept[p], into, .all, &.{});

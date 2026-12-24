@@ -28,6 +28,10 @@ Storing the `state` of an `ArenaAllocator` in memory that outlives the function,
 - **WHEN** a `try` between making the arena and storing its state may fail, and no `errdefer` deinitializes the arena
 - **THEN** zct reports a leak at the `try`
 
+#### Scenario: Literal that is not finished
+- **WHEN** a checked function runs `return .{ .arena = arena.state, .text = try gpa.dupe(u8, "x") };` with an `errdefer arena.deinit();` before
+- **THEN** zct reports nothing, since the arena is still the function's if the `try` fails
+
 #### Scenario: State saved in a defer
 - **WHEN** a checked function runs `var arena = self.arena.promote(gpa); defer self.arena = arena.state;`
 - **THEN** zct reports no leak of `arena`

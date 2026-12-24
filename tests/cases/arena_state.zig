@@ -63,3 +63,28 @@ fn onlyRead(gpa: std.mem.Allocator) void {
     _ = arena.allocator();
     _ = arena.state;
 }
+
+/// The arena is still the function's if a later field fails.
+//@ check
+fn failsInLiteral(gpa: std.mem.Allocator) !Document {
+    var arena: ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    return .{ .arena = arena.state, .text = try gpa.dupe(u8, "text") };
+}
+
+/// So it is if the list cannot grow.
+//@ check
+fn appended(gpa: std.mem.Allocator, out: *std.ArrayList(Document)) !void {
+    var arena: ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const text = try arena.allocator().dupe(u8, "text");
+    try out.append(gpa, .{ .arena = arena.state, .text = text });
+}
+
+//@ check
+fn endedAfterStore(gpa: std.mem.Allocator, out: *Document) void {
+    // expect: 89:5: error: 'arena' is deinitialized while 'out' still borrows from it
+    var arena: ArenaAllocator = .init(gpa);
+    out.* = .{ .arena = arena.state, .text = "" };
+    arena.deinit();
+}

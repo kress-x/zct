@@ -455,7 +455,10 @@ const Builder = struct {
                         x = .{ .place = if (x.place) |p| try b.behind(p, ty) else null, .ty = ty };
                     }
                     const p = x.place orelse return plain(x.ty);
-                    return b.load(token, p, x.ty, try b.text(arena));
+                    // The arena stays the owner until memory that lives on
+                    // gets the state, so an `errdefer` may still end it.
+                    const state = try b.load(token, p, x.ty, try b.text(arena));
+                    return .{ .cell = state.cell, .ty = state.ty };
                 }
                 return b.loaded(node);
             },

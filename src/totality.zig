@@ -5,8 +5,8 @@
 //!
 //! A function is total when each of its loops has a `decreases` measure or
 //! is a `for` loop over a range or slice, no `continue` names a labeled
-//! `switch`, and each of its recursive calls has a measure. The call graph is syntactic, and spans the files of the
-//! run: a call `f(...)` names the function `f` of the caller's container or
+//! `switch`, and each of its recursive calls has a measure. The call graph
+//! is syntactic, and spans the files of the run: a call `f(...)` names the function `f` of the caller's container or
 //! of the file, as the translator finds callees, `util.f(...)` one of the
 //! file that `util` imports, and any other call `x.f(...)` may be of each
 //! function `f` of the file and of those it imports. Functions that call
