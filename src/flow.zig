@@ -442,6 +442,15 @@ const Builder = struct {
                 var root = node;
                 while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
                 if (tree.nodeTag(root) == .identifier and b.named(tree.tokenSlice(tree.nodeMainToken(root))) == null) return b.constant(node);
+                if (b.arenaOf(node)) |arena| {
+                    var x = try b.located(arena);
+                    if (x.ty == .pointer) {
+                        const ty = x.ty.pointer.child.*;
+                        x = .{ .place = if (x.place) |p| try b.behind(p, ty) else null, .ty = ty };
+                    }
+                    const p = x.place orelse return plain(x.ty);
+                    return b.load(token, p, x.ty, try b.text(arena));
+                }
                 return b.loaded(node);
             },
             .enum_literal => return b.constant(node),
@@ -564,6 +573,21 @@ const Builder = struct {
             },
             else => return plain(b.typeOf(node)),
         }
+    }
+
+    /// The arena whose `state` the expression `node` reads. Who has the
+    /// state can `promote` it back, so it counts as the arena itself.
+    fn arenaOf(b: *Builder, node: Node.Index) ?Node.Index {
+        const tree = b.tree;
+        if (tree.nodeTag(node) != .field_access) return null;
+        const arena, const field = tree.nodeData(node).node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(field), "state")) return null;
+        var ty = b.typeOf(arena);
+        if (tree.nodeTag(arena) == .identifier) if (b.named(tree.tokenSlice(tree.nodeMainToken(arena)))) |x| {
+            ty = x.ty;
+        };
+        if (ty == .pointer) ty = ty.pointer.child.*;
+        return if (ty == .structure and std.mem.eql(u8, ty.structure.name, "std.heap.ArenaAllocator")) arena else null;
     }
 
     /// The value of `node`, which names no variable: only one with a
@@ -1231,7 +1255,7 @@ const Builder = struct {
             const cell = (try b.declare(name, ty)).?;
             return b.emit(token, .{ .plain = cell });
         }
-        const known = b.t.types.get(init);
+        const known = if (b.arenaOf(init) != null) null else b.t.types.get(init);
         try b.open(.{});
         const x = try b.value(init);
         const names = b.names.items.len;

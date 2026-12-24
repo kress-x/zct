@@ -1,0 +1,65 @@
+//! Fields of standard library types that zct's table leaves out. Any is an
+//! unknown value, but the `state` of an arena is the arena: who has it can
+//! `promote` it back.
+
+const std = @import("std");
+const ArenaAllocator = std.heap.ArenaAllocator;
+
+const Document = struct { arena: ArenaAllocator.State, text: []const u8 };
+
+//@ check
+fn outside(arena: *ArenaAllocator, xs: []const u8) u8 {
+    // expect: 14:14: error: cannot prove 3 < xs.len (index out of bounds)
+    _ = arena.child_allocator;
+    return xs[3];
+}
+
+//@ check
+fn returned(gpa: std.mem.Allocator) Document {
+    const arena: ArenaAllocator = .init(gpa);
+    return .{ .arena = arena.state, .text = "" };
+}
+
+/// The `try` may leave before the state is stored.
+//@ check
+fn lostOnError(gpa: std.mem.Allocator) !Document {
+    // expect: 28:18: error: leak: 'arena' is not deinitialized if this fails
+    var arena: ArenaAllocator = .init(gpa);
+    const text = try arena.allocator().dupe(u8, "text");
+    return .{ .arena = arena.state, .text = text };
+}
+
+//@ check
+fn keptOnError(gpa: std.mem.Allocator) !Document {
+    var arena: ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const text = try arena.allocator().dupe(u8, "text");
+    return .{ .arena = arena.state, .text = text };
+}
+
+const Keeper = struct {
+    arena: ArenaAllocator.State,
+
+    //@ check
+    fn inDefer(self: *Keeper, gpa: std.mem.Allocator) !void {
+        var arena = self.arena.promote(gpa);
+        defer self.arena = arena.state;
+        _ = try arena.allocator().alloc(u8, 3);
+    }
+
+    //@ check
+    fn throughName(self: *Keeper, gpa: std.mem.Allocator) void {
+        const arena: ArenaAllocator = .init(gpa);
+        const state = arena.state;
+        self.arena = state;
+    }
+};
+
+/// Reading the state gives it to no one.
+//@ check
+fn onlyRead(gpa: std.mem.Allocator) void {
+    // expect: 65:1: error: leak: 'arena' is not deinitialized before it goes out of scope
+    var arena: ArenaAllocator = .init(gpa);
+    _ = arena.allocator();
+    _ = arena.state;
+}

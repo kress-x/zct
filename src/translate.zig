@@ -9027,7 +9027,11 @@ pub const Translation = struct {
                 if (target.ty == .pointer and target.ty.pointer.child.* != .array) target = t.withHeld(try t.pointee(target));
                 switch (target.ty) {
                     .structure => |st| {
-                        const m = memberNamed(try t.membersOf(target.ty), name) orelse return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
+                        const m = memberNamed(try t.membersOf(target.ty), name) orelse {
+                            // Zig checks that the library's type has it.
+                            if (st.table()) return t.anyValue(t.untyped(), try collapsed(t.file.arena, t.text(node)));
+                            return t.unsupportedAt(field, "field '{s}' of '{s}'", .{ name, st.name });
+                        };
                         return t.fieldOf(target, name, m.ty.*);
                     },
                     .tagged_union => |u| return t.variantOf(node, target, u),
