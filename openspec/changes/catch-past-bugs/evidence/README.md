@@ -99,3 +99,43 @@ Two things the prototype got wrong:
 
 - A generic function that only another uncalled one calls, say as `next(u8, n)`, was checked twice, for `u8` and for any type: 20 errors came double, each with a note that was not true. What a check for any type finds now waits until all others are done, and is dropped if a call has given the function a type.
 - The note said that no checked code calls the function. zct queues no check for a call from another file, so the note now says "in this file".
+
+### Labeled switches (task 1.4)
+
+`break :label` out of a labeled `switch` used to end the path in the ownership check without a word, so what followed was never checked. That is fixed too.
+
+A tagged union that is freed in its own prong still counts as a leak in a round that gives the union another variant. A plain `switch` has the same false error, from before this change: a prong with a capture says nothing about what the other variants own.
+
+### The past bugs again (task 4.1)
+
+`replay_built.txt` is the replay with the finished change. zct finds 29 of the 50, the 23 from before and the six this change is for, and each goes away with its fix:
+
+| Fix | Error at the code before it |
+|---|---|
+| ghostty `5e7714e71` | `src/datastruct/circ_buf.zig:155`, `:285` and `:306`, overflows |
+| ghostty `966318548` | `src/terminal/bitmap_allocator.zig:322`, `i < bitmaps.len` |
+| ghostty `a41248013` | `src/terminal/tmux/viewer.zig:861`, `windows` is deinitialized while `actions` still borrows from it |
+| ghostty `2d1f9cf10` | `src/os/path.zig:35`, `path_len < path_buf.len` |
+| zls `d7b2f8e` | `src/configuration.zig:57`, a leak of `arena_allocator` if a later step fails |
+| zls `80b8dd1` | `src/features/completions.zig:1199`, `:1237` and `:1245`, `token_index - 1` |
+
+Given all files of the project, zct also finds zls `48c1075`: 30 of 50.
+
+### The six projects at the end (task 4.2)
+
+No run crashes. The 13 crashes and 4 leaks of the trial are all still named (`bugs.py` of `report-around-gaps`). Medians of five runs, before this change and after, on a Mac with 12 cores:
+
+| Project | Errors | Seconds | Memory, MB | Instructions, billions |
+|---|---|---|---|---|
+| http.zig | 475 to 584 | 0.09 to 0.11 | 110 to 127 (1.15 times) | 3.49 to 4.26 (1.22 times) |
+| websocket.zig | 329 to 395 | 0.05 to 0.06 | 71 to 76 (1.06 times) | 1.70 to 2.17 (1.28 times) |
+| libvaxis | 1,354 to 1,376 | 0.91 to 0.92 | 1,377 to 1,381 (1.00 times) | 26.79 to 27.21 (1.02 times) |
+| zigimg | 1,302 to 1,467 | 0.14 to 0.16 | 169 to 218 (1.29 times) | 6.90 to 8.35 (1.21 times) |
+| ghostty | 5,906 to 6,521 | 1.17 to 1.26 | 664 to 690 (1.04 times) | 65.41 to 71.49 (1.09 times) |
+| zls | 1,190 to 1,386 | 0.27 to 0.38 | 357 to 397 (1.11 times) | 14.82 to 19.92 (1.34 times) |
+
+The limit was 1.5 times. `zig build test` passes on macOS (arm64) and Linux (x86_64).
+
+### A leak in today's ghostty
+
+`sessionChanged` in `src/terminal/tmux/viewer.zig` promotes the arena of `replacement`, allocates in it with `actions.append`, and saves its state back only after two more calls that may fail. If one does, `replacement.deinit()` frees the old, empty state, and what the arena allocated leaks. It needs a failed allocation. Judged by reading, not by a test, and not reported to ghostty.

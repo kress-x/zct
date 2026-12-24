@@ -21,6 +21,6 @@
 
 ## 4. Integration
 
-- [ ] 4.1 Replay the 50 past bugs; verify that zct finds the 23 of today and the six the design names, each gone after its fix
-- [ ] 4.2 Check the six projects; verify that no run crashes, that the 13 crashes and 4 leaks of the trial are still reported, and that each takes at most 1.5 times the instructions and memory, five runs each
-- [ ] 4.3 Say in the README what zct does with generic functions without a caller, and to give it all files of a project; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
+- [x] 4.1 Replay the 50 past bugs; verify that zct finds the 23 of today and the six the design names, each gone after its fix
+- [x] 4.2 Check the six projects; verify that no run crashes, that the 13 crashes and 4 leaks of the trial are still reported, and that each takes at most 1.5 times the instructions and memory, five runs each
+- [x] 4.3 Say in the README what zct does with generic functions without a caller, and to give it all files of a project; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
