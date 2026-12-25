@@ -1104,9 +1104,10 @@ fn bindingIn(bindings: []const TypeBinding, name: []const u8, kind: @FieldType(T
 }
 
 /// Whether the bindings `a` and `b` of one generic function's parameters
-/// bind them to the same types.
+/// bind them to the same types. One may lack a type that the code around a
+/// container does not say (`outerTypes`).
 fn sameBindings(a: []const TypeBinding, b: []const TypeBinding) bool {
-    std.debug.assert(a.len == b.len);
+    if (a.len != b.len) return false;
     for (a, b) |x, y| if (!x.ty.same(y.ty)) return false;
     return true;
 }
@@ -4877,7 +4878,7 @@ pub const Translation = struct {
             if (param.comptime_noalias) |token| if (tree.tokenTag(token) != .keyword_comptime) return t.unsupportedAt(token, "'{s}' parameter", .{tree.tokenSlice(token)});
             const type_expr = param.type_expr.?;
             const ty = try t.typeOf(type_expr);
-            try t.bindings.append(t.c.arena, .{ .name = name, .ty = ty, .kind = .value });
+            try t.bindName(.{ .name = name, .ty = ty, .kind = .value });
             break :ty ty;
         };
         const level = try t.bind(.lambda, .many, name, try t.coreType(ty));
@@ -4920,6 +4921,15 @@ pub const Translation = struct {
         if (tree.tokenTag(tree.firstToken(node) - 1) != .bang) return ty;
         const name = try std.fmt.allocPrint(t.file.arena, "!{s}", .{nodeText(tree, node)});
         return .{ .error_union = .{ .name = name, .payload = try t.typePointer(ty) } };
+    }
+
+    /// Adds `b` to the bindings, in a list of its own: a `Context` or a
+    /// caller may hold the old one, to go back to.
+    fn bindName(t: *Translation, b: TypeBinding) Allocator.Error!void {
+        const old = t.bindings.items;
+        t.bindings = try .initCapacity(t.c.arena, old.len + 1);
+        t.bindings.appendSliceAssumeCapacity(old);
+        t.bindings.appendAssumeCapacity(b);
     }
 
     /// The type that the generic parameter or parameter `name` stands for.
@@ -6166,7 +6176,7 @@ pub const Translation = struct {
                 if (decl.ast.align_node != .none or decl.ast.addrspace_node != .none or decl.ast.section_node != .none) return t.unsupported(node);
                 const init = decl.ast.init_node.unwrap() orelse return t.unsupported(node);
                 if (try t.typeNamed(decl, init)) |ty| {
-                    try t.bindings.append(t.c.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .ty = ty, .kind = .type });
+                    try t.bindName(.{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .ty = ty, .kind = .type });
                     return null;
                 }
                 const mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var;
