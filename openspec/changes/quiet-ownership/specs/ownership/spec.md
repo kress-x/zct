@@ -2,35 +2,78 @@
 
 ## ADDED Requirements
 
-### Requirement: Changes that end a borrow
-A change to an owner SHALL end a borrow of it only if it may free, move or resize the memory that the borrow points into, or give another variant or `null` to the union or optional it points into. Without `--borrows all`, zct SHALL report a borrow conflict only for such a change.
+### Requirement: What ends a borrow
+A borrow SHALL end with what its pointer or slice points at. That is when a change may free or move the memory, take the item it points at out of its container, fill again the buffer it is a part of, or give another value to the union or optional whose payload it points into. A change that does none of these SHALL be no borrow conflict.
 
 #### Scenario: List that grows
 - **WHEN** a checked function takes `const p = &list.items[0];`, appends to `list`, and then writes `p.* = 5`
 - **THEN** zct reports the conflict at the append
 
-#### Scenario: Another field
-- **WHEN** a checked function takes `const pool = &self.pool;`, calls a method of `self` that only sets `self.full`, and then uses `pool`
-- **THEN** zct reports nothing
+#### Scenario: Item removed
+- **WHEN** a checked function takes `const first = &list.items[0];`, calls `list.orderedRemove(0)`, and then reads `first.id`
+- **THEN** zct reports the conflict at the removal
 
-#### Scenario: Bytes in place
-- **WHEN** a checked function holds two slices of `line`, copies bytes within `line`, and then reads one of the slices
-- **THEN** zct reports nothing
+#### Scenario: Map value removed
+- **WHEN** a checked function takes `const p = map.getPtr(1).?;`, calls `map.remove(1)`, and then reads `p.*`
+- **THEN** zct reports the conflict at the removal
+
+#### Scenario: Reader that goes on
+- **WHEN** a checked function takes `const a = try r.take(4);` from a `*std.Io.Reader`, calls `r.take(4)` again, and then reads `a[0]`
+- **THEN** zct reports the conflict at the second `take`
+
+#### Scenario: Buffer filled twice
+- **WHEN** a checked function takes `const a = try std.fmt.bufPrint(&buf, "{d}", .{x});`, prints into `buf` again, and then reads `a`
+- **THEN** zct reports the conflict at the second print
 
 #### Scenario: Payload of an optional
 - **WHEN** a checked function takes `const c = &self.chunk.?;`, calls a method that sets `self.chunk = null`, and then uses `c`
 - **THEN** zct reports the conflict at the call
 
+#### Scenario: Another field
+- **WHEN** a checked function takes `const pool = &self.pool;`, calls a method of `self` that only sets `self.full`, and then uses `pool`
+- **THEN** zct reports nothing
+
+#### Scenario: Same place through another name
+- **WHEN** a checked function takes `const p = &self.n;`, sets `self.n = 4`, and then reads `p.*`
+- **THEN** zct reports nothing
+
+#### Scenario: Pointer to the container
+- **WHEN** a checked function takes `const l = &self.list;`, appends to `self.list`, and then uses `l`
+- **THEN** zct reports nothing
+
+### Requirement: Doubts
+Where zct cannot tell whether a change ends a borrow that is still used, or whether an ownership error it has found is one, it SHALL count a doubt instead of reporting an error or staying silent. These SHALL be doubts: a change of unknown effect, such as by a function whose source zct does not have; elements of a slice that change in place, all at once or in a callee, while another slice of them is still used; and a function that uses up a parameter on some paths only, where a part of that parameter decides which. `//@ ignore borrow "<reason>"` SHALL hide a doubt about a borrow as it hides a conflict.
+
+#### Scenario: Function without source
+- **WHEN** a checked function holds a slice of `list.items`, passes `&list` to a function of a module that zct does not have, and then uses the slice
+- **THEN** zct counts a doubt at the call
+
+#### Scenario: Bytes in place
+- **WHEN** a checked function holds two slices of `line`, moves bytes within `line` with `@memmove`, and then reads one of the slices
+- **THEN** zct counts a doubt at the `@memmove`
+
+#### Scenario: Tag that says who owns it
+- **WHEN** a checked function frees `buffer.data` only in the prong `.heap` of `switch (buffer.kind)`
+- **THEN** zct counts a doubt at the function and reports no error
+
+#### Scenario: Other condition
+- **WHEN** a checked function frees its parameter `buf` only if another parameter `done` is true
+- **THEN** zct reports the error it reports today
+
+#### Scenario: Doubt settled
+- **WHEN** `//@ ignore borrow "sort() moves nothing here"` comes before a statement that has one doubt
+- **THEN** zct counts no doubt there, and counts an ignored borrow conflict
+
 ### Requirement: Functions that are not checked
-Where zct has the source of a function it does not check, one of the standard library included, it SHALL work out what the function frees, keeps, changes and returns, and report no error inside it. Where it cannot, because the source is missing or has a construct it cannot read, the call SHALL stay an ownership trust gap.
+Where zct has the source of a function it does not check, one of the standard library included, it SHALL work out whether the function may end what each argument leads to, and report no error inside it. Where it cannot, because the source is missing or has a construct it cannot read, a borrow that is still used after the call SHALL be a doubt.
 
 #### Scenario: Reader of a slice
 - **WHEN** checked code passes a mutable slice to a function that zct does not check and that only reads it, while another slice of the same buffer is still used
-- **THEN** zct reports no conflict and counts no ownership gap for the call
+- **THEN** zct reports no conflict and counts no doubt
 
 #### Scenario: Function that frees
-- **WHEN** a function that zct does not check frees its argument, and checked code frees it again
-- **THEN** zct reports a double free at the second free
+- **WHEN** a function that zct does not check frees its argument, and checked code reads a slice of it after the call
+- **THEN** zct reports the conflict at the call
 
 ### Requirement: Arenas behind parameters
 An `Allocator` parameter SHALL count as an arena if checked code calls the function and each call that zct sees passes the allocator of an arena, directly or through such a parameter. The allocator of a `std.Build` SHALL count as an arena. A parameter whose name contains `arena` SHALL count as one only if no call that zct sees passes another allocator.
@@ -67,8 +110,30 @@ A value of type `Allocator` or `Io`, and a value that holds no pointer, SHALL bo
 
 ## MODIFIED Requirements
 
+### Requirement: Borrows are shared or mutable
+`&x`, `xs[a..b]`, `list.items` and a call that borrows its argument SHALL borrow from the owner. Several borrows of one owner, mutable ones included, MAY be alive at once.
+
+#### Scenario: Two mutable borrows
+- **WHEN** a checked function holds `const a = buf[0..4];` and `const b = buf[2..6];`, both `[]u8`, and writes `a[0]` while `b` is still used later
+- **THEN** zct reports nothing
+
+#### Scenario: Shared borrows together
+- **WHEN** a checked function reads through two `[]const u8` slices of the same buffer
+- **THEN** zct reports no borrow error
+
+### Requirement: Borrows live until their last use
+A borrow SHALL be alive from where it is taken until its last use, as in Rust's non-lexical lifetimes. Ending what it points at while it is alive SHALL be reported at that operation.
+
+#### Scenario: Pointer into a list that grows
+- **WHEN** a checked function takes `const p = &list.items[0];`, appends to `list`, then writes `p.* = 5`
+- **THEN** zct reports an error at the append, with a note at the later use of `p`
+
+#### Scenario: Borrow no longer used
+- **WHEN** a checked function takes `const first = list.items[0];` by value, then appends to `list`
+- **THEN** zct reports no error
+
 ### Requirement: Severity of borrow conflicts
-A borrow conflict is a change to an owner, growing it included, while a borrow of it that the change ends is still used later. It SHALL be an error, or a warning with `--borrows warning`. With `--borrows all`, every change to an owner through another name SHALL end its borrows, and each conflict SHALL be an error. Freeing, deinitializing or moving a borrowed owner SHALL stay an error in each case, and so SHALL every other ownership error.
+A borrow conflict is a change to an owner, growing it included, that ends a borrow of it which is still used later. It SHALL be an error, or a warning with `--borrows warning`. Freeing, deinitializing or moving a borrowed owner SHALL stay an error in both cases, and so SHALL every other ownership error.
 
 #### Scenario: Conflict as a warning
 - **WHEN** `zct check --borrows warning` runs on a function that appends to `list` while a pointer into `list.items` is still used later
@@ -77,7 +142,3 @@ A borrow conflict is a change to an owner, growing it included, while a borrow o
 #### Scenario: Free stays an error
 - **WHEN** `zct check --borrows warning` runs on a function that frees `buf` while a slice of it is still used later
 - **THEN** zct reports an error at the free and exits with status 1
-
-#### Scenario: Every change
-- **WHEN** `zct check --borrows all` runs on a function that calls a method which sets `self.full` while `&self.pool` is still used later
-- **THEN** zct reports a conflict at the call
