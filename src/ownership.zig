@@ -3323,7 +3323,8 @@ const Analysis = struct {
         a.at = a.flow.at;
         const first = a.paramName(from[0]);
         const second = a.paramName(from[1]);
-        _ = try a.report("the result of '{s}' may point into '{s}' or '{s}': say which with '//@ ensures |r| borrows(r, {s})' or '//@ ensures |r| borrows(r, {s})', or both", .{ a.flow.name, first, second, first, second });
+        // Callers count both.
+        if (try a.report("the result of '{s}' may point into '{s}' or '{s}': say which with '//@ ensures |r| borrows(r, {s})' or '//@ ensures |r| borrows(r, {s})', or both", .{ a.flow.name, first, second, first, second })) a.messages.?.items[a.messages.?.items.len - 1].doubt = true;
     }
 
     fn paramName(a: *Analysis, param: u32) []const u8 {

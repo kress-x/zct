@@ -1,3 +1,4 @@
+// options: --doubts error
 //! Borrows (ownership spec, "Borrows are shared or mutable", "Borrows live
 //! until their last use", "Borrows do not outlive their owner" and
 //! "Returned borrows name their source"): a pointer or slice into something
@@ -38,9 +39,9 @@ fn shared(buf: []const u8) u8 {
 /// Spec scenario "Pointer into a list that grows", as in
 /// probes/dangling.zig.
 fn dangling(gpa: Allocator) !void {
-    // expect: 49:9: error: 'list' changes while 'p' still borrows from it
-    // expect: 48:15: note: borrowed here
-    // expect: 50:5: note: 'p' is used later here
+    // expect: 50:9: error: 'list' changes while 'p' still borrows from it
+    // expect: 49:15: note: borrowed here
+    // expect: 51:5: note: 'p' is used later here
     var list: ArrayList(u32) = .empty;
     defer list.deinit(gpa);
     try list.append(gpa, 1);
@@ -63,9 +64,9 @@ fn byValue(gpa: Allocator) !u32 {
 
 /// The slice of the items is one too, ...
 fn items(gpa: Allocator, list: *ArrayList(u32)) !usize {
-    // expect: 70:9: error: 'list' changes while 'old' still borrows from it
-    // expect: 69:17: note: borrowed here
-    // expect: 72:16: note: 'old' is used later here
+    // expect: 71:9: error: 'list' changes while 'old' still borrows from it
+    // expect: 70:17: note: borrowed here
+    // expect: 73:16: note: 'old' is used later here
     const old = list.items;
     try list.append(gpa, 1);
     var n: usize = 0;
@@ -74,9 +75,9 @@ fn items(gpa: Allocator, list: *ArrayList(u32)) !usize {
 }
 
 fn localItems(gpa: Allocator) !usize {
-    // expect: 83:9: error: 'list' changes while 'old' still borrows from it
-    // expect: 82:17: note: borrowed here
-    // expect: 85:16: note: 'old' is used later here
+    // expect: 84:9: error: 'list' changes while 'old' still borrows from it
+    // expect: 83:17: note: borrowed here
+    // expect: 86:16: note: 'old' is used later here
     var list: ArrayList(u32) = .empty;
     defer list.deinit(gpa);
     const old = list.items;
@@ -92,9 +93,9 @@ fn grow(gpa: Allocator, list: *ArrayList(u32)) !void {
 
 /// ... also where another function grows the list, ...
 fn itemsAcross(gpa: Allocator, list: *ArrayList(u32)) !usize {
-    // expect: 99:9: error: 'list' changes while 'old' still borrows from it
-    // expect: 98:17: note: borrowed here
-    // expect: 101:16: note: 'old' is used later here
+    // expect: 100:9: error: 'list' changes while 'old' still borrows from it
+    // expect: 99:17: note: borrowed here
+    // expect: 102:16: note: 'old' is used later here
     const old = list.items;
     try grow(gpa, list);
     var n: usize = 0;
@@ -114,9 +115,9 @@ fn itemsAgain(gpa: Allocator, list: *ArrayList(u32)) !usize {
 
 /// Growing a list while a loop goes over it is an error.
 fn whileOver(gpa: Allocator, list: *ArrayList(u32)) !void {
-    // expect: 121:25: error: 'list' changes while 'list.items' still borrows from it
-    // expect: 120:10: note: borrowed here
-    // expect: 120:23: note: 'list.items' is used later here
+    // expect: 122:25: error: 'list' changes while 'list.items' still borrows from it
+    // expect: 121:10: note: borrowed here
+    // expect: 121:23: note: 'list.items' is used later here
     for (list.items) |x| {
         if (x == 0) try list.append(gpa, 1);
     }
@@ -129,9 +130,9 @@ fn first(xs: []u8) *u8 {
 
 /// A callee's result borrows from its argument, ...
 fn throughCall(gpa: Allocator) !u8 {
-    // expect: 138:5: error: 'buf' is freed while 'p' still borrows from it
-    // expect: 137:15: note: borrowed here
-    // expect: 139:12: note: 'p' is used later here
+    // expect: 139:5: error: 'buf' is freed while 'p' still borrows from it
+    // expect: 138:15: note: borrowed here
+    // expect: 140:12: note: 'p' is used later here
     const buf = try gpa.alloc(u8, 4);
     @memset(buf, 1);
     const p = first(buf);
@@ -143,9 +144,9 @@ const Cursor = struct { at: []const u8 };
 
 /// ... and so does a struct with a pointer into it.
 fn throughStruct(gpa: Allocator) !usize {
-    // expect: 151:5: error: 'buf' is freed while 'cursor.at' still borrows from it
-    // expect: 150:37: note: borrowed here
-    // expect: 152:12: note: 'cursor' is used later here
+    // expect: 152:5: error: 'buf' is freed while 'cursor.at' still borrows from it
+    // expect: 151:37: note: borrowed here
+    // expect: 153:12: note: 'cursor' is used later here
     const buf = try gpa.alloc(u8, 4);
     const cursor: Cursor = .{ .at = buf[1..] };
     gpa.free(buf);
@@ -154,8 +155,8 @@ fn throughStruct(gpa: Allocator) !usize {
 
 /// Spec scenario "Pointer to a local returned".
 fn local(n: usize) []const u8 {
-    // expect: 162:5: error: the returned value points into 'buf', which ends when 'local' returns
-    // expect: 162:12: note: borrowed here
+    // expect: 163:5: error: the returned value points into 'buf', which ends when 'local' returns
+    // expect: 163:12: note: borrowed here
     std.debug.assert(n < 16);
     var buf: [16]u8 = undefined;
     @memset(&buf, 0);
@@ -163,15 +164,15 @@ fn local(n: usize) []const u8 {
 }
 
 fn keepLocal(out: *[]const u8) void {
-    // expect: 170:1: error: 'buf' ends while 'out' still points into it
-    // expect: 169:13: note: borrowed here
+    // expect: 171:1: error: 'buf' ends while 'out' still points into it
+    // expect: 170:13: note: borrowed here
     var buf = [_]u8{ 1, 2, 3 };
     out.* = &buf;
 }
 
 fn keepFreed(gpa: Allocator, list: *ArrayList([]const u8)) !void {
-    // expect: 178:5: error: 'buf' is freed while 'list' still borrows from it
-    // expect: 177:9: note: borrowed here
+    // expect: 179:5: error: 'buf' is freed while 'list' still borrows from it
+    // expect: 178:9: note: borrowed here
     const buf = try gpa.dupe(u8, "x");
     errdefer gpa.free(buf);
     try list.append(gpa, buf);
@@ -180,7 +181,7 @@ fn keepFreed(gpa: Allocator, list: *ArrayList([]const u8)) !void {
 
 /// Spec scenario "Ambiguous source".
 fn unclear(a: []const u8, b: []const u8) []const u8 {
-    // expect: 182:4: error: the result of 'unclear' may point into 'a' or 'b': say which with '//@ ensures |r| borrows(r, a)' or '//@ ensures |r| borrows(r, b)', or both
+    // expect: 183:4: error: the result of 'unclear' may point into 'a' or 'b': say which with '//@ ensures |r| borrows(r, a)' or '//@ ensures |r| borrows(r, b)', or both
     return if (a.len < b.len) b else a;
 }
 
@@ -195,7 +196,7 @@ fn longest(a: []const u8, b: []const u8) []const u8 {
 //@ ensures |r| borrows(r, b)
 //@ ensures |r| r.len >= a.len
 fn longer(a: []const u8, b: []const u8) []const u8 {
-    // expect: 203:17: error: cannot prove that the result borrows from 'a': it may point into 'b'
+    // expect: 204:17: error: cannot prove that the result borrows from 'a': it may point into 'b'
     return if (a.len < b.len) b else a;
 }
 
@@ -207,9 +208,9 @@ fn wrongSource(a: []const u8, b: []const u8) []const u8 {
 
 /// Spec scenario "Caller keeps the source alive".
 fn callerFrees(gpa: Allocator) !usize {
-    // expect: 217:5: error: 'a' is freed while 'r' still borrows from it
-    // expect: 216:15: note: borrowed here
-    // expect: 218:12: note: 'r' is used later here
+    // expect: 218:5: error: 'a' is freed while 'r' still borrows from it
+    // expect: 217:15: note: borrowed here
+    // expect: 219:12: note: 'r' is used later here
     const b = try gpa.dupe(u8, "ab");
     defer gpa.free(b);
     const a = try gpa.dupe(u8, "abc");
@@ -235,10 +236,10 @@ fn middle(xs: []const u8) []const u8 {
 }
 
 fn trustedBorrow(gpa: Allocator) !usize {
-    // expect: 244:5: error: 'a' is freed while 'r' still borrows from it
-    // expect: 243:15: note: borrowed here
-    // expect: 245:12: note: 'r' is used later here
-    // expect: 248:17: error: 'borrows' takes the name after 'ensures' and a parameter, as in '//@ ensures |r| borrows(r, p)'
+    // expect: 245:5: error: 'a' is freed while 'r' still borrows from it
+    // expect: 244:15: note: borrowed here
+    // expect: 246:12: note: 'r' is used later here
+    // expect: 249:17: error: 'borrows' takes the name after 'ensures' and a parameter, as in '//@ ensures |r| borrows(r, p)'
     const a = try gpa.dupe(u8, "abc");
     const r = middle(a);
     gpa.free(a);
@@ -252,7 +253,7 @@ fn noParameter(a: []const u8) []const u8 {
 
 /// An optional or an error union is one with a payload.
 fn find(xs: []const u8, ys: []const u8) ?*const u8 {
-    // expect: 254:4: error: the result of 'find' may point into 'xs' or 'ys': say which with '//@ ensures |r| borrows(r, xs)' or '//@ ensures |r| borrows(r, ys)', or both
+    // expect: 255:4: error: the result of 'find' may point into 'xs' or 'ys': say which with '//@ ensures |r| borrows(r, xs)' or '//@ ensures |r| borrows(r, ys)', or both
     if (xs.len > 0) return &xs[0];
     if (ys.len > 0) return &ys[0];
     return null;
@@ -287,9 +288,9 @@ fn otherParts(buf: []u8, other: []u8) !u64 {
 }
 
 fn samePart(buf: []u8) !usize {
-    // expect: 295:13: error: 'buf' changes while 'entry.name' still borrows from it
-    // expect: 294:22: note: borrowed here
-    // expect: 296:12: note: 'entry' is used later here
+    // expect: 296:13: error: 'buf' changes while 'entry.name' still borrows from it
+    // expect: 295:22: note: borrowed here
+    // expect: 297:12: note: 'entry' is used later here
     var entry: Entry = .{};
     entry.name = try fill(buf);
     _ = try fill(buf);
@@ -297,9 +298,9 @@ fn samePart(buf: []u8) !usize {
 }
 
 fn inArray(buf: []u8) !u8 {
-    // expect: 304:13: error: 'buf' changes while 'names' still borrows from it
-    // expect: 303:41: note: borrowed here
-    // expect: 305:17: note: 'names' is used later here
+    // expect: 305:13: error: 'buf' changes while 'names' still borrows from it
+    // expect: 304:41: note: borrowed here
+    // expect: 306:17: note: 'names' is used later here
     const names: [2][]const u8 = .{ try fill(buf), "b" };
     _ = try fill(buf);
     const one = names[0];
@@ -319,6 +320,10 @@ fn partOfResult(name: []u8, link: []u8) !usize {
 }
 
 fn samePartOfResult(name: []u8, link: []u8) !usize {
+    // expect: 328:13: error: 'name' may change while 'entry.name' still borrows from it
+    // expect: 327:19: note: borrowed here
+    // expect: 329:12: note: 'entry' is used later here
+    // expect: 234:1: note: 'middle' is trusted: zct does not check its body
     const entry = entryOf(name, link);
     _ = try fill(name);
     return entry.name.len;
@@ -378,5 +383,4 @@ test "borrows" {
     // The others use memory that is gone.
     _ = &.{ &dangling, &items, &itemsAcross, &localItems, &whileOver, &throughCall, &throughStruct, &local, &keepLocal, &keepFreed, &callerFrees, &trustedBorrow };
 }
-// expect: 233:1: note: 'middle' is trusted: zct does not check its body
-// expect: 243:15: note: 'middle' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 244:15: note: 'middle' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

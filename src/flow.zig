@@ -1817,7 +1817,7 @@ const Builder = struct {
         // No scope ends it, so what it is stays alive until the end.
         const result: ?Cell = if (x.cell != null) try b.newCell(.{ .name = try b.text(operand), .temporary = true }) else null;
         try b.give(token, result, x);
-        if (errors and x.ty == .error_union) {
+        if (errors and x.ty == .error_union and b.mayFail(operand)) {
             const ok = try b.fork();
             b.here = try b.fork();
             // Also for the call it came from.
@@ -1829,6 +1829,27 @@ const Builder = struct {
         try b.unwind(0, .@"return", token);
         try b.emit(token, .{ .leave = .{ .value = result, .by_value = try b.deinitOf(x.ty) != null } });
         b.here = null;
+    }
+
+    /// Whether the value of `node`, whose type may be an error, is one in
+    /// some arm: `switch (x) { .a => .{ .n = 1 }, .b => unreachable }` is
+    /// none. Provisional name.
+    fn mayFail(b: *Builder, node: Node.Index) bool {
+        const tree = b.tree;
+        return switch (tree.nodeTag(node)) {
+            .grouped_expression => b.mayFail(tree.nodeData(node).node_and_token[0]),
+            .@"if", .if_simple => arms: {
+                const full = tree.fullIf(node).?;
+                const other = full.ast.else_expr.unwrap() orelse break :arms false;
+                break :arms b.mayFail(full.ast.then_expr) or b.mayFail(other);
+            },
+            .@"switch", .switch_comma => for (tree.fullSwitch(node).?.ast.cases) |case| {
+                if (b.mayFail(tree.fullSwitchCase(case).?.ast.target_expr)) break true;
+            } else false,
+            .@"try", .@"return", .@"break", .@"continue", .unreachable_literal => false,
+            .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => false,
+            else => true,
+        };
     }
 
     fn jumped(b: *Builder, node: Node.Index) Allocator.Error!void {
