@@ -36,6 +36,12 @@ Leaks go from 397 to 293: http 5 to 3, zigimg 17 to 16, ghostty 316 to 215, the 
 - To take each function of a method's name as called, where zct does not know the receiver, costs no false leak in the six projects.
 - `RepeatablePath.parseCLI` in ghostty's `path.zig` is called by reflection, so nothing seems to call it. The first version took its allocator for a general one, and that took `arena_alloc` of `Path.parse` its name. Four false leaks, gone since zct tells "general" from "cannot tell".
 
+### Containers that grow in place (found by task 4.2)
+
+- No error is new on the six projects, and four false ones are gone: two leaks at websocket.zig `client.zig:1357` and two borrow conflicts, at libvaxis `c_api.zig:267` and ghostty `gtk/ext/slice.zig:36`. Instructions go from 144.8 to 145.9 billion.
+- The first version did not know the `deinit` of a part that came out of a callee, which gave false leaks in zls's `goto.zig`. The first fix freed everything below a freed part, and that hid a real leak: a `deinit` that forgets a field. The case `forgotten` in `grown_parts.zig` holds the difference.
+- With `child_allocator` known, an `ArenaAllocator` had only handles as fields and counted as one, so a copy of it took nothing. That lost a double free after `var arena = self.arena; arena.deinit();`. A struct with a `deinit` is no handle. The case is `destroyedTwice`.
+
 ## Bugs it found
 
 - ghostty `pkg/android-ndk/build.zig:172`: `latest_.name` keeps `file.name` of a directory iterator, whose buffer the next `iterator.next()` fills again, and line 186 uses it. Judged by reading, not by a test. Not reported to ghostty.

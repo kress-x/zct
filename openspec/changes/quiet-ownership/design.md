@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md for the reason, `evidence/sample.md` for the 30 errors and why each is false, and `evidence/stale.zig.txt` for the bugs that a looser rule would miss. By cause: 7 callees that only read, 6 arenas behind a parameter, 5 changes to another field, 3 values in an unfinished literal or block, 2 copied handles, 2 values whose tag says who owns them, 2 moves of bytes in place. Two are bugs and one is unclear.
+See proposal.md for the reason, `evidence/sample.md` for the 30 errors and why each is false, and `evidence/stale.zig.txt` for the bugs that a looser rule would miss. By cause: 7 callees that only read, 7 arenas behind a parameter, 5 changes to another field, 3 values in an unfinished literal or block, 2 copied handles, 2 values whose tag says who owns them, 2 moves of bytes in place. One is a bug and one is unclear.
 
 ## Goals / Non-Goals
 
@@ -10,7 +10,7 @@ See proposal.md for the reason, `evidence/sample.md` for the 30 errors and why e
 - At most 10 false alarms in a new random sample of 30 of the errors that are left.
 - Each bug planted in the six projects, in code that zct reads, gives an error or a doubt. One that gives neither is a miss, to be named in the evidence.
 - At most 2 doubts for each 100 checked functions. ⚠️ A guess at how many people still read.
-- The 4 leaks of the trial, the 2 bugs of the sample and the past ownership bugs that zct finds today are still reported.
+- The 4 leaks of the trial, the bug of the sample and the past ownership bugs that zct finds today are still reported.
 
 **Non-Goals:**
 - No false alarm and no miss at once for every program. No checker can do that, so what zct cannot settle has to show.
@@ -80,6 +80,13 @@ A caller that zct reads in part still counts, since a call that it misses could 
 - A value that turns out to be an error has no parts, so nothing leaks there.
 - A `deinit` on a value whose type zct cannot read frees some part of it. zct reports no leak of that value, and no use after it.
 
+### D6: Containers that grow in place (Claude's call, added in task 4.2)
+
+An empty container owns nothing, so zct made no resource for one that starts empty in a field, and missed the leak once something was added. Planted bugs showed it. The first growth now makes the resource, and the summary of a function names the parts of its parameters that it grows. What an arena gets its own memory from, its `child_allocator`, is no arena's.
+
+- Over a resource for each empty container from the start: nothing has to free an empty one, so that would report leaks of nothing.
+- This is more than the proposal asked for, since it finds more bugs and removes no false alarm.
+
 ## Risks / Trade-offs
 
 - [A real bug goes with the noise] → Task 4.1 replays the past bugs and reads each error that is gone and named one of them. Task 4.2 plants new ones.
@@ -91,4 +98,4 @@ A caller that zct reads in part still counts, since a call that it misses could 
 
 - The change `quiet-ownership`, the word "doubt", the option `--doubts` and its values `count`, `note` and `error`.
 - The harms `written`, `shuffled`, `unsure`, `removed` and `ended`, and the file `src/effects.zig`.
-- In the code: `Does`, `Change`, `Given`, `Place`, `Holds`, `Search`, `Walk`, `Loan.maybe`, `Loan.filled`, `Loan.iterates`, `Arg.handle`, `Origin`, `Unread`, `Regions` and `bindName`.
+- In the code: `Does`, `Change`, `Given`, `Place`, `Holds`, `Search`, `Walk`, `Loan.maybe`, `Loan.filled`, `Loan.iterates`, `Arg.handle`, `Origin`, `Unread`, `Regions`, `bindName`, `Use.grown` and `Arg.within`.

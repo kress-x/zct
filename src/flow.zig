@@ -82,6 +82,8 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
 /// Where the allocator that the source `text` names comes from, as the
 /// name says.
 fn originNamed(text: []const u8) ownership.Origin {
+    // What an arena gets its memory from is no arena's.
+    if (std.mem.endsWith(u8, text, "child_allocator")) return .none;
     if (std.ascii.findIgnoreCase(text, "arena") != null) return .arena;
     for ([_][]const u8{ "gpa", "smp_allocator", "page_allocator", "c_allocator", "testing.allocator" }) |general| {
         if (std.ascii.findIgnoreCase(text, general) != null) return .other;
@@ -782,6 +784,11 @@ const Builder = struct {
             if (!called.values[i]) continue;
             if (try b.passed(arg, if (i < called.params.len) called.params[i] else null, receiver != null and i == 0, &borrows)) |a| {
                 var known = a.arg;
+                var at = arg;
+                while (b.tree.nodeTag(at) == .field_access) : (known.within += 1) {
+                    at = b.tree.nodeData(at).node_and_token[0];
+                    if (!(try b.deinitOf(b.typeOf(at)) orelse break).library) break;
+                }
                 known.container = if (try b.deinitOf(payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty))) |d| d.library else false;
                 if (translate.isAllocator(a.ty)) {
                     known.allocator = b.allocatorOf(arg);

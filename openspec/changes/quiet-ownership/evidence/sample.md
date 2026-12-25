@@ -2,15 +2,17 @@
 
 Drawn at random (seed 20261224) from the 798 ownership errors outside of test folders that zct `7168f5f` reports on the six projects. Judged by one reader, Claude, from the code around each. Line numbers are those of the checked copies, which have a `//@ check` line more.
 
-2 are bugs, 27 are not, 1 is unclear. With a sample of 30, the share of false alarms is likely between about 75% and 97%.
+1 is a bug, 28 are not, 1 is unclear. With a sample of 30, the share of false alarms is likely between about 79% and 98%.
+
+Corrected on 2026-12-25: error 1 was judged a bug at first, but its allocator is an arena's in the only caller.
 
 | Verdict | Count |
 |---|---|
 | reads | 7 |
-| arena | 6 |
+| arena | 7 |
 | field | 5 |
 | literal | 3 |
-| bug | 2 |
+| bug | 1 |
 | copy | 2 |
 | tag | 2 |
 | content | 2 |
@@ -18,7 +20,7 @@ Drawn at random (seed 20261224) from the 798 ownership errors outside of test fo
 
 | | Error | Verdict | Why |
 |---|---|---|---|
-| 1 | zigimg src/formats/gif.zig:164:13: leak: 'new_sub_image' is not destroyed if this fails | bug | A failed `append` leaks the new sub image. |
+| 1 | zigimg src/formats/gif.zig:164:13: leak: 'new_sub_image' is not destroyed if this fails | arena | The only caller passes the allocator of `self.arena_allocator`. |
 | 2 | ghostty src/font/SharedGridSet.zig:136:18: use after move: 'c' is already moved | literal | `c` moves into a literal whose later field fails, so the `errdefer` is right. |
 | 3 | zls src/tools/config_gen.zig:1025:28: 'args_it' changes while 'config_path' still borrows from it | reads | `next()` of an argument iterator. |
 | 4 | ghostty src/terminal/c/abi/check.zig:515:30: leak: 'names' is not deinitialized if this fails | arena | Its callers pass an arena. |

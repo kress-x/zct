@@ -511,6 +511,8 @@ pub fn holds(t: *Translation, ty: Type, depth: usize) Allocator.Error!Holds {
             const members = try t.membersOf(ty);
             var most: Holds = .nothing;
             for (members) |m| most = @fromBackingInt(@max(@backingInt(most), @backingInt(try holds(t, m.ty.*, depth + 1))));
+            // One with a `deinit`, such as an arena, owns something.
+            if (most == .handles and try t.memberOf(c, "deinit") != null) return .pointers;
             return if (members.len > 0) most else .pointers;
         },
         .unknown => |u| if (std.mem.eql(u8, u.name, "std.Io")) .handles else if (isFlat(t, u)) .nothing else .pointers,

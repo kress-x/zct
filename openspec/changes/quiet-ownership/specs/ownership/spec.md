@@ -140,6 +140,21 @@ A value of type `Allocator` or `Io`, and a value that holds no pointer, SHALL bo
 - **WHEN** a checked function runs `const gpa = parser.gpa; parser.deinit(); gpa.destroy(parser);`
 - **THEN** zct reports nothing
 
+### Requirement: Containers that grow in place
+A container of the standard library that starts empty in another value SHALL be memory of its own once checked code adds something to it, itself or in a callee. Freeing the value it is in SHALL free it only if that `deinit` does.
+
+#### Scenario: Field that grows
+- **WHEN** a checked function makes a struct whose field `items` is an empty `ArrayList`, appends to that field, and returns without a `deinit`
+- **THEN** zct reports a leak of the field
+
+#### Scenario: Callee that adds to a field
+- **WHEN** a checked callee, and not the function itself, appends to that field
+- **THEN** zct reports the same leak
+
+#### Scenario: Field that grows in an arena
+- **WHEN** what is appended is allocated by an arena's allocator
+- **THEN** zct reports nothing
+
 ## MODIFIED Requirements
 
 ### Requirement: Borrows are shared or mutable

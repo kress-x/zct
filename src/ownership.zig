@@ -172,6 +172,9 @@ pub const Arg = struct {
     changes: []const Memory = &.{},
     gives: []const Memory = &.{},
     allocator: Origin = .none,
+    /// How many containers of the library it is a field in, each in the
+    /// next, as 1 for `set.entries`.
+    within: u8 = 0,
     /// Whether it is a handle, such as an allocator: what gets it borrows
     /// what the handle does, and not the handle.
     handle: bool = false,
@@ -336,6 +339,8 @@ const Use = struct {
     /// The parts that the result now owns instead, as after
     /// `const out = b.buf; b.buf = &.{}; return out;`.
     emptied: []const Path = &.{},
+    /// The containers that it may add to, which then need a `deinit`.
+    grown: []const Path = &.{},
 };
 
 /// Memory that a parameter leads to: what is `inner` in what its part
@@ -415,7 +420,7 @@ const Summary = struct {
         if (a.owned.len != b.owned.len or !sameMemories(a.from, b.from)) return false;
         for (a.owned, b.owned) |x, y| if (x.idle != y.idle or !samePath(x.path, y.path)) return false;
         for (a.uses, b.uses) |x, y| {
-            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
+            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.grown, y.grown) or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
         }
         return true;
     }
@@ -1019,6 +1024,8 @@ const Analysis = struct {
     ok: std.ArrayList(Flags) = .empty,
     err: std.ArrayList(Flags) = .empty,
     emptied: std.ArrayList(u32) = .empty,
+    /// The containers in parameters that this function adds to.
+    grown: std.ArrayList(struct { param: u32, path: Path }) = .empty,
     /// Where each resource of a parameter was used up before some exit.
     ended: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     kept: []std.ArrayList(Memory) = &.{},
@@ -2268,6 +2275,52 @@ const Analysis = struct {
         try a.reset(c, .{});
     }
 
+    /// The `deinit` of a library container freed `c`, with what is in it.
+    fn freed(a: *Analysis, c: Cell) Allocator.Error!void {
+        for (try a.ownParts(c)) |part| for ((try a.cell(part)).own) |r| {
+            if (a.resources.items[r].param == null) try a.setResource(r, .{ .flags = .initOne(.gone), .spent = .{ .at = a.at, .how = .deinitialized } });
+        };
+    }
+
+    /// Whether something that `c` holds is a resource of its own.
+    fn partLives(a: *Analysis, c: Cell) Allocator.Error!bool {
+        for (try a.ownParts(c)) |part| {
+            if (part == c) continue;
+            for ((try a.cell(part)).own) |r| if (a.resource(r).flags.contains(.live)) return true;
+        }
+        return false;
+    }
+
+    /// The call `c` adds to the container `x`, which so far was empty if it
+    /// is a part of a value that owned nothing. `n` tells it from what else
+    /// the event makes.
+    fn grow(a: *Analysis, event: *const Event, c: *const Call, x: Cell, n: usize) Allocator.Error!void {
+        var of = x;
+        while (true) {
+            for ((try a.cell(of)).own) |r| {
+                if (a.resources.items[r].param != null) continue;
+                if (of == x or !a.resource(r).flags.eql(.initOne(.idle))) return;
+                // It may hold the allocator that the container uses.
+                for (try a.ownParts(of)) |part| {
+                    for ((try a.cell(part)).loans) |l| if (a.loans.items[l].region) return;
+                }
+                var s = try a.cell(x);
+                s.own = try a.newResource(event, n, .value, a.info(x).name, .live);
+                var state = a.resource(s.own[0]);
+                state.woken = c;
+                try a.setResource(s.own[0], state);
+                return a.setCell(x, s);
+            }
+            const parent = a.info(of).parent orelse break;
+            if (std.mem.eql(u8, a.info(of).part, "*") and a.info(a.base(x)).param == null) return;
+            of = parent;
+        }
+        const p = a.info(of).param orelse return;
+        const path = try a.partPath(x, of);
+        for (a.grown.items) |g| if (g.param == p and samePath(g.path, path)) return;
+        try a.grown.append(a.arena, .{ .param = p, .path = try copyPath(a.solver.state_arena, path) });
+    }
+
     /// The cell that is `path` of the argument `arg` for the callee.
     fn argumentPart(a: *Analysis, arg: Arg, path: Path) Allocator.Error!?Cell {
         if (path.len > max_depth) return null;
@@ -2299,7 +2352,10 @@ const Analysis = struct {
                 const part = try a.argumentPart(arg, path) orelse continue;
                 if (c.ends == i and path.len > 1) {
                     // A `deinit` frees its fields, so none may be freed yet.
-                    _ = try a.use(part, .deinitialized);
+                    if (try a.use(part, .deinitialized)) continue;
+                    for ((try a.cell(part)).own) |r| {
+                        if (a.resources.items[r].param == null) try a.setResource(r, .{ .flags = .initOne(.gone), .spent = .{ .at = a.at, .how = .deinitialized } });
+                    }
                     continue;
                 }
                 if (c.ends == i) continue;
@@ -2309,6 +2365,7 @@ const Analysis = struct {
             if (taken) continue;
             if (c.ends == i) {
                 try a.take(ended orelse continue, .deinitialized);
+                if (callee == null) try a.freed(ended.?);
                 continue;
             }
             if (arg.takes) if (arg.cell) |x| try a.take(x, .passed);
@@ -2339,13 +2396,23 @@ const Analysis = struct {
                         continue;
                     }
                     state.woken = null;
-                    const wakes = state.flags.contains(.idle) and !arena_only and (c.source.cells.len > 0 or c.grows);
+                    const wakes = state.flags.contains(.idle) and !arena_only and (c.source.cells.len > 0 or c.grows) and !try a.partLives(pointee);
                     if (wakes) {
                         if (!state.flags.contains(.live)) state.woken = c;
                         state.flags.remove(.idle);
                         state.flags.insert(.live);
                     }
                     try a.setResource(r, state);
+                }
+                if (!arena_only and !arg.empties) {
+                    const grown: []const Path = if (callee != null) use_.grown else if (arg.container and c.source.cells.len > 0) &.{&.{}} else &.{};
+                    for (grown, 0..) |path, n| {
+                        var part = if (callee == null) pointee else try a.argumentPart(arg, path) orelse continue;
+                        if (callee == null) for (0..arg.within) |_| {
+                            part = a.info(part).parent orelse break;
+                        };
+                        try a.grow(event, c, part, 1000 + 100 * i + n);
+                    }
                 }
             };
         }
@@ -2497,6 +2564,9 @@ const Analysis = struct {
             }
             if (arg.takes) if (arg.cell) |x| try a.restore(x, c.at);
             if (arg.cell) |x| for ((try a.cell(if (arg.address) x else a.childIf(x, "*") orelse x)).own) |r| {
+                if (a.resource(r).woken == c) try a.setResource(r, .{ .flags = .initOne(.idle) });
+            };
+            for (use_.grown) |path| if (try a.argumentPart(arg, path)) |part| for ((try a.cell(part)).own) |r| {
                 if (a.resource(r).woken == c) try a.setResource(r, .{ .flags = .initOne(.idle) });
             };
             var left = use_.err.len;
@@ -2695,7 +2765,10 @@ const Analysis = struct {
                 if (a.resources.items[part].param.? == p) try emptied.append(arena, try copyPath(arena, a.resources.items[part].path));
             }
             std.mem.sort(Path, emptied.items, {}, lessPath);
-            to.* = .{ .ok = x.items, .err = y.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items };
+            var grown: std.ArrayList(Path) = .empty;
+            for (a.grown.items) |g| if (g.param == p) try grown.append(arena, g.path);
+            std.mem.sort(Path, grown.items, {}, lessPath);
+            to.* = .{ .ok = x.items, .err = y.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items, .grown = grown.items };
         }
         std.mem.sort(Owned, a.owned.items, {}, Owned.less);
         return .{ .uses = uses, .owned = a.owned.items, .from = a.from.items };

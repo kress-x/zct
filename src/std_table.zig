@@ -80,6 +80,8 @@ pub const mem = struct {
 
 pub const heap = struct {
     pub const ArenaAllocator = struct {
+        child_allocator: mem.Allocator,
+
         pub fn init(child_allocator: mem.Allocator) heap.ArenaAllocator;
         pub fn allocator(arena: *heap.ArenaAllocator) mem.Allocator;
         pub fn deinit(arena: heap.ArenaAllocator) void;
