@@ -12,6 +12,7 @@ Of 30 ownership errors drawn at random from the six test projects, 27 are false 
 - An `Allocator` parameter counts as an arena if every caller zct sees passes one.
 - A value in a literal or a block that is not finished yet still belongs to the function.
 - A copied `Allocator`, `Io` or index borrows nothing.
+- Added while building, since the planted bugs and new projects showed the need: an `Allocator` in a struct field counts as an arena if all code that fills the field says so, a list that grows in place takes over what its parts own, and a method that returns its by-value receiver hands it back. A lost owner of an arena's state is an error.
 - The plan measures both sides: false alarms in a random sample, and bugs planted in real code that zct misses.
 
 ## Capabilities

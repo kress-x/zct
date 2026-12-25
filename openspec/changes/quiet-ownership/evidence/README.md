@@ -2,6 +2,34 @@
 
 All numbers are from the six projects of `sample.md`, ReleaseFast builds, one run each, on a Mac with 12 cores.
 
+## The final build
+
+| | `7168f5f` | with this change |
+|---|---|---|
+| Ownership errors | 803 | 53 |
+| of them false | 27 of 30 drawn at random | 8 of all 53 |
+| of them real | 1 of 30 | 29 of all 53 |
+| of them parent pointers and cycles, refused by design | not counted | 16 |
+| Doubts | none | 192 of 11,327 checked functions, 1.7 for each 100 |
+| Instructions, billions | 134.5 | 151.0, 1.12 times |
+| `zig build bench`, budget 1.000 s | | 0.028 s |
+
+- `samples.md`: both new samples and each error that is left.
+- `planted.md`: 240 planted bugs. zct names 150 of the 208 that are bugs, 72%.
+- `blind.md`: 20 projects that zct had never seen. At first sight 68% of the errors were false in the first ten, and 44% in the second ten. That is the number to expect on a new project, not the 8 of 53 above.
+- The replay of 54 past fixes and the trial's 13 crashes and 4 leaks: each ownership bug that `7168f5f` names is still named. Two of them are doubts now, websocket.zig `buffer.zig:226` and ghostty `tmux/viewer.zig:765`, since the allocator may be an arena's.
+- The output is the same with 1 and with 8 threads, and between a ReleaseFast and a ReleaseSafe build.
+
+⚠️ Doubts count once for each place since milestone 3. The numbers below for milestones 1 to 3 count each value. Counted that way, one build gave 235 where it now gives 171.
+
+### What the last rounds showed
+
+- The replay at the very end caught a loss that no test had shown. The rule for "who has the state of an arena has the arena" hid zls's past bug `d7b2f8e`. Fixed, with two cases in `arena_state.zig`. It also brought back a real leak at ghostty `tmux/viewer.zig:804`.
+- An allocator in a struct field is an arena's if all code that fills it says so. 24 false errors went in zf and zig-toml. My first version let a literal of unknown type settle it, and turned 18 doubts in ghostty into errors. The next one was too shy, and turned 11 real errors into doubts. The third keeps both.
+- `return self;` in a by-value method took the value from the caller. Four false errors in log.zig.
+- `len` of a local slice after its `free` is no error any more, since the slice itself is still there. Reading an item still is.
+- A Debug build of zct overflows its stack on Zig's `lib/compiler`. A ReleaseFast build does not. Not fixed.
+
 ## Milestones 1 and 2
 
 | | `7168f5f` | with this change |
@@ -44,7 +72,11 @@ Leaks go from 397 to 293: http 5 to 3, zigimg 17 to 16, ghostty 316 to 215, the 
 
 ## Bugs it found
 
+More are in `samples.md` and `blind.md`. These are the ones I read most closely.
+
 - ghostty `pkg/android-ndk/build.zig:172`: `latest_.name` keeps `file.name` of a directory iterator, whose buffer the next `iterator.next()` fills again, and line 186 uses it. Judged by reading, not by a test. Not reported to ghostty.
+- ghostty `tmux/viewer.zig:804`: `arena` is a promoted copy of `replacement.action_arena`. If `queueCommands` or the `dupe` after it fails, `replacement.deinit()` frees the old state, and what the copy allocated is lost.
+- zls `src/Server.zig`, `loop`: if `processMessageReportError` returns `error.Canceled`, both it and the `errdefer` of `loop` end the same arena.
 - websocket.zig `src/client/client.zig:357`: `key` is a slice of `encoded_key`, a variable of the block that the slice leaves, and lines 360 and 362 use it. Judged by reading, not by a test. Not reported to websocket.zig.
 - zct itself, a use after free: the list of type bindings was saved by copying its struct, and an `append` to the original freed the items. A release build read the old values by luck. A safe build reported `name 'T'` in ghostty's `src/cli/args.zig`. Found because the two builds disagreed, not by zct. Fixed in `d520b67`.
 - zct itself, an assertion that does not hold: a safe build of `5814834` stopped on zls and on ghostty. Fixed in `d520b67`, with the case `nested_generics.zig`.
@@ -60,7 +92,9 @@ Leaks go from 397 to 293: http 5 to 3, zigimg 17 to 16, ghostty 316 to 215, the 
 - The first fix for these let nothing behind a `vtable` keep anything, and lost the bug in `build.zig` above. The types now decide there.
 - Using what a callee keeps for every parameter, and not only for those of a generic type, gave some 50 errors about cycles, nearly all in `build.zig` files. zct uses it there only to report no leak.
 
-## Known misses
+## Known misses and false alarms
+
+`design.md` lists the gaps, `planted.md` the misses with their causes, and `blind.md` the false errors that are left.
 
 - A callee without source whose result type zct cannot read, such as the result of a function pointer, may give back its argument. zct counts an ownership gap there and no doubt.
 - A pointer that a callee stores through a parameter that is not of a generic type gives no borrow, as before this change. zct reads that it is stored, but uses this only against false leaks.

@@ -1,0 +1,242 @@
+# The planted bugs of both batches: batch, kind, place, and how zct names it: as an error, as a doubt, or not at all (missed).
+
+A  leak             missed  ghostty/src/terminal/tmux/control.zig:422
+A  leak             error   zigimg/src/formats/gif.zig:690
+A  leak             missed  ghostty/src/font/face/web_canvas.zig:540
+A  leak             error   ghostty/src/benchmark/cli.zig:111
+A  leak             missed  ghostty/src/terminal/apc/glyph/Glossary.zig:339
+A  leak             error   ghostty/src/benchmark/cli.zig:103
+A  leak             error   libvaxis/src/vxfw/MouseHandler.zig:121
+A  leak             error   ghostty/src/terminal/snapshot/kitty.zig:2330
+A  leak             missed  ghostty/src/font/face/web_canvas.zig:63
+A  leak             missed  http.zig/examples/01_basic.zig:26
+A  leak             missed  ghostty/src/unicode/props_uucode.zig:59
+A  leak             doubt   zls/src/Uri.zig:450
+A  leak             missed  ghostty/src/termio/Thread.zig:348
+A  leak             missed  zigimg/src/formats/gif.zig:695
+A  leak             missed  ghostty/src/config/file_load.zig:28
+A  leak             error   ghostty/src/cli/list_keybinds.zig:67
+A  leak             missed  ghostty/src/cli/list_themes.zig:215
+A  leak             error   ghostty/src/font/sprite/Face.zig:308
+A  leak             missed  ghostty/src/terminal/tmux/control.zig:478
+A  leak             missed  ghostty/src/terminal/snapshot/kitty.zig:2088
+A  leak             missed  zls/src/DocumentStore.zig:722
+A  leak             error   ghostty/src/cli/list_fonts.zig:66
+A  leak             missed  zls/src/analyser/InternPool.zig:2716
+A  leak             missed  http.zig/src/router.zig:215
+A  leak             error   ghostty/src/cli/edit_config.zig:61
+A  leak             missed  zls/src/Uri.zig:459
+A  leak             error   ghostty/src/inspector/widgets/termio.zig:382
+A  leak             error   zls/src/features/completions.zig:1679
+A  leak             missed  zls/src/main.zig:355
+A  leak             missed  ghostty/src/renderer/shadertoy.zig:56
+A  leak on error    error   zigimg/src/formats/tga.zig:938
+A  leak on error    missed  http.zig/src/httpz.zig:281
+A  leak on error    missed  ghostty/src/synthetic/cli/Osc.zig:32
+A  leak on error    missed  websocket.zig/src/server/server.zig:1184
+A  leak on error    error   websocket.zig/src/server/server.zig:123
+A  leak on error    missed  zls/src/DocumentStore.zig:611
+A  leak on error    error   ghostty/src/font/SharedGrid.zig:106
+A  leak on error    missed  ghostty/src/terminal/search/Thread.zig:100
+A  leak on error    missed  ghostty/src/crash/sentry_envelope.zig:98
+A  leak on error    missed  ghostty/src/apprt/gtk/class/surface.zig:4355
+A  leak on error    error   ghostty/src/terminal/compress/lz4_differential.zig:184
+A  leak on error    error   libvaxis/src/vxfw/vxfw.zig:64
+A  leak on error    error   ghostty/src/font/SharedGridSet.zig:103
+A  leak on error    missed  zls/src/features/references.zig:69
+A  leak on error    missed  ghostty/src/config/RepeatableStringMap.zig:45
+A  leak on error    missed  libvaxis/src/widgets/terminal/Terminal.zig:139
+A  leak on error    missed  ghostty/src/font/SharedGridSet.zig:125
+A  leak on error    missed  ghostty/src/terminal/PageList.zig:6722
+A  leak on error    error   ghostty/src/benchmark/ScrollbackSearch.zig:101
+A  leak on error    missed  zigimg/src/formats/png/reader.zig:174
+A  leak on error    missed  zigimg/src/formats/jpeg.zig:208
+A  leak on error    missed  websocket.zig/src/server/server.zig:544
+A  leak on error    missed  zls/src/DocumentStore.zig:1487
+A  leak on error    missed  ghostty/src/terminal/search/sliding_window.zig:131
+A  leak on error    doubt   ghostty/src/crash/sentry_envelope.zig:49
+A  leak on error    missed  ghostty/src/terminal/Screen.zig:3123
+A  leak on error    missed  websocket.zig/src/server/handshake.zig:244
+A  leak on error    error   ghostty/src/benchmark/TerminalStream.zig:87
+A  leak on error    error   ghostty/src/renderer/message.zig:92
+A  leak on error    missed  ghostty/src/terminal/page.zig:1555
+A  freed twice      error   ghostty/src/terminal/stream.zig:7021
+A  freed twice      error   ghostty/src/cli/show_config.zig:77
+A  freed twice      error   ghostty/src/termio/stream_handler.zig:1900
+A  freed twice      error   ghostty/src/font/Atlas.zig:344
+A  freed twice      error   zls/src/offsets.zig:446
+A  freed twice      error   ghostty/src/cli/Pager.zig:60
+A  freed twice      missed  libvaxis/conformance/kitty_graphics.zig:672
+A  freed twice      error   zls/src/DiagnosticsCollection.zig:270
+A  freed twice      missed  ghostty/src/font/face/web_canvas.zig:547
+A  freed twice      error   ghostty/src/Surface.zig:2752
+A  freed twice      error   ghostty/src/benchmark/TerminalFormatter.zig:455
+A  freed twice      error   zls/src/tools/config_gen.zig:176
+A  freed twice      error   ghostty/src/terminal/stream_terminal.zig:1947
+A  freed twice      error   ghostty/src/terminal/c/terminal.zig:927
+A  freed twice      missed  ghostty/src/terminal/StringMap.zig:61
+A  freed twice      error   zls/src/features/completions.zig:1679
+A  freed twice      error   zigimg/src/formats/tiff.zig:348
+A  freed twice      doubt   ghostty/src/terminal/tmux/viewer.zig:2797
+A  freed twice      error   ghostty/src/benchmark/TerminalFormatter.zig:458
+A  freed twice      error   ghostty/src/apprt/gtk/class/split_tree.zig:1069
+A  freed twice      error   zigimg/src/formats/pam.zig:403
+A  freed twice      error   ghostty/src/Surface.zig:2361
+A  freed twice      error   ghostty/src/Surface.zig:6573
+A  freed twice      missed  ghostty/src/terminal/PageList.zig:2928
+A  freed twice      error   zls/src/features/references.zig:168
+A  freed twice      error   libvaxis/src/c_api.zig:260
+A  freed twice      error   ghostty/src/cli/validate_config.zig:58
+A  freed twice      missed  zls/src/analyser/InternPool.zig:1919
+A  freed twice      error   ghostty/src/Surface.zig:6110
+A  freed twice      error   libvaxis/src/Vaxis.zig:1622
+A  used after free  error   ghostty/src/terminal/search/sliding_window.zig:608
+A  used after free  missed  ghostty/src/terminal/snapshot/fixture.zig:202
+A  used after free  error   ghostty/src/terminal/search/sliding_window.zig:558
+A  used after free  error   ghostty/src/terminal/kitty/graphics_exec.zig:187
+A  used after free  error   ghostty/src/termio/Thread.zig:327
+A  used after free  error   ghostty/src/cli/list_fonts.zig:66
+A  used after free  error   zls/src/tools/config_gen.zig:639
+A  used after free  missed  libvaxis/examples/custom_loop.zig:136
+A  used after free  error   ghostty/src/datastruct/split_tree.zig:285
+A  used after free  missed  zls/src/analyser/InternPool.zig:3613
+A  used after free  error   ghostty/src/terminal/stream_terminal.zig:1786
+A  used after free  error   ghostty/src/terminal/render.zig:4121
+A  used after free  error   zls/src/print_ast.zig:870
+A  used after free  missed  ghostty/src/terminal/snapshot/kitty.zig:2056
+A  used after free  error   ghostty/src/termio/stream_handler.zig:1494
+A  used after free  error   ghostty/src/cli/ssh.zig:228
+A  used after free  error   ghostty/src/terminal/stream_terminal.zig:2218
+A  used after free  error   ghostty/src/termio/shell_integration.zig:308
+A  used after free  error   ghostty/src/cli/show_config.zig:77
+A  used after free  error   zls/src/analysis.zig:1100
+A  used after free  error   zls/src/tools/config_gen.zig:597
+A  used after free  error   ghostty/src/terminal/snapshot/kitty.zig:2228
+A  used after free  error   zigimg/src/formats/tiff.zig:345
+A  used after free  error   ghostty/src/cli/boo.zig:193
+A  used after free  error   ghostty/src/terminal/stream_terminal.zig:1725
+A  used after free  missed  ghostty/src/apprt/gtk/class/application.zig:1490
+A  used after free  error   ghostty/src/renderer/shadertoy.zig:56
+A  used after free  error   ghostty/src/cli/list_keybinds.zig:76
+A  used after free  error   zigimg/src/formats/gif.zig:225
+A  used after free  error   libvaxis/src/widgets/terminal/Terminal.zig:799
+B  leak             missed  ghostty/src/apprt/gtk/class/window.zig:402
+B  leak             missed  ghostty/pkg/opengl/Program.zig:37
+B  leak             missed  zls/src/DiagnosticsCollection.zig:278
+B  leak             error   ghostty/src/terminal/Screen.zig:3138
+B  leak             missed  zls/src/print_ast.zig:864
+B  leak             missed  ghostty/src/termio/Thread.zig:327
+B  leak             error   libvaxis/src/vxfw/App.zig:348
+B  leak             error   ghostty/src/cli/list_themes.zig:321
+B  leak             doubt   zigimg/src/formats/tiff.zig:163
+B  leak             missed  ghostty/src/terminal/stream_terminal.zig:1791
+B  leak             missed  libvaxis/examples/vaxis.zig:23
+B  leak             missed  zls/src/analyser/InternPool.zig:3613
+B  leak             error   ghostty/src/termio/shell_integration.zig:313
+B  leak             missed  zls/src/DocumentStore.zig:1290
+B  leak             missed  http.zig/src/httpz.zig:1533
+B  leak             error   ghostty/src/termio/stream_handler.zig:1494
+B  leak             missed  ghostty/example/zig-vt-stream/src/main.zig:7
+B  leak             missed  libvaxis/src/vxfw/App.zig:244
+B  leak             error   ghostty/src/benchmark/cli.zig:111
+B  leak             error   zigimg/src/formats/gif.zig:225
+B  leak             doubt   zls/src/configuration.zig:575
+B  leak             error   ghostty/src/cli/crash_report.zig:39
+B  leak             error   zls/src/tools/config_gen.zig:795
+B  leak             error   zls/src/tools/config_gen.zig:254
+B  leak             error   zls/src/tools/config_gen.zig:800
+B  leak             missed  zls/src/tools/config_gen.zig:176
+B  leak             error   ghostty/src/Surface.zig:6656
+B  leak             error   ghostty/src/Surface.zig:2752
+B  leak             error   ghostty/src/cli/ssh.zig:232
+B  leak             error   ghostty/src/apprt/gtk/class/surface.zig:996
+B  leak on error    missed  websocket.zig/src/server/server.zig:1409
+B  leak on error    missed  ghostty/src/termio/Thread.zig:110
+B  leak on error    missed  ghostty/src/cli/crash_report.zig:64
+B  leak on error    error   ghostty/src/apprt/gtk/class/application.zig:2169
+B  leak on error    missed  http.zig/src/httpz.zig:604
+B  leak on error    missed  http.zig/src/response.zig:444
+B  leak on error    missed  http.zig/src/httpz.zig:281
+B  leak on error    error   ghostty/src/terminal/kitty/clipboard_write.zig:103
+B  leak on error    error   zls/src/tools/config_gen.zig:256
+B  leak on error    missed  zls/src/Server.zig:757
+B  leak on error    doubt   ghostty/src/apprt/gtk/class/render_surface.zig:404
+B  leak on error    missed  zigimg/src/formats/farbfeld.zig:52
+B  leak on error    error   ghostty/src/benchmark/ScrollbackCompression.zig:135
+B  leak on error    error   ghostty/src/apprt/gtk/portal/OpenURI.zig:56
+B  leak on error    missed  zls/src/DocumentStore.zig:784
+B  leak on error    missed  ghostty/src/termio/Exec.zig:55
+B  leak on error    doubt   websocket.zig/src/server/handshake.zig:276
+B  leak on error    missed  ghostty/src/renderer/generic.zig:540
+B  leak on error    error   ghostty/src/termio/Termio.zig:299
+B  leak on error    missed  ghostty/src/build/GhosttyBench.zig:15
+B  leak on error    missed  ghostty/src/terminal/snapshot/kitty.zig:2337
+B  leak on error    missed  ghostty/src/terminal/search/sliding_window.zig:131
+B  leak on error    missed  zls/src/diff.zig:131
+B  leak on error    error   ghostty/src/apprt/embedded.zig:282
+B  leak on error    error   ghostty/src/terminal/search/sliding_window.zig:121
+B  leak on error    error   libvaxis/src/widgets/terminal/Terminal.zig:137
+B  leak on error    error   ghostty/src/terminal/ScreenSet.zig:46
+B  leak on error    missed  ghostty/src/terminal/PageList.zig:380
+B  leak on error    doubt   websocket.zig/src/client/client.zig:1355
+B  leak on error    error   zls/src/DocumentStore.zig:1384
+B  freed twice      error   zls/src/bsp.zig:141
+B  freed twice      error   zls/src/offsets.zig:736
+B  freed twice      error   ghostty/src/inspector/widgets/termio.zig:382
+B  freed twice      error   ghostty/src/font/discovery.zig:1130
+B  freed twice      error   zls/src/DocumentStore.zig:1288
+B  freed twice      error   ghostty/src/helpgen.zig:167
+B  freed twice      error   ghostty/src/Surface.zig:6514
+B  freed twice      error   ghostty/src/cli/validate_config.zig:36
+B  freed twice      error   ghostty/src/terminal/c/snapshot.zig:616
+B  freed twice      error   zigimg/src/formats/jpeg.zig:211
+B  freed twice      error   ghostty/src/terminal/apc/glyph/request.zig:608
+B  freed twice      missed  ghostty/example/zig-formatter/src/main.zig:12
+B  freed twice      error   ghostty/src/terminal/kitty/clipboard_write.zig:287
+B  freed twice      doubt   ghostty/src/terminal/snapshot/snapshot.zig:1020
+B  freed twice      missed  libvaxis/conformance/harness.zig:210
+B  freed twice      error   ghostty/src/terminal/stream.zig:7021
+B  freed twice      error   http.zig/src/request.zig:2505
+B  freed twice      error   ghostty/src/cli/new_window.zig:93
+B  freed twice      missed  ghostty/src/terminal/tmux/control.zig:294
+B  freed twice      error   ghostty/src/Surface.zig:6656
+B  freed twice      error   zls/src/features/folding_range.zig:175
+B  freed twice      error   ghostty/src/cli/list_colors.zig:57
+B  freed twice      missed  http.zig/src/httpz.zig:1533
+B  freed twice      error   ghostty/src/terminal/Screen.zig:3900
+B  freed twice      error   ghostty/src/apprt/gtk/class/split_tree.zig:1071
+B  freed twice      missed  zls/src/analyser/InternPool.zig:3613
+B  freed twice      error   ghostty/src/unicode/props_uucode.zig:60
+B  freed twice      error   zls/src/tools/config_gen.zig:919
+B  freed twice      error   zls/src/ast.zig:1626
+B  freed twice      error   ghostty/src/cli/list_keybinds.zig:62
+B  used after free  error   zls/src/ast.zig:1661
+B  used after free  error   ghostty/src/Surface.zig:2361
+B  used after free  error   libvaxis/src/vxfw/App.zig:112
+B  used after free  missed  libvaxis/conformance/kitty_graphics.zig:642
+B  used after free  error   ghostty/src/config/Config.zig:4506
+B  used after free  missed  ghostty/src/font/shaper/coretext.zig:2804
+B  used after free  error   ghostty/src/cli/list_colors.zig:40
+B  used after free  error   ghostty/src/cli/validate_config.zig:36
+B  used after free  error   ghostty/src/terminal/stream_terminal.zig:2290
+B  used after free  error   zls/src/offsets.zig:446
+B  used after free  missed  ghostty/src/apprt/gtk/class/application.zig:538
+B  used after free  error   zls/src/DiagnosticsCollection.zig:260
+B  used after free  error   ghostty/src/termio/stream_handler.zig:411
+B  used after free  error   ghostty/src/cli/list_actions.zig:34
+B  used after free  error   zigimg/src/formats/tiff.zig:173
+B  used after free  error   ghostty/src/terminal/apc/glyph/Glossary.zig:289
+B  used after free  missed  ghostty/src/terminal/snapshot/fixture.zig:158
+B  used after free  error   zls/src/analysis.zig:184
+B  used after free  error   zls/src/features/references.zig:168
+B  used after free  doubt   libvaxis/src/Vaxis.zig:1708
+B  used after free  missed  zls/src/tools/config_gen.zig:795
+B  used after free  error   ghostty/src/terminal/stream_terminal.zig:877
+B  used after free  error   zls/src/tools/config_gen.zig:198
+B  used after free  missed  zls/src/DocumentStore.zig:838
+B  used after free  error   ghostty/src/font/shaper/harfbuzz.zig:339
+B  used after free  error   zigimg/src/formats/tiff.zig:348
+B  used after free  error   ghostty/src/terminal/snapshot/kitty.zig:1306
+B  used after free  missed  ghostty/src/terminal/snapshot/kitty.zig:2235
+B  used after free  missed  ghostty/src/terminal/tmux/control.zig:254
+B  used after free  error   ghostty/src/cli/ssh_cache.zig:321

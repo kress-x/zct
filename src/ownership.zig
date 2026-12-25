@@ -893,7 +893,12 @@ const Solver = struct {
                 for (flow.stored) |x| if (x.key) |key| {
                     if (s.passes(flow, s.regions.getPtr(key).?, x.index, x.origin, x.at, true)) changed = true;
                 } else for ((s.fields.get(x.name) orelse continue).items) |of| {
-                    if (s.passes(flow, s.regions.getPtr(of.key).?, of.index, x.origin, x.at, false)) changed = true;
+                    // It may be of another type, so it settles nothing.
+                    const to = s.regions.getPtr(of.key).?;
+                    const old = to.*;
+                    _ = s.passes(flow, to, of.index, x.origin, x.at, false);
+                    to.other = old.other;
+                    if (to.all != old.all or to.some != old.some) changed = true;
                 };
                 for (flow.unread) |call| {
                     // Any function of its name may be the callee.

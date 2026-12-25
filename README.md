@@ -211,17 +211,20 @@ fn withTotal(gpa: Allocator, counts: []const u8) !std.ArrayList(u64) {
 ```
 
 - **What must be freed**: what `alloc`, `create` or `dupe` returns, and each value of a type with a `deinit` method. It must be freed, returned, or stored in something that owns it, exactly once on every path, those of a failed `try` included. `defer` and `errdefer` count where they run.
-- **Calls**: zct works out what each checked function frees, keeps and returns, so a function that frees its argument needs no annotation, and neither does its caller. A function that frees an argument on some paths only is an error.
-- **Borrows**: a pointer or slice borrows from what it points into until the code uses it for the last time. Until then, the owner may not change through another name, grow, move or be freed. This is Rust's rule, and zct needs no lifetimes for it. A `const` pointer or slice allows other readers.
-- **Results**: a pointer or slice that a function returns borrows from the parameter it came from. When it may come from several, `//@ ensures |r| borrows(r, a)` says which. Repeat the line if it may be more than one.
+- **Calls**: zct works out what each checked function frees, keeps and returns, so a function that frees its argument needs no annotation, and neither does its caller. A function that frees an argument on some paths only is a doubt (see below).
+- **Borrows**: a pointer or slice borrows from what it points into until the code uses it for the last time. Until then, nothing may end that memory: free it, move it, fill its buffer again, or take the item out of its container. This is looser than Rust's rule: writing through another name is fine, and so is changing another field.
+- **Copies**: a copy of a list or a struct is another name of the same value until one of them changes. Free it through one of the names, not both.
+- **Results**: a pointer or slice that a function returns borrows from the parameter it came from. When it may come from several, `//@ ensures |r| borrows(r, a)` says which. Repeat the line if it may be more than one. Without it, that is a doubt, and callers count each of them.
 - **Fields**: a field that the type's `deinit` frees is owned. Any other pointer or slice field is a borrow, so the value may not outlive what the field points at.
-- **Arenas**: what an `ArenaAllocator` or a `FixedBufferAllocator` makes needs no `free`, and may not be used once the arena ends. What a `std.Build` makes with its `allocator` needs none either. An `Allocator` parameter is an arena if each call in checked code passes one. If zct cannot tell, or nothing calls the function, it goes by the name: one that contains `arena` is an arena.
+- **Arenas**: what an `ArenaAllocator` or a `FixedBufferAllocator` makes needs no `free`, and may not be used once the arena ends. What a `std.Build` makes with its `allocator` needs none either. An `Allocator` parameter is an arena if each call in checked code passes one, and an `Allocator` field is one if each value in checked code gets one there. If zct cannot tell, or nothing calls the function, it goes by the name: one that contains `arena` is an arena.
 - **Fresh memory**: a write to what a `const x = try gpa.alloc(...)` made keeps what zct knows about all other memory, as long as nothing else can point there.
 - **Not allowed**: storing a pointer where what it points at leads back to it, such as a parent pointer. Put such code in a `//@ trusted` function.
 
 [`examples/bugs/`](examples/bugs/) has a buggy and a fixed version of each kind of bug, and [`tests/cases/ownership.zig`](tests/cases/ownership.zig) and [`borrows.zig`](tests/cases/borrows.zig) show most of the messages.
 
-The borrow rule also rejects code that happens to be right, above all where one mutable pointer such as `self` goes everywhere: a slice of `self.names` may not live across `self.add(...)`, even if `add` leaves the names alone in practice. Copy what you need first, or take the slice again after the call. When neither will do, ignore the conflict and say why, right before the statement that has it:
+Where zct cannot tell whether something is an error, it counts a doubt: a call it cannot read while a pointer into the argument lives on, a `free` that a flag decides, or an allocator that may be an arena's. A doubt says `may` or `possible`, and does not fail the run. The summary line counts them, `zct check --doubts note src` lists them, and `--doubts error` makes them errors. The six projects that zct is tried on have fewer than 2 for each 100 functions.
+
+Some errors are about code that happens to be right, such as a slice of `self.names` that lives across a `self.add(...)` which adds a name only in cases that cannot come up there. Copy what you need first, or take the slice again after the call. When neither will do, ignore the conflict and say why, right before the statement that has it:
 
 ```zig
     fn first(self: *Table, gpa: Allocator) ![]const []const u8 {
@@ -234,10 +237,12 @@ The borrow rule also rejects code that happens to be right, above all where one 
 
 - The reason is required, and zct prints it in a note on every run. The summary line counts the conflicts ignored, and the laws digest covers the comment and its statement.
 - The comment covers one statement. Before an `if`, a loop or a `switch`, it covers only what comes before the first block. One that hides nothing is a warning, so that it gets removed.
-- It hides only conflicts, which say that something `changes while` or `changes through` something else. Freeing or moving what is still borrowed is always an error.
+- It hides only conflicts, which say that something `changes while` or `changes through` something else, and doubts about them. Freeing or moving what is still borrowed is always an error.
 - `zct check --borrows warning src` reports every conflict as a warning, for a project that is not ready to fix them. It hides none.
 
 [`examples/borrows/ignored.zig`](examples/borrows/ignored.zig) is the whole example.
+
+What zct does not see yet: which item of a container was freed, what a function that it reads only in part changes, and what code outside of the files it was given does. It can also be wrong about right code, most often where a value is rebuilt from the parts of another. [`openspec/changes/quiet-ownership/evidence/`](openspec/changes/quiet-ownership/evidence/README.md) has the counts.
 
 ## Running zct
 
