@@ -84,6 +84,7 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
         .general = general,
         .types = types,
         .unread = b.unread.items,
+        .stored = b.stored.items,
     };
 }
 
@@ -193,6 +194,7 @@ const Builder = struct {
     addressed: std.AutoHashMapUnmanaged(Cell, void) = .empty,
     names: std.ArrayList(Named) = .empty,
     unread: std.ArrayList(ownership.Unread) = .empty,
+    stored: std.ArrayList(ownership.Stored) = .empty,
     /// The slice of a variable that the variable now gets.
     advances: ?Node.Index = null,
     /// Whether the code is that of an `errdefer`.
@@ -830,6 +832,7 @@ const Builder = struct {
         const full = tree.fullStructInit(&buffer, node).?;
         // Of a literal without a known type, the fields count.
         const known = b.t.types.contains(node);
+        try b.storesIn(node, full, if (known) payload(payload(ty)) else null);
         if (known and !try b.holds(ty)) {
             for (full.ast.fields) |field| _ = try b.value(field);
             return plain(ty);
@@ -916,6 +919,7 @@ const Builder = struct {
         var source: std.ArrayList(Cell) = .empty;
         var arena = false;
         var from: u32 = 0;
+        var fields: std.ArrayList(ownership.Field) = .empty;
         for (nodes, 0..) |arg, i| {
             // A type, also when a local names it.
             if (!called.values[i]) continue;
@@ -937,6 +941,7 @@ const Builder = struct {
                     switch (known.allocator) {
                         .arena => arena = true,
                         .param => |p| from |= @as(u32, 1) << @intCast(p),
+                        .field => |f| try fields.append(b.arena, f),
                         else => {},
                     }
                     if (known.value) |c| try source.append(b.arena, c);
@@ -1010,7 +1015,7 @@ const Builder = struct {
                 .no,
             .idle = source.items.len == 0 and !arena and (library or !changes),
             .empty = library and ret != .error_union and nodes.len == 1 and list.len == 1 and list[0].allocator != .none,
-            .source = .{ .cells = source.items, .arena = arena, .params = from },
+            .source = .{ .cells = source.items, .arena = arena, .params = from, .fields = fields.items },
             .grows = deinit != null and !deinit.?.library,
             .text = name,
             .at = tree.tokenStart(token),
@@ -1157,7 +1162,7 @@ const Builder = struct {
             // A build frees all that it made at once.
             .field_access => {
                 const of, const field = tree.nodeData(node).node_and_token;
-                if (!std.mem.eql(u8, tree.tokenSlice(field), "allocator")) return by_name;
+                if (!std.mem.eql(u8, tree.tokenSlice(field), "allocator")) return if (by_name == .none) b.fieldOf(node) orelse .none else by_name;
                 const ty = b.typeOf(of);
                 const inner = if (ty == .pointer) ty.pointer.child.* else ty;
                 const of_build = switch (inner) {
@@ -1165,7 +1170,8 @@ const Builder = struct {
                     .unknown => |u| std.mem.eql(u8, u.name, "std.Build") or std.mem.eql(u8, u.name, "Build"),
                     else => false,
                 };
-                return if (of_build) .arena else by_name;
+                if (of_build) return .arena;
+                return if (by_name == .none) b.fieldOf(node) orelse .none else by_name;
             },
             .call_one, .call_one_comma => {
                 const called = b.t.made.get(node) orelse return by_name;
@@ -1180,6 +1186,50 @@ const Builder = struct {
                 return if (x.allocator == .none) by_name else x.allocator;
             },
             else => return by_name,
+        }
+    }
+
+    /// The allocator that `node`, `x.gpa`, reads from a field of a type that
+    /// the checked code declares. Provisional name.
+    fn fieldOf(b: *Builder, node: Node.Index) ?ownership.Origin {
+        const of, const field = b.tree.nodeData(node).node_and_token;
+        if (std.mem.endsWith(u8, b.tree.tokenSlice(field), "child_allocator")) return null;
+        const index = (b.allocatorField(payload(pointee(b.typeOf(of))), b.tree.tokenSlice(field)) catch return null) orelse return null;
+        return .{ .field = index };
+    }
+
+    /// The field `name` of the type `ty`, if it is an allocator.
+    fn allocatorField(b: *Builder, ty: Type, name: []const u8) Allocator.Error!?ownership.Field {
+        if (ty != .structure or ty.structure.table() or b.t.file.libraryFile(ty.structure.unit) != null) return null;
+        for (try b.t.membersOf(ty), 0..) |m, i| {
+            if (i > std.math.maxInt(u5)) return null;
+            if (std.mem.eql(u8, m.name, name)) return if (translate.isAllocator(m.ty.*)) .{ .key = .{ .unit = ty.structure.unit, .node = @backingInt(ty.structure.node) }, .index = @intCast(i), .name = name } else null;
+        }
+        return null;
+    }
+
+    /// Notes what `literal`, which is `full`, of the type `ty`, null if zct does not
+    /// know it, sets the allocators among its fields to.
+    fn storesIn(b: *Builder, literal: Node.Index, full: Ast.full.StructInit, ty: ?Type) Allocator.Error!void {
+        const tree = b.tree;
+        for (full.ast.fields) |node| {
+            const name = tree.tokenSlice(tree.firstToken(node) - 2);
+            const at = tree.tokenStart(tree.firstToken(node));
+            if (ty) |known| {
+                const field = try b.allocatorField(known, name) orelse continue;
+                try b.stored.append(b.arena, .{ .key = field.key, .index = field.index, .name = name, .origin = b.allocatorOf(node), .at = at });
+            } else if (std.ascii.findIgnoreCase(name, "alloc") != null or originNamed(name) == .other) {
+                try b.stored.append(b.arena, .{ .key = null, .name = name, .origin = b.allocatorOf(node), .at = at });
+            }
+        }
+        // One that the literal leaves out has the value of its declaration.
+        const known = ty orelse return;
+        if (known != .structure or known.structure.table()) return;
+        for (try b.t.membersOf(known)) |m| {
+            for (full.ast.fields) |node| {
+                if (std.mem.eql(u8, tree.tokenSlice(tree.firstToken(node) - 2), m.name)) break;
+            } else if (try b.allocatorField(known, m.name)) |field|
+                try b.stored.append(b.arena, .{ .key = field.key, .index = field.index, .name = m.name, .origin = .none, .at = tree.tokenStart(tree.firstToken(literal)) });
         }
     }
 
@@ -1320,6 +1370,10 @@ const Builder = struct {
             .params = switch (b.allocatorOf(nodes[0])) {
                 .param => |p| @as(u32, 1) << @intCast(p),
                 else => 0,
+            },
+            .fields = switch (b.allocatorOf(nodes[0])) {
+                .field => |f| try b.arena.dupe(ownership.Field, &.{f}),
+                else => &.{},
             },
         };
         switch (does) {
@@ -1771,7 +1825,7 @@ const Builder = struct {
                         try b.scopes.items[b.scopes.items.len - 2].cells.append(b.arena, cell);
                         try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty });
                         try b.give(main, cell, v);
-                    } else try b.set(variable_, v);
+                    } else try b.set(variable_, v, null);
                 }
             },
             .assign_add, .assign_add_wrap, .assign_add_sat, .assign_sub, .assign_sub_wrap, .assign_sub_sat, .assign_mul, .assign_mul_wrap, .assign_mul_sat, .assign_div, .assign_mod, .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_or, .assign_bit_xor => {
@@ -1846,7 +1900,7 @@ const Builder = struct {
             if (same and b.whole(rhs) == rhs) b.advances = rhs;
         }
         const x = try b.value(rhs);
-        try b.set(lhs, x);
+        try b.set(lhs, x, rhs);
         if (!b.lengthOf(lhs)) return;
         const harm: ownership.Harm = effects.shrinks(tree, lhs, rhs) orelse return;
         const to = try b.located(lhs);
@@ -1862,11 +1916,14 @@ const Builder = struct {
     }
 
     /// Writes `x` to the place `lhs`.
-    fn set(b: *Builder, lhs: Node.Index, x: Value) Allocator.Error!void {
+    fn set(b: *Builder, lhs: Node.Index, x: Value, value_: ?Node.Index) Allocator.Error!void {
         const tree = b.tree;
         const token = tree.firstToken(lhs);
         if (tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), "_")) return;
         const to = try b.located(lhs);
+        if (value_) |node| if (tree.nodeTag(lhs) == .field_access) if (b.fieldOf(lhs)) |field| {
+            try b.stored.append(b.arena, .{ .key = field.field.key, .index = field.field.index, .name = field.field.name, .origin = b.allocatorOf(node), .at = tree.tokenStart(token) });
+        };
         // A global, say, may keep it for good.
         const p = to.place orelse return if (x.cell) |c| b.emit(token, .{ .lose = c });
         if (!p.deref and p.path.len == 0 and try b.holds(to.ty)) return b.give(token, p.cell, x);
