@@ -933,10 +933,13 @@ const Solver = struct {
         // The part that zct could not read may free what the other keeps, or
         // give back something else.
         const uses = try s.state_arena.alloc(Use, all.uses.len);
-        for (all.uses, uses, 0..) |known, *to, p| to.* = .{ .leads = known.leads, .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 or for (all.from) |m| {
-            // Memory that it made keeps it.
-            if (m.param == p and hasName(m.holder, "*")) break true;
-        } else false };
+        for (all.uses, uses, 0..) |known, *to, p| to.* = .{
+            .leads = known.leads,
+            .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 or for (all.from) |m| {
+                // Memory that it made keeps it.
+                if (m.param == p and hasName(m.holder, "*")) break true;
+            } else false,
+        };
         return .{ .uses = uses, .partial = true };
     }
 };
