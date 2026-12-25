@@ -11,7 +11,7 @@ fn withoutFree(gpa: Allocator, n: usize) !usize {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const buf = try arena.allocator().alloc(u8, n);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 /// Spec scenario "Use after arena deinit".
@@ -85,7 +85,7 @@ fn arenaLeaks(gpa: Allocator) !usize {
     // expect: 86:42: note: 'arena' is made here
     var arena: std.heap.ArenaAllocator = .init(gpa);
     const buf = arena.allocator().alloc(u8, 1) catch return 0;
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 /// A struct may own the arena that its other fields come from.
@@ -115,7 +115,7 @@ fn tree(gpa: Allocator) !usize {
 fn treeGone(gpa: Allocator) !usize {
     // expect: 121:5: error: 't' is deinitialized while 'names' still borrows from it
     // expect: 120:19: note: borrowed here
-    // expect: 122:16: note: 'names' is used later here
+    // expect: 122:39: note: 'names' is used later here
     var t: Tree = try .init(gpa);
     const names = t.names;
     t.deinit();
@@ -127,7 +127,7 @@ fn fixed() !usize {
     var buffer: [16]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&buffer);
     const buf = try fba.allocator().alloc(u8, 4);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 test "arenas" {

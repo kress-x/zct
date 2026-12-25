@@ -51,7 +51,7 @@ fn getCopy(gpa: Allocator) !void {
     defer map.deinit();
     const v = map.get("a") orelse return;
     try map.put("a", "b");
-    if (v.len > 0) return;
+    if (v.len > 0 and v[0] > 0) return;
 }
 
 fn popCopy(gpa: Allocator) !void {
@@ -59,18 +59,18 @@ fn popCopy(gpa: Allocator) !void {
     defer list.deinit(gpa);
     const v = list.pop() orelse return;
     try list.append(gpa, "a");
-    if (v.len > 0) return;
+    if (v.len > 0 and v[0] > 0) return;
 }
 
 fn keys(gpa: Allocator) !void {
     // expect: 72:9: error: 'map' changes while 'e' still borrows from it
     // expect: 71:15: note: borrowed here
-    // expect: 73:9: note: 'e' is used later here
+    // expect: 73:23: note: 'e' is used later here
     var map: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
     defer map.deinit(gpa);
     const e = map.keys();
     try map.put(gpa, 2, 2);
-    if (e.len > 0) return;
+    if (e.len > 0 and e[0] > 0) return;
 }
 
 fn whileIterating(gpa: Allocator) !void {

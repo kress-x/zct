@@ -20,19 +20,19 @@ const Table = struct {
         const names = self.names.items;
         //@ ignore borrow "add() never touches names for counts up to 200"
         try self.add(gpa, 1);
-        return names.len;
+        return if (names.len == 0) 0 else names[0];
     }
 
     /// Spec scenario "Next statement".
     fn next(self: *Table, gpa: Allocator) !usize {
         // expect: 34:13: error: 'self' changes while 'names' still borrows from it
         // expect: 31:23: note: borrowed here
-        // expect: 35:16: note: 'names' is used later here
+        // expect: 35:43: note: 'names' is used later here
         const names = self.names.items;
         //@ ignore borrow "only one"
         try self.add(gpa, 1);
         try self.add(gpa, 2);
-        return names.len;
+        return if (names.len == 0) 0 else names[0];
     }
 };
 
@@ -41,14 +41,14 @@ fn body(gpa: Allocator, list: *ArrayList(u8), n: u8) !usize {
     // expect: 47:5: warning: this 'ignore' hides no borrow conflict: remove it
     // expect: 49:13: error: 'list' changes while 'old' still borrows from it
     // expect: 45:17: note: borrowed here
-    // expect: 51:12: note: 'old' is used later here
+    // expect: 51:37: note: 'old' is used later here
     const old = list.items;
     var i: u8 = 0;
     //@ ignore borrow "the body is not covered"
     while (i < n) : (i += 1) {
         try list.append(gpa, i);
     }
-    return old.len;
+    return if (old.len == 0) 0 else old[0];
 }
 
 fn push(gpa: Allocator, list: *ArrayList(u8)) bool {
@@ -61,7 +61,7 @@ fn condition(gpa: Allocator, list: *ArrayList(u8)) usize {
     const old = list.items;
     //@ ignore borrow "the condition is covered"
     if (push(gpa, list)) {
-        return old.len;
+        return if (old.len == 0) 0 else old[0];
     }
     return 0;
 }
@@ -71,14 +71,14 @@ fn prong(gpa: Allocator, list: *ArrayList(u8), n: u8) !usize {
     // expect: 76:5: warning: this 'ignore' hides no borrow conflict: remove it
     // expect: 78:18: error: 'list' changes while 'old' still borrows from it
     // expect: 75:17: note: borrowed here
-    // expect: 81:12: note: 'old' is used later here
+    // expect: 81:37: note: 'old' is used later here
     const old = list.items;
     //@ ignore borrow "the prongs are not covered"
     switch (n) {
         0 => try list.append(gpa, 1),
         else => {},
     }
-    return old.len;
+    return if (old.len == 0) 0 else old[0];
 }
 
 /// Spec scenario "Use after free".
@@ -104,9 +104,9 @@ fn deferred(list: *ArrayList(u8)) []const u8 {
 /// Each instance has the conflict, which counts once.
 fn generic(comptime T: type, gpa: Allocator, list: *ArrayList(T), x: T) !usize {
     const old = list.items;
-    //@ ignore borrow "only the length is used"
+    //@ ignore borrow "it has room for one more"
     try list.append(gpa, x);
-    return old.len;
+    return if (old.len == 0) 0 else old[0];
 }
 
 fn instances(gpa: Allocator, a: *ArrayList(u8), b: *ArrayList(u16)) !void {
@@ -132,19 +132,24 @@ fn unread(x: f32) f32 {
 
 /// Spec scenarios "No reason", "Empty reason" and "Unknown rule".
 fn badly(gpa: Allocator, list: *ArrayList(u8)) !usize {
-    // expect: 149:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
-    // expect: 150:9: error: 'list' changes while 'old' still borrows from it
-    // expect: 148:17: note: borrowed here
-    // expect: 160:12: note: 'old' is used later here
-    // expect: 151:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
-    // expect: 152:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
-    // expect: 153:16: error: cannot ignore 'overflow': 'borrow' is the only rule that can be ignored
-    // expect: 154:9: error: 'ignore' needs a rule and a reason, as in '//@ ignore borrow "why it is safe"'
-    // expect: 155:9: error: 'ignore' needs a rule and a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 154:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 155:9: error: 'list' changes while 'old' still borrows from it
+    // expect: 153:17: note: borrowed here
+    // expect: 165:37: note: 'old' is used later here
     // expect: 156:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
-    // expect: 157:23: error: the reason must be a Zig string, as in '//@ ignore borrow "why it is safe"'
-    // expect: 158:23: error: the reason must be a Zig string, as in '//@ ignore borrow "why it is safe"'
-    // expect: 159:29: error: 'ignore' takes nothing after the reason
+    // expect: 157:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 158:16: error: cannot ignore 'overflow': 'borrow' is the only rule that can be ignored
+    // expect: 159:9: error: 'ignore' needs a rule and a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 160:9: error: 'ignore' needs a rule and a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 161:9: error: 'ignore borrow' needs a reason, as in '//@ ignore borrow "why it is safe"'
+    // expect: 162:23: error: the reason must be a Zig string, as in '//@ ignore borrow "why it is safe"'
+    // expect: 163:23: error: the reason must be a Zig string, as in '//@ ignore borrow "why it is safe"'
+    // expect: 164:29: error: 'ignore' takes nothing after the reason
+    // expect: 21:9: note: ignored borrow conflict: add() never touches names for counts up to 200
+    // expect: 32:9: note: ignored borrow conflict: only one
+    // expect: 62:5: note: ignored borrow conflict: the condition is covered
+    // expect: 99:5: note: ignored borrow conflict: the caller only reads the length
+    // expect: 107:5: note: ignored borrow conflict: it has room for one more
     const old = list.items;
     //@ ignore borrow
     try list.append(gpa, 1);
@@ -157,15 +162,9 @@ fn badly(gpa: Allocator, list: *ArrayList(u8)) !usize {
     //@ ignore borrow "not closed
     //@ ignore borrow "bad \q escape"
     //@ ignore borrow "one" "two"
-    return old.len;
+    return if (old.len == 0) 0 else old[0];
 }
 
-// expect: 21:9: note: ignored borrow conflict: add() never touches names for counts up to 200
-// expect: 32:9: note: ignored borrow conflict: only one
-// expect: 62:5: note: ignored borrow conflict: the condition is covered
-// expect: 99:5: note: ignored borrow conflict: the caller only reads the length
-// expect: 107:5: note: ignored borrow conflict: only the length is used
-// expect: zct: 14 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 5 ignored borrow conflicts, 0 ownership gaps
 test "what the comments say holds" {
     const gpa = std.testing.allocator;
     var table: Table = .{};
@@ -174,3 +173,4 @@ test "what the comments say holds" {
     try std.testing.expectEqual(0, try table.hidden(gpa));
     try std.testing.expectEqual(0, try table.next(gpa));
 }
+// expect: zct: 14 functions checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 5 ignored borrow conflicts, 0 ownership gaps

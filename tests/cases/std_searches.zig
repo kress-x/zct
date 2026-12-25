@@ -123,7 +123,7 @@ fn oldNames(s: []const u8) usize {
 fn trimmedAfterFree(gpa: mem.Allocator) !usize {
     // expect: 129:5: error: 'buf' is freed while 'x' still borrows from it
     // expect: 128:15: note: borrowed here
-    // expect: 130:16: note: 'x' is used later here
+    // expect: 130:35: note: 'x' is used later here
     const buf = try gpa.dupe(u8, " a ");
     const x = mem.trim(u8, buf, " ");
     gpa.free(buf);

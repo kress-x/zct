@@ -56,7 +56,7 @@ fn filledTwice(buf: []u8, x: u32, y: u32) !usize {
     // expect: 58:19: error: 'buf' changes while 'a' still borrows from it
     const a = try std.fmt.bufPrint(buf, "{d}", .{x});
     const b = try std.fmt.bufPrint(buf, "{d}", .{y});
-    return a.len +| b.len;
+    return if (a.len == 0) b.len else a[0];
 }
 
 const Chunk = struct { bytes: [4]u8 = @splat(0), used: u8 = 0 };
@@ -147,7 +147,7 @@ fn withoutSource(list: *Items, visit: *const fn (*Items) void) usize {
     // expect: 149:5: error: 'list' may change while 'part' still borrows from it
     const part = list.items[0..];
     visit(list);
-    return part.len;
+    return if (part.len == 0) 0 else part[0].id;
 }
 
 /// Spec scenario "Bytes in place".
@@ -188,7 +188,7 @@ fn settled(list: *Items, sort: *const fn (*Items) void) usize {
     const part = list.items[0..];
     //@ ignore borrow "sort() moves nothing here"
     sort(list);
-    return part.len;
+    return if (part.len == 0) 0 else part[0].id;
 }
 
 // Functions that are not checked.
@@ -197,7 +197,7 @@ fn settled(list: *Items, sort: *const fn (*Items) void) usize {
 fn onlyRead(buf: []u8) usize {
     const part = buf[0..];
     const n = unread.sum(buf);
-    return part.len +| n;
+    return if (part.len == 0) n else part[0];
 }
 
 /// Spec scenario "Function that frees".
@@ -205,7 +205,7 @@ fn frees(gpa: Allocator, list: *std.ArrayList(u32)) usize {
     // expect: 207:5: error: 'list' changes while 'part' still borrows from it
     const part = list.items[0..];
     unread.release(gpa, list);
-    return part.len;
+    return if (part.len == 0) 0 else part[0];
 }
 
 /// One that writes the elements leaves a doubt.
@@ -213,7 +213,7 @@ fn writes(buf: []u8) usize {
     // expect: 215:5: error: 'buf' may change while 'part' still borrows from it
     const part = buf[0..];
     unread.zero(buf);
-    return part.len;
+    return if (part.len == 0) 0 else part[0];
 }
 
 // Owners named by a tag.
@@ -250,7 +250,7 @@ fn lastName(io: std.Io, dir: std.Io.Dir) !usize {
     var it = dir.iterate();
     var last: []const u8 = "";
     while (try it.next(io)) |entry| last = entry.name;
-    return last.len;
+    return if (last.len == 0) 0 else last[0];
 }
 
 /// Spec scenario "Memory that a callee keeps".
@@ -264,7 +264,7 @@ fn keepsName(gpa: Allocator, names: *unread.Names) !void {
 /// Spec scenario "Method of a returned value": it lives as long as the block.
 fn rowOf() usize {
     const cells = unread.makeRow().all();
-    return cells.len;
+    return if (cells.len == 0) 0 else cells[0];
 }
 
 /// Spec scenario "Pointer out of a block".
@@ -274,7 +274,7 @@ fn outOfBlock() usize {
         const row = unread.makeRow();
         break :blk row.all();
     };
-    return cells.len;
+    return if (cells.len == 0) 0 else cells[0];
 }
 
 // Values not handed over yet.

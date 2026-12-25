@@ -127,7 +127,7 @@ const Copied = struct {
 fn copiedText(c: Copied) u8 {
     // expect: 132:5: error: 'c' is deinitialized while 'text' still borrows from it
     // expect: 131:18: note: borrowed here
-    // expect: 133:9: note: 'text' is used later here
+    // expect: 134:12: note: 'text' is used later here
     const text = c.text;
     c.deinit();
     if (text.len == 0) return 0;

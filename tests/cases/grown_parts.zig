@@ -139,7 +139,7 @@ fn ofChild(arena: *std.heap.ArenaAllocator) !usize {
     // expect: 142:5: error: leak: 'buf' is not freed before this return
     // expect: 141:21: note: 'buf' is allocated here
     const buf = try arena.child_allocator.alloc(u8, 1);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 const Request = struct {

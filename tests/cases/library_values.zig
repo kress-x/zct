@@ -94,10 +94,10 @@ fn sorted(names: *Names) usize {
 fn grown(names: *Names, gpa: Allocator) !usize {
     // expect: 99:9: error: 'names' changes while 'keys' still borrows from it
     // expect: 98:18: note: borrowed here
-    // expect: 100:12: note: 'keys' is used later here
+    // expect: 100:38: note: 'keys' is used later here
     const keys = names.keys();
     try names.put(gpa, "a", {});
-    return keys.len;
+    return if (keys.len == 0) 0 else keys[0].len;
 }
 
 /// Spec scenario "What an item points at": a map that grows moves its items,
@@ -113,7 +113,7 @@ const Table = struct {
     fn lengthOf(t: *Table, id: u32) !usize {
         const name = t.names.get(id) orelse return 0;
         try t.add(id +| 1);
-        return name.len;
+        return if (name.len == 0) 0 else name[0];
     }
 
     fn itemOf(t: *Table, id: u32) !usize {

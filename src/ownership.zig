@@ -302,9 +302,10 @@ pub const Op = union(enum) {
     /// as those of a slice whose `len` shrinks.
     spoil: struct { of: Place, harm: Harm, inside: bool },
     /// The cell gets the value of `from`, which came from `origin`.
-    assign: struct { to: Cell, from: Cell, origin: ?Cell = null },
+    /// Nothing leads on from what `from` points at if it is a `leaf`.
+    assign: struct { to: Cell, from: Cell, origin: ?Cell = null, leaf: bool = false },
     /// What `from` is goes into a part of `to` that has no cell.
-    store: struct { to: Cell, from: Cell },
+    store: struct { to: Cell, from: Cell, leaf: bool = false },
     /// The resource at the cell is used up.
     take: struct { of: Cell, how: How },
     /// Code that zct cannot read may keep or free what the cell is.
@@ -943,8 +944,8 @@ const Solver = struct {
         for (all.uses, uses, 0..) |known, *to, p| to.* = .{
             .leads = known.leads,
             .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 or for (all.from) |m| {
-                // Memory that it made keeps it.
-                if (m.param == p and hasName(m.holder, "*")) break true;
+                // Memory that it made keeps it, or the result is made of it.
+                if (m.param == p and (hasName(m.holder, "*") or m.holder.len > 0 and m.path.len == 0 and m.inner.len == 0)) break true;
             } else false,
         };
         return .{ .uses = uses, .partial = true };
@@ -1954,6 +1955,16 @@ const Analysis = struct {
         };
     }
 
+    /// `lose`, for the value `value` of the argument `arg`. Who gets the
+    /// address of a field that is a struct, such as the node of a list,
+    /// finds what the field is in with `@fieldParentPtr`. Provisional name.
+    fn loseAt(a: *Analysis, arg: Arg, value: Cell) Allocator.Error!void {
+        try a.lose(value);
+        const field = arg.cell orelse return;
+        if (!arg.address or a.info(field).parent == null) return;
+        for (try a.storage(field)) |t| if (t.root == .resource and t.path.len > 0) try a.keep(t.root.resource, false);
+    }
+
     /// Reports each loan on `places` that `change` ends and that something
     /// still uses after this event, which uses them up as `how` says, or
     /// changes them. A loan on an arena ends without an error until
@@ -2261,9 +2272,9 @@ const Analysis = struct {
                 try a.invalidate(try a.targetsOf(w.place), .{ .harm = w.harm }, w.place.cell, null);
             },
             .spoil => |x| try a.invalidate(try a.targetsOf(x.of), .{ .harm = x.harm, .inside = x.inside }, x.of.cell, null),
-            .assign => |x| try a.assign(event, x.to, x.from, x.origin),
+            .assign => |x| try a.assign(event, x.to, x.from, x.origin, x.leaf),
             .store => |x| {
-                try a.acyclic(x.from, try a.content(x.to), a.info(x.to).name);
+                if (!x.leaf) try a.acyclic(x.from, try a.content(x.to), a.info(x.to).name);
                 const loans = try a.stored(event, x.from, try a.content(x.to), false);
                 var to = try a.cell(x.to);
                 to.holds = try unite(a.arena, to.holds, loans);
@@ -2589,11 +2600,11 @@ const Analysis = struct {
         }
     }
 
-    fn assign(a: *Analysis, event: *const Event, to: Cell, from: Cell, origin: ?Cell) Allocator.Error!void {
+    fn assign(a: *Analysis, event: *const Event, to: Cell, from: Cell, origin: ?Cell, leaf: bool) Allocator.Error!void {
         try a.invalidate(try a.storage(to), .{ .harm = .written }, to, null);
         try a.forget(to);
         if (a.behind(to)) {
-            try a.acyclic(from, try a.storage(to), a.info(to).name);
+            if (!leaf) try a.acyclic(from, try a.storage(to), a.info(to).name);
             const loans = try a.stored(event, from, try a.storage(to), try a.ownedField(to));
             return a.replace(to, .{ .loans = loans });
         }
@@ -2874,7 +2885,9 @@ const Analysis = struct {
     /// points at nothing else. Provisional name.
     fn ledTo(a: *Analysis, part: Cell) Allocator.Error!?u32 {
         const s = try a.cell(part);
-        if (s.own.len > 0 or s.loans.len != 1 or a.loans.items[s.loans[0]].maybe) return null;
+        if (s.own.len > 0 or s.loans.len != 1) return null;
+        const loan = a.loans.items[s.loans[0]];
+        if (loan.maybe or loan.region or loan.handled) return null;
         const targets = a.pointees(s.loans[0]);
         if (targets.len != 1 or targets[0].far or targets[0].path.len > 0 or targets[0].root != .resource) return null;
         const r = targets[0].root.resource;
@@ -2898,7 +2911,7 @@ const Analysis = struct {
         };
         const s = try a.cell(arg.cell orelse return);
         const own = try a.cell(part);
-        for (try unite(a.arena, try unite(a.arena, s.loans, s.holds), own.loans)) |l| for (a.pointees(l)) |t| {
+        for (try unite(a.arena, try unite(a.arena, s.loans, s.holds), own.loans)) |l| if (!a.loans.items[l].region and !a.loans.items[l].handled) for (a.pointees(l)) |t| {
             if (t.root != .resource or a.resources.items[t.root.resource].param != null) continue;
             if (!t.far and has(s.loans, l) and !has(own.loans, l)) continue;
             a.s.doubted = try unite(a.arena, a.s.doubted, try single(a.arena, t.root.resource));
@@ -3068,14 +3081,14 @@ const Analysis = struct {
                     // The caller may know whether it did.
                     if (s.uses[i].keeps_some and c.tells) a.loans.items[try a.loanOf(event, false)].maybe = true;
                 }
-                if (s.uses[i].lost) try a.lose(value);
+                if (s.uses[i].lost) try a.loseAt(arg, value);
                 if (s.uses[i].leads) for (try a.ownParts(value)) |part| for ((try a.cell(part)).own) |r| {
                     if (a.resources.items[r].param) |p| {
                         a.leading_params |= @as(u64, 1) << @intCast(@min(p, 63));
                     } else a.s.doubted = try unite(a.arena, a.s.doubted, try single(a.arena, r));
                 };
             } else if (a.solver.loses(c, i)) {
-                try a.lose(value);
+                try a.loseAt(arg, value);
             } else if (arg.kept != 0) for (c.args, 0..) |other, j| {
                 const known = try a.keeps.getOrPutValue(a.arena, c, &.{});
                 for (try a.ownParts(value)) |part| known.value_ptr.* = try unite(a.arena, known.value_ptr.*, (try a.cell(part)).own);
@@ -3258,8 +3271,9 @@ const Analysis = struct {
             const region = a.loan_of.get(.{ event, true, n }) orelse return out;
             return unite(a.arena, out, try single(a.arena, region));
         }
-        // What an item points at is not where the item is.
-        return unite(a.arena, out, if (m.far or arg.address and m.path.len == 0) try a.regions(loans) else loans);
+        // What a value in memory points at is not where that memory is.
+        const near = if (m.far or arg.address and m.path.len == 0) &.{} else (try a.cell(source.?)).loans;
+        return unite(a.arena, out, try unite(a.arena, near, try a.regions(loans)));
     }
 
     /// The call `c`, whose result `result` is, kept none of its arguments.
@@ -3383,7 +3397,7 @@ const Analysis = struct {
                         } else {
                             // The result has what the caller gave, and frees it
                             // if it does.
-                            if (part != v and state.flags.contains(.held) and !hasName(a.resources.items[r].path, "*") and try a.ownedField(part)) try a.handsOver(part, v, a.resources.items[r]);
+                            if (part != v and state.flags.contains(.held) and !hasName(a.resources.items[r].path, "*") and try a.releases(part)) try a.handsOver(part, v, a.resources.items[r]);
                             try a.record(&a.from, &.{.{ .root = .{ .resource = r }, .path = &.{} }}, .{}, path);
                         }
                         continue;

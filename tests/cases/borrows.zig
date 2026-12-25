@@ -210,13 +210,13 @@ fn wrongSource(a: []const u8, b: []const u8) []const u8 {
 fn callerFrees(gpa: Allocator) !usize {
     // expect: 218:5: error: 'a' is freed while 'r' still borrows from it
     // expect: 217:15: note: borrowed here
-    // expect: 219:12: note: 'r' is used later here
+    // expect: 219:35: note: 'r' is used later here
     const b = try gpa.dupe(u8, "ab");
     defer gpa.free(b);
     const a = try gpa.dupe(u8, "abc");
     const r = longest(a, b);
     gpa.free(a);
-    return r.len;
+    return if (r.len == 0) 0 else r[0];
 }
 
 fn callerFreesOther(gpa: Allocator) !usize {
@@ -225,7 +225,7 @@ fn callerFreesOther(gpa: Allocator) !usize {
     const b = try gpa.dupe(u8, "ab");
     const r = longest(a, b);
     gpa.free(b);
-    return r.len;
+    return if (r.len == 0) 0 else r[0];
 }
 
 /// A `trusted` function has nothing else to say it.
@@ -238,12 +238,12 @@ fn middle(xs: []const u8) []const u8 {
 fn trustedBorrow(gpa: Allocator) !usize {
     // expect: 245:5: error: 'a' is freed while 'r' still borrows from it
     // expect: 244:15: note: borrowed here
-    // expect: 246:12: note: 'r' is used later here
+    // expect: 246:35: note: 'r' is used later here
     // expect: 249:17: error: 'borrows' takes the name after 'ensures' and a parameter, as in '//@ ensures |r| borrows(r, p)'
     const a = try gpa.dupe(u8, "abc");
     const r = middle(a);
     gpa.free(a);
-    return r.len;
+    return if (r.len == 0) 0 else r[0];
 }
 
 //@ ensures |r| borrows(r, c)

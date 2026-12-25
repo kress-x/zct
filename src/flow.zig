@@ -149,7 +149,9 @@ const Value = struct {
 ///
 /// `vague` if it is a field of something of an unknown type, which may be a
 /// pointer. Provisional name.
-const Located = struct { place: ?Place, ty: Type, above: ?usize = null, vague: bool = false };
+/// What an expression names. `length` says that it is the `len` of the slice
+/// that is the place.
+const Located = struct { place: ?Place, ty: Type, above: ?usize = null, vague: bool = false, length: bool = false };
 
 const Named = struct {
     name: []const u8,
@@ -356,6 +358,18 @@ const Builder = struct {
         };
     }
 
+    /// Whether a `ty` points at memory that holds no pointer, such as text,
+    /// so that nothing leads on from there. Provisional name.
+    fn isLeaf(b: *Builder, ty: Type) Allocator.Error!bool {
+        return switch (ty) {
+            .slice => |s| !try b.holds(s.elem.*),
+            .pointer => |p| !try b.holds(p.child.*),
+            .optional => |o| b.isLeaf(o.child.*),
+            .error_union => |e| b.isLeaf(e.payload.*),
+            else => false,
+        };
+    }
+
     /// What declares the `deinit` of the type `ty`, or of what it wraps.
     const Deinit = struct { key: ?ownership.Key, library: bool };
 
@@ -455,7 +469,7 @@ const Builder = struct {
                 const p = x.place.?;
                 const vague = !p.deref and (x.vague or x.ty == .unknown);
                 const above: ?usize = if (x.ty == .tagged_union) 1 else if (x.above) |n| n + 1 else null;
-                if (x.ty == .slice) return .{ .place = p, .ty = ty };
+                if (x.ty == .slice) return .{ .place = p, .ty = ty, .length = ty == .int };
                 // The translation records no type for the left side of `=`.
                 if (b.t.types.get(node) == null and x.ty == .structure and !x.ty.structure.table()) {
                     for (try b.t.membersOf(x.ty)) |m| if (std.mem.eql(u8, m.name, name)) {
@@ -538,6 +552,8 @@ const Builder = struct {
     fn loaded(b: *Builder, node: Node.Index) Allocator.Error!Value {
         const x = try b.located(node);
         const p = x.place orelse return .{ .ty = x.ty };
+        // The length of a slice is no part of the memory it points at.
+        if (x.length and !p.deref and p.path.len == 0 and b.cells.items[p.cell].parent == null) return .{ .ty = x.ty };
         return b.load(b.tree.firstToken(node), p, x.ty, try b.text(node));
     }
 
@@ -567,7 +583,7 @@ const Builder = struct {
         const from = if (empty) null else x.cell;
         if (from == null) return b.emit(token, .{ .plain = cell });
         const moves = x.origin != null and try b.deinitOf(x.ty) != null;
-        try b.emit(token, .{ .assign = .{ .to = cell, .from = from.?, .origin = if (moves) x.origin else null } });
+        try b.emit(token, .{ .assign = .{ .to = cell, .from = from.?, .origin = if (moves) x.origin else null, .leaf = try b.isLeaf(x.ty) } });
     }
 
     fn value(b: *Builder, node: Node.Index) Allocator.Error!Value {
@@ -1098,8 +1114,6 @@ const Builder = struct {
         return std.mem.endsWith(u8, b.t.file.libraryFile(ty.structure.unit) orelse return false, "ArenaAllocator.zig");
     }
 
-    /// Whether what the allocator of a `ty` makes needs no `free`: it ends
-    /// with the `ty`.
     /// Notes that code which zct could not read gets the value of `node`, and
     /// may keep or free it: a variable, or one that a literal has.
     fn loseIn(b: *Builder, node: Node.Index) Allocator.Error!void {
@@ -1178,6 +1192,8 @@ const Builder = struct {
         return std.mem.endsWith(u8, name, "BufferFirstAllocator");
     }
 
+    /// Whether what the allocator of a `ty` makes needs no `free`: it ends
+    /// with the `ty`.
     fn isRegion(ty: Type) bool {
         const name = (if (ty == .pointer) ty.pointer.child.* else ty).name();
         return std.mem.endsWith(u8, name, "ArenaAllocator") or std.mem.endsWith(u8, name, "FixedBufferAllocator");
@@ -1252,7 +1268,12 @@ const Builder = struct {
         const tree = b.tree;
         const by_address = tree.nodeTag(node) == .address_of and !translate.dotLiteral(tree, tree.nodeData(node).node);
         if (by_address or receiver) {
-            const x = try b.located(if (by_address) tree.nodeData(node).node else node);
+            var x = try b.located(if (by_address) tree.nodeData(node).node else node);
+            // Zig reads the receiver of a method that takes a value.
+            if (!by_address and x.place != null and x.ty == .pointer and param != null and param.? == .structure) {
+                const ty = x.ty.pointer.child.*;
+                x = .{ .place = try b.behind(x.place.?, ty), .ty = ty };
+            }
             const p = x.place orelse return null;
             if (by_address or (x.ty != .pointer and (param == null or param.? == .pointer))) {
                 const mutable = if (param) |ty| ty != .pointer or ty.pointer.mutable else true;
@@ -1448,7 +1469,7 @@ const Builder = struct {
         const tree = b.tree;
         const full = tree.fullIf(node).?;
         const ty = b.typeOf(node);
-        const to: ?Cell = if (full.ast.else_expr != .none and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        const to: ?Cell = if (full.ast.else_expr != .none and (!b.t.types.contains(node) or try b.holds(ty))) try b.temporary(try b.text(node)) else null;
         const yes = try b.newBlock();
         const no = try b.newBlock();
         const after = try b.newBlock();
@@ -1518,7 +1539,8 @@ const Builder = struct {
         const tree = b.tree;
         const full = tree.fullSwitch(node).?;
         const ty = b.typeOf(node);
-        const to: ?Cell = if (try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+        // zct may not know the type, as where it could not read the condition.
+        const to: ?Cell = if (!b.t.types.contains(node) or try b.holds(ty)) try b.temporary(try b.text(node)) else null;
         const start = tree.firstToken(full.ast.condition);
         var of = try b.located(full.ast.condition);
         if (of.place) |p| try b.emit(start, .{ .read = p });
@@ -1788,7 +1810,9 @@ const Builder = struct {
         // declares lives as long as the program.
         const namespace = known == null and x.cell == null and tree.tokenTag(decl.ast.mut_token) == .keyword_const and
             (tree.nodeTag(init) == .field_access or tree.nodeTag(init) == .identifier);
-        const cell = if (namespace) null else try b.newCell(.{ .name = name });
+        // So does what a type declares, whose name starts with a capital.
+        const type_ = tree.tokenTag(decl.ast.mut_token) == .keyword_const and decl.ast.type_node == .none and std.ascii.isUpper(name[0]);
+        const cell = if (namespace or type_) null else try b.newCell(.{ .name = name });
         try b.give(token, cell, x);
         try b.outlive();
         try b.unwind(b.scopes.items.len - 1, .scope, tree.lastToken(init));
@@ -1847,7 +1871,7 @@ const Builder = struct {
         const p = to.place orelse return if (x.cell) |c| b.emit(token, .{ .lose = c });
         if (!p.deref and p.path.len == 0 and try b.holds(to.ty)) return b.give(token, p.cell, x);
         try b.emit(token, .{ .write = .{ .place = p } });
-        if (x.cell) |from| try b.emit(token, .{ .store = .{ .to = p.cell, .from = from } });
+        if (x.cell) |from| try b.emit(token, .{ .store = .{ .to = p.cell, .from = from, .leaf = try b.isLeaf(x.ty) } });
     }
 
     fn returned(b: *Builder, node: Node.Index) Allocator.Error!void {
@@ -1894,7 +1918,23 @@ const Builder = struct {
             if (x == .none or x == y) return y;
             return if (y == .none) x else .either;
         }
+
+        fn of(ty: Type) Outcome {
+            return switch (ty) {
+                .error_set => .failure,
+                .error_union, .unknown, .void => .either,
+                else => .value,
+            };
+        }
     };
+
+    fn elementOf(b: *Builder, node: Node.Index) ?Type {
+        return switch (b.typeOf(node)) {
+            .slice => |s| s.elem.*,
+            .array => |a| a.elem.*,
+            else => null,
+        };
+    }
 
     /// What `node` is over all its arms: `switch (x) { .a => .{ .n = 1 },
     /// .b => unreachable }` is no error. Provisional name.
@@ -1915,7 +1955,14 @@ const Builder = struct {
             .@"return", .@"break", .@"continue", .unreachable_literal => .none,
             .error_value => .failure,
             .@"try", .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => .value,
-            else => if (b.typeOf(node) == .error_set) .failure else .either,
+            // The type that the translation records for an arm is the result's.
+            .number_literal, .char_literal, .string_literal, .address_of, .bool_and, .bool_or, .bool_not => .value,
+            .add, .add_wrap, .add_sat, .sub, .sub_wrap, .sub_sat, .mul, .mul_wrap, .mul_sat, .div, .mod => .value,
+            .slice, .slice_open, .slice_sentinel => .value,
+            .array_access => if (b.elementOf(tree.nodeData(node).node_and_node[0])) |ty| Outcome.of(ty) else .either,
+            .identifier => if (b.named(tree.tokenSlice(tree.nodeMainToken(node)))) |x| Outcome.of(x.ty) else .either,
+            .field_access => if (b.typeOf(tree.nodeData(node).node_and_token[0]) == .slice) .value else Outcome.of(b.typeOf(node)),
+            else => Outcome.of(b.typeOf(node)),
         };
     }
 

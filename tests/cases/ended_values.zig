@@ -45,20 +45,20 @@ fn destroyedCleared(c: *Clears) void {
 fn readData(k: *Keeps) usize {
     // expect: 53:5: error: 'k' is deinitialized while 'data' still borrows from it
     // expect: 52:18: note: borrowed here
-    // expect: 54:12: note: 'data' is used later here
+    // expect: 54:38: note: 'data' is used later here
     // expect: 60:5: note: 'k' is deinitialized while 'label' may still borrow from it
     // expect: 59:19: note: borrowed here
-    // expect: 61:12: note: 'label' is used later here
+    // expect: 61:39: note: 'label' is used later here
     const data = k.data;
     k.deinit();
-    return data.len;
+    return if (data.len == 0) 0 else data[0];
 }
 
 /// Spec scenario "Memory that the `deinit` leaves".
 fn readLabel(k: *Keeps) usize {
     const label = k.label;
     k.deinit();
-    return label.len;
+    return if (label.len == 0) 0 else label[0];
 }
 
 /// The library's `deinit` overwrites what it ends.
@@ -107,7 +107,7 @@ test "what a deinit leaves" {
     k.* = .{ .gpa = gpa, .data = try gpa.alloc(u8, 1), .label = "x" };
     destroyed(k);
     var other: Keeps = .{ .gpa = gpa, .data = try gpa.alloc(u8, 1), .label = "x" };
-    try std.testing.expectEqual(1, readLabel(&other));
+    try std.testing.expectEqual('x', readLabel(&other));
     try std.testing.expectEqual(1, try tree(gpa));
     _ = &.{ &destroyedCleared, &readData, &capacityAfter, &treeDropped };
 }

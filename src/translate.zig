@@ -3733,7 +3733,7 @@ pub const Translation = struct {
     start: usize,
     end: usize,
     fn_token: Ast.TokenIndex = undefined,
-    return_type: Type = undefined,
+    return_type: Type = .void,
     /// The core type of the return type, which each prong of a statement
     /// returns.
     return_motive: Term = undefined,

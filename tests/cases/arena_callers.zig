@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 /// Spec scenario "Every caller has an arena".
 fn everyCaller(alloc: Allocator) !usize {
     const a = try alloc.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// It passes on what it gets.
@@ -24,7 +24,7 @@ fn oneWithout(alloc: Allocator) !usize {
     // expect: 26:19: note: 'a' is allocated here
     // expect: 137:13: note: this call passes 'alloc' a general-purpose allocator
     const a = try alloc.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// Spec scenario "Arena in name only".
@@ -36,18 +36,18 @@ fn inNameOnly(arena: Allocator) !usize {
     // expect: 49:19: note: 'a' is allocated here
     // expect: 130:13: note: zct cannot tell whether 'alloc' is an arena's allocator in this call
     const a = try arena.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 fn inName(arena: Allocator) !usize {
     const a = try arena.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// One caller has an arena, and zct cannot tell what the other has.
 fn unclear(alloc: Allocator) !usize {
     const a = try alloc.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// `reflected` calls it in code that zct cannot read, by its name.
@@ -82,14 +82,14 @@ const Fields = struct {
 /// Nothing calls it, so its name says it.
 fn uncalled(arena: Allocator) !usize {
     const a = try arena.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// Spec scenario "Call that may be of another function": `opens` may call it,
 /// and its name says that it gets an arena.
 fn openWith(arena: Allocator) !usize {
     const a = try arena.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 fn opens(gpa: Allocator, file: anytype) !usize {
@@ -101,7 +101,7 @@ fn uncalledOther(alloc: Allocator) !usize {
     // expect: 104:5: error: leak: 'a' is not freed before this return
     // expect: 103:19: note: 'a' is allocated here
     const a = try alloc.alloc(u8, 1);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 /// Only a call that passes an arena on to itself.
@@ -146,7 +146,7 @@ fn build(b: *std.Build) !void {
 
 fn ofBuild(alloc: Allocator, n: usize) !usize {
     const a = try alloc.alloc(u8, n);
-    return a.len;
+    return if (a.len == 0) 0 else a[0];
 }
 
 test "arenas behind parameters" {

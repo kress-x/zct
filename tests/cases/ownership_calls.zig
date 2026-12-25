@@ -33,13 +33,13 @@ fn callerLeaks(gpa: Allocator) !usize {
     // expect: 36:5: error: leak: 'c' is not freed before this return
     // expect: 35:19: note: 'c' is allocated here
     const c = try copy(gpa, "abc");
-    return c.len;
+    return if (c.len == 0) 0 else c[0];
 }
 
 fn callerFrees(gpa: Allocator) !usize {
     const c = try copy(gpa, "abc");
     defer gpa.free(c);
-    return c.len;
+    return if (c.len == 0) 0 else c[0];
 }
 
 /// A function that uses its parameter up on some paths only is a doubt,

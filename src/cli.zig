@@ -1108,7 +1108,7 @@ const conflict_zig =
     \\fn f(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) !usize {
     \\    const old = list.items;
     \\    try list.append(gpa, 1);
-    \\    return old.len;
+    \\    return if (old.len == 0) 0 else old[0];
     \\}
     \\
 ;
@@ -1127,7 +1127,7 @@ const freed_zig =
 
 test "a borrow conflict is an error unless '--borrows warning' makes it a warning, and a free stays an error" {
     const summary = "zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 0 ownership gaps\n";
-    const notes = "a.zig:5:17: note: borrowed here\na.zig:7:12: note: 'old' is used later here\n" ++ summary;
+    const notes = "a.zig:5:17: note: borrowed here\na.zig:7:37: note: 'old' is used later here\n" ++ summary;
     const failed = "a.zig:6:9: error: 'list' changes while 'old' still borrows from it\n" ++ notes;
     const sources: []const [2][]const u8 = &.{.{ "a.zig", conflict_zig }};
     try expectFiles(sources, .errors, &.{ "check", "a.zig" }, failed);
@@ -1154,7 +1154,7 @@ const doubt_zig =
     \\fn f(line: []u8) usize {
     \\    const part = line[0..];
     \\    @memset(line, 0);
-    \\    return part.len;
+    \\    return if (part.len == 0) 0 else part[0];
     \\}
     \\
 ;
@@ -1163,7 +1163,7 @@ test "a doubt only counts unless '--doubts' makes it a note or an error" {
     const counts = "zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 doubt";
     const gaps = ", 0 ownership gaps\n";
     const text = "'line' may change while 'part' still borrows from it\n" ++
-        "a.zig:3:18: note: borrowed here\na.zig:5:12: note: 'part' is used later here\n" ++ counts ++ gaps;
+        "a.zig:3:18: note: borrowed here\na.zig:5:38: note: 'part' is used later here\n" ++ counts ++ gaps;
     const sources: []const [2][]const u8 = &.{.{ "a.zig", doubt_zig }};
     const counted = counts ++ " (list with --doubts note)" ++ gaps;
     try expectFiles(sources, .ok, &.{ "check", "a.zig" }, counted);

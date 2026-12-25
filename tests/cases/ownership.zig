@@ -16,7 +16,7 @@ fn missing(gpa: Allocator, n: usize) !usize {
     // expect: 19:5: error: leak: 'buf' is not freed before this return
     // expect: 18:21: note: 'buf' is allocated here
     const buf = try gpa.alloc(u8, n);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 /// Spec scenario "Leak on an error path".
@@ -152,7 +152,7 @@ fn sizedLeak(gpa: Allocator) !usize {
     // expect: 155:5: error: leak: 'buf' is not freed before this return
     // expect: 154:21: note: 'buf' is allocated here
     const buf = try sized(gpa, 4);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 /// A resource that only some path uses up leaks on the others, ...
@@ -229,7 +229,7 @@ fn grown(gpa: Allocator) !usize {
     var buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     buf = try gpa.realloc(buf, 8);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 /// One that no name holds leaks too.
@@ -240,7 +240,7 @@ fn unnamed(gpa: Allocator) !usize {
 }
 
 fn both(a: []const u8, b: []const u8) usize {
-    return a.len +| b.len;
+    return if (a.len == 0) b.len else a[0];
 }
 
 fn arguments(gpa: Allocator) !usize {
@@ -262,7 +262,7 @@ fn maybe(gpa: Allocator, c: bool) !?[]u8 {
 fn useMaybe(gpa: Allocator, c: bool) !usize {
     const buf = try maybe(gpa, c) orelse return 0;
     defer gpa.free(buf);
-    return buf.len;
+    return if (buf.len == 0) 0 else buf[0];
 }
 
 fn lateOptional(gpa: Allocator, c: bool) !void {
@@ -317,7 +317,7 @@ fn useLines(gpa: Allocator) !usize {
         for (all) |line| gpa.free(line);
         gpa.free(all);
     }
-    return all.len;
+    return if (all.len == 0) 0 else all[0].len;
 }
 
 fn lostLine(gpa: Allocator, out: *ArrayList([]const u8)) !void {
