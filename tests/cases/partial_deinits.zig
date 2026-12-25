@@ -100,13 +100,13 @@ const Node = struct {
     }
 };
 
-fn node(gpa: Allocator) !usize {
+fn usesNode(gpa: Allocator) !usize {
     const made = try Node.init(gpa);
     defer made.deinit();
     return made.text.len;
 }
 
-fn nodeTwice(gpa: Allocator) !void {
+fn endsNodeTwice(gpa: Allocator) !void {
     // expect: 114:5: error: double free: 'made' is already used up
     // expect: 113:5: note: 'made' is used up by this call
     const made = try Node.init(gpa);
@@ -173,13 +173,13 @@ const Flat = struct {
 const Window = struct {
     chunks: std.ArrayList(u32),
 
-    /// zct does not know `nonsense`, so it says nothing about this function,
+    /// zct cannot read an `if (comptime ...)`, so it says nothing about this function,
     /// and cannot tell that the result owns nothing.
     fn view(w: *Window) Flat {
-        // expect: 182:13: error: unsupported construct: '@nonsense'
+        // expect: 182:13: error: unsupported construct: 'comptime'
         var flat: Flat = .empty;
         flat.chunks = w.chunks;
-        if (@nonsense()) return flat;
+        if (comptime std.debug.runtime_safety) return flat;
         return flat;
     }
 
