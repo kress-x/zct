@@ -69,7 +69,9 @@ A doubt has the text of the error it may be, and `may` in it. It does not change
 
 ### D4: Arenas from the callers (Claude's call)
 
-The summaries go from callee to caller until nothing changes. This goes the other way: each `Allocator` parameter starts as "arena", and one call with another allocator turns that off for good.
+The summaries go from callee to caller until nothing changes. This goes the other way: each `Allocator` parameter of a function that something calls starts as "arena", and one call with another allocator turns that off for good. What a call passes is one of four things: the allocator of an arena, a general-purpose one, a parameter of the caller, or something that zct cannot tell. Only the last two differ for a parameter that is named an arena: a general-purpose allocator takes it that name, and not knowing does not. The name decides what zct cannot see: `gpa` and the allocators of `std.heap` are general-purpose.
+
+A caller that zct reads in part still counts, since a call that it misses could be the one with a general allocator. zct then goes by the names in the source. If it cannot tell the type of a method's receiver, each checked function of that name counts as called.
 
 ### D5: A literal takes its parts at the end (Claude's call)
 
@@ -89,4 +91,4 @@ The summaries go from callee to caller until nothing changes. This goes the othe
 
 - The change `quiet-ownership`, the word "doubt", the option `--doubts` and its values `count`, `note` and `error`.
 - The harms `written`, `shuffled`, `unsure`, `removed` and `ended`, and the file `src/effects.zig`.
-- In the code: `Does`, `Change`, `Given`, `Place`, `Holds`, `Search`, `Walk`, `Loan.maybe`, `Loan.filled`, `Loan.iterates`, `Arg.handle` and `bindName`.
+- In the code: `Does`, `Change`, `Given`, `Place`, `Holds`, `Search`, `Walk`, `Loan.maybe`, `Loan.filled`, `Loan.iterates`, `Arg.handle`, `Origin`, `Unread`, `Regions` and `bindName`.

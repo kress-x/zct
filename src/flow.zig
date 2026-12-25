@@ -28,10 +28,23 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
     var b: Builder = .{ .arena = arena, .t = t, .tree = tree };
     _ = try b.newBlock();
     var params: std.ArrayList(?Cell) = .empty;
+    var allocators: u32 = 0;
+    var arenas: u32 = 0;
+    var general: u32 = 0;
     for (t.params) |param| {
         const cell: ?Cell = if (try b.holds(param.value.ty)) try b.newCell(.{ .name = param.name, .param = @intCast(params.items.len), .slice = param.value.ty == .slice }) else null;
         try params.append(arena, cell);
-        try b.names.append(arena, .{ .name = param.name, .cell = cell, .ty = param.value.ty });
+        const i = params.items.len - 1;
+        const allocates = i < 32 and translate.isAllocator(param.value.ty);
+        if (allocates) {
+            allocators |= @as(u32, 1) << @intCast(i);
+            switch (originNamed(param.name)) {
+                .arena => arenas |= @as(u32, 1) << @intCast(i),
+                .other => general |= @as(u32, 1) << @intCast(i),
+                else => {},
+            }
+        }
+        try b.names.append(arena, .{ .name = param.name, .cell = cell, .ty = param.value.ty, .allocator = if (allocates) .{ .param = @intCast(i) } else .none });
     }
     const body = tree.nodeData(t.node).node_and_node[1];
     try b.open(.{});
@@ -59,7 +72,21 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
         .params = params.items,
         .cells = b.cells,
         .blocks = b.blocks.items,
+        .allocators = allocators,
+        .arenas = arenas,
+        .general = general,
+        .unread = b.unread.items,
     };
+}
+
+/// Where the allocator that the source `text` names comes from, as the
+/// name says.
+fn originNamed(text: []const u8) ownership.Origin {
+    if (std.ascii.findIgnoreCase(text, "arena") != null) return .arena;
+    for ([_][]const u8{ "gpa", "smp_allocator", "page_allocator", "c_allocator", "testing.allocator" }) |general| {
+        if (std.ascii.findIgnoreCase(text, general) != null) return .other;
+    }
+    return .none;
 }
 
 /// What an optional or an error union of type `ty` wraps.
@@ -91,7 +118,13 @@ const Value = struct {
 /// of.
 const Located = struct { place: ?Place, ty: Type, above: ?usize = null };
 
-const Named = struct { name: []const u8, cell: ?Cell, ty: Type };
+const Named = struct {
+    name: []const u8,
+    cell: ?Cell,
+    ty: Type,
+    /// Where it comes from, if it is an allocator that nothing changes.
+    allocator: ownership.Origin = .none,
+};
 
 const Scope = struct {
     cells: std.ArrayList(Cell) = .empty,
@@ -122,6 +155,7 @@ const Builder = struct {
     /// The temporaries whose address code took.
     addressed: std.AutoHashMapUnmanaged(Cell, void) = .empty,
     names: std.ArrayList(Named) = .empty,
+    unread: std.ArrayList(ownership.Unread) = .empty,
 
     fn newBlock(b: *Builder) Allocator.Error!u32 {
         try b.blocks.append(b.arena, .{});
@@ -723,6 +757,7 @@ const Builder = struct {
         const full = tree.fullCall(&buffer, node).?;
         const called = b.t.made.get(node) orelse {
             for (full.ast.params) |param| _ = try b.value(param);
+            try b.skipped(node, full);
             return plain(b.typeOf(node));
         };
         const fn_expr = full.ast.fn_expr;
@@ -741,6 +776,7 @@ const Builder = struct {
         var kinds: std.ArrayList(Type) = .empty;
         var source: std.ArrayList(Cell) = .empty;
         var arena = false;
+        var from: u32 = 0;
         for (nodes, 0..) |arg, i| {
             // A type, also when a local names it.
             if (!called.values[i]) continue;
@@ -748,7 +784,12 @@ const Builder = struct {
                 var known = a.arg;
                 known.container = if (try b.deinitOf(payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty))) |d| d.library else false;
                 if (translate.isAllocator(a.ty)) {
-                    if (std.ascii.findIgnoreCase(try b.text(arg), "arena") != null) arena = true;
+                    known.allocator = b.allocatorOf(arg);
+                    switch (known.allocator) {
+                        .arena => arena = true,
+                        .param => |p| from |= @as(u32, 1) << @intCast(p),
+                        else => {},
+                    }
                     if (known.value) |c| try source.append(b.arena, c);
                 }
                 try args.append(b.arena, known);
@@ -803,7 +844,7 @@ const Builder = struct {
                 break :inside_of false;
             },
             .idle = source.items.len == 0 and !arena and ((try b.deinitOf(ret) orelse Deinit{ .key = null, .library = false }).library or !changes),
-            .source = .{ .cells = source.items, .arena = arena },
+            .source = .{ .cells = source.items, .arena = arena, .params = from },
             .grows = deinit != null and !deinit.?.library,
             .text = name,
             .at = tree.tokenStart(token),
@@ -894,6 +935,51 @@ const Builder = struct {
 
     /// Whether what the allocator of a `ty` makes needs no `free`: it ends
     /// with the `ty`.
+    /// Notes the call `node`, which zct could not read.
+    fn skipped(b: *Builder, node: Node.Index, full: Ast.full.Call) Allocator.Error!void {
+        const file = b.t.file;
+        const callee = file.calleeOf(file.unitAt(file.index).containers, node);
+        const args = try b.arena.alloc(ownership.Origin, full.ast.params.len);
+        for (full.ast.params, args) |param, *arg| arg.* = b.allocatorOf(param);
+        try b.unread.append(b.arena, .{
+            .callee = if (callee) |c| .{ .unit = c.unit, .node = @backingInt(c.decl) } else null,
+            .name = b.tree.tokenSlice(b.tree.lastToken(full.ast.fn_expr)),
+            .args = args,
+            .at = b.tree.tokenStart(b.tree.firstToken(node)),
+        });
+    }
+
+    /// Where the allocator `node` comes from.
+    fn allocatorOf(b: *Builder, node: Node.Index) ownership.Origin {
+        const tree = b.tree;
+        const by_name = originNamed(translate.nodeText(tree, node));
+        switch (tree.nodeTag(node)) {
+            .grouped_expression => return b.allocatorOf(tree.nodeData(node).node_and_token[0]),
+            .identifier => {
+                const x = b.named(tree.tokenSlice(tree.nodeMainToken(node))) orelse return by_name;
+                return if (x.allocator == .none) by_name else x.allocator;
+            },
+            // A build frees all that it made at once.
+            .field_access => {
+                const of, const field = tree.nodeData(node).node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field), "allocator")) return by_name;
+                const ty = b.typeOf(of);
+                const inner = if (ty == .pointer) ty.pointer.child.* else ty;
+                const of_build = switch (inner) {
+                    .structure => |c| c.node == .root and std.mem.eql(u8, b.t.file.libraryFile(c.unit) orelse "", "Build.zig"),
+                    .unknown => |u| std.mem.eql(u8, u.name, "std.Build"),
+                    else => false,
+                };
+                return if (of_build) .arena else by_name;
+            },
+            .call_one, .call_one_comma => {
+                const called = b.t.made.get(node) orelse return by_name;
+                return if (called.receiver != null and isRegion(called.receiver.?)) .arena else by_name;
+            },
+            else => return by_name,
+        }
+    }
+
     fn isRegion(ty: Type) bool {
         const name = (if (ty == .pointer) ty.pointer.child.* else ty).name();
         return std.mem.endsWith(u8, name, "ArenaAllocator") or std.mem.endsWith(u8, name, "FixedBufferAllocator");
@@ -1002,7 +1088,11 @@ const Builder = struct {
         const allocator = try b.value(nodes[0]);
         const source: ownership.Source = .{
             .cells = if (allocator.cell) |c| try b.arena.dupe(Cell, &.{c}) else &.{},
-            .arena = std.ascii.findIgnoreCase(try b.text(nodes[0]), "arena") != null,
+            .arena = b.allocatorOf(nodes[0]) == .arena,
+            .params = switch (b.allocatorOf(nodes[0])) {
+                .param => |p| @as(u32, 1) << @intCast(p),
+                else => 0,
+            },
         };
         switch (does) {
             .memory, .item => {
@@ -1415,7 +1505,12 @@ const Builder = struct {
         b.names.shrinkRetainingCapacity(names);
         if (cell) |c| try b.scopes.items[b.scopes.items.len - 1].cells.append(b.arena, c);
         const ty = if (decl.ast.type_node.unwrap()) |type_node| try b.t.readType(type_node) orelse known orelse x.ty else x.ty;
-        try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty });
+        const fixed = tree.tokenTag(decl.ast.mut_token) == .keyword_const and translate.isAllocator(ty);
+        const allocator: ownership.Origin = if (!fixed) .none else switch (b.allocatorOf(init)) {
+            .none => originNamed(name),
+            else => |known_| known_,
+        };
+        try b.names.append(b.arena, .{ .name = name, .cell = cell, .ty = ty, .allocator = allocator });
     }
 
     fn assigned(b: *Builder, lhs: Node.Index, rhs: Node.Index) Allocator.Error!void {

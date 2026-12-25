@@ -28,6 +28,14 @@ Over the six projects, leaks go from 457 (`24b2b8c`) to 397, and moves of what i
 - `iter.deinit()` on a value whose type zct cannot read now means no leak. That removes 35 leaks in ghostty's `src/cli/` and `src/benchmark/`, and each of the 17 files has a `defer iter.deinit()`. Taken as a full `deinit` it gave 8 false errors, since zct cannot tell which part ends, and 3 false double frees where the value is a pointer.
 - Leaks that stay are right ones as well: ghostty `src/config/Config.zig:5499` leaks `conds` if the `dupe` in the same literal fails, unless the allocator is an arena.
 
+### Arenas from the callers (task 3.1)
+
+Leaks go from 397 to 293: http 5 to 3, zigimg 17 to 16, ghostty 316 to 215, the others as they were. No error is new. I read the callers of the 46 functions that lost an error: 19 use the allocator of a `std.Build`, and the other 27 get an arena's in every call outside of tests. The borrow conflicts stay 44, and the doubts 149.
+
+- The first version silenced more than it should. zct made no flow for a function that it cannot read in full, so the calls in one did not count, and a function whose only general-purpose allocator came from there looked like one that gets arenas only. The spec's scenario "One caller without" showed it, since zct cannot read `std.heap.smp_allocator` either. Such functions now have a flow for this search alone. That brought back 16 leaks and one borrow conflict, and showed that 6 more leaks are none, since such a function passes an arena.
+- To take each function of a method's name as called, where zct does not know the receiver, costs no false leak in the six projects.
+- `RepeatablePath.parseCLI` in ghostty's `path.zig` is called by reflection, so nothing seems to call it. The first version took its allocator for a general one, and that took `arena_alloc` of `Path.parse` its name. Four false leaks, gone since zct tells "general" from "cannot tell".
+
 ## Bugs it found
 
 - ghostty `pkg/android-ndk/build.zig:172`: `latest_.name` keeps `file.name` of a directory iterator, whose buffer the next `iterator.next()` fills again, and line 186 uses it. Judged by reading, not by a test. Not reported to ghostty.

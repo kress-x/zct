@@ -13,10 +13,10 @@
 
 ## 3. Arenas, literals and handles
 
-- [ ] 3.1 Find arenas through the callers (design D4); verify with a case for each scenario
+- [x] 3.1 Find arenas through the callers (design D4); verify with a case for each scenario
 - [x] 3.2 Hand over the parts of a literal or block at its end (design D5); verify with a case for each scenario
 - [x] 3.3 Let copied handles borrow nothing; verify with a case for the scenario
-- [ ] 3.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 3.4 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 4. Integration
 

@@ -101,7 +101,7 @@ Such a function keeps an argument in what another one leads to only if its sourc
 - **THEN** zct counts a doubt at the `destroy`
 
 ### Requirement: Arenas behind parameters
-An `Allocator` parameter SHALL count as an arena if checked code calls the function and each call that zct sees passes the allocator of an arena, directly or through such a parameter. The allocator of a `std.Build` SHALL count as an arena. A parameter whose name contains `arena` SHALL count as one only if no call that zct sees passes another allocator.
+An `Allocator` parameter SHALL count as an arena if checked code calls the function and each call that zct sees passes the allocator of an arena, directly or through such a parameter. The allocator of a `std.Build` SHALL count as an arena. A parameter whose name contains `arena` SHALL count as one only if no call that zct sees passes a general-purpose allocator.
 
 #### Scenario: Every caller has an arena
 - **WHEN** a checked function `list(alloc)` never frees what it allocates, and its only caller passes `arena.allocator()`
@@ -114,6 +114,13 @@ An `Allocator` parameter SHALL count as an arena if checked code calls the funct
 #### Scenario: Arena in name only
 - **WHEN** a parameter is called `arena`, and a checked caller passes a general-purpose allocator
 - **THEN** zct reports a leak of what the function does not free
+
+### Requirement: Calls zct cannot read
+A call in a checked function that zct cannot read in full SHALL count when zct looks for arenas. An argument whose source zct cannot tell SHALL count as no arena's allocator.
+
+#### Scenario: Caller that zct cannot read
+- **WHEN** a checked function that uses a construct zct does not support passes `list` a general-purpose allocator after it
+- **THEN** zct reports the leak in `list`
 
 ### Requirement: Values not handed over yet
 A value that a field of a literal or the result of a block names SHALL stay the function's until the whole literal or block has its value.

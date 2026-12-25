@@ -1593,7 +1593,7 @@ const File = struct {
     /// file, `alias.f(...)` through an `@import` of a unit zct has, and
     /// `Type.f(...)` of a container the file declares, which `Type` names
     /// or, as `const Self = @This();`, holds. `containers` are the file's.
-    fn calleeOf(f: File, containers: []const ContainerDecl, node: Node.Index) ?struct { unit: u32, decl: Node.Index } {
+    pub fn calleeOf(f: File, containers: []const ContainerDecl, node: Node.Index) ?struct { unit: u32, decl: Node.Index } {
         const tree = f.tree;
         var buffer: [1]Node.Index = undefined;
         const fn_expr = tree.fullCall(&buffer, node).?.ast.fn_expr;
@@ -1759,7 +1759,11 @@ const File = struct {
             error.Split => unreachable,
             error.Unsupported => supported = false,
         };
-        if (kind == .code and supported and !t.partial and f.output.found == null) try f.output.flows.append(f.arena, try flow.build(f.arena, &t));
+        if (kind == .code and f.output.found == null) {
+            var made = try flow.build(f.arena, &t);
+            made.partial = !supported or t.partial;
+            try f.output.flows.append(f.arena, made);
+        }
         if (kind != .spec or f.output.messages.items.len > messages) return;
         const token = f.tree.fullFnProto(&buffer, node).?.ast.fn_token;
         const name = f.functions[index].name;

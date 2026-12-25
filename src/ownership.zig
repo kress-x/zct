@@ -119,7 +119,23 @@ pub const Exit = enum {
 
 /// The allocators that a new resource may come from: cells, and whether
 /// one of them is an arena by its name.
-pub const Source = struct { cells: []const Cell = &.{}, arena: bool = false };
+pub const Source = struct {
+    cells: []const Cell = &.{},
+    arena: bool = false,
+    /// The parameters that are among them, one bit each. Whether one is an
+    /// arena, the callers say.
+    params: u32 = 0,
+};
+
+/// Where an allocator comes from, as the source says. Provisional name.
+pub const Origin = union(enum) {
+    /// zct cannot tell, or it is no allocator.
+    none,
+    arena,
+    /// A general-purpose one.
+    other,
+    param: u32,
+};
 
 /// What a change does to a pointer or slice that leads to what changes, from
 /// least to most (ownership spec, "What ends a borrow"; design D1 of
@@ -155,6 +171,7 @@ pub const Arg = struct {
     /// its result may point at.
     changes: []const Memory = &.{},
     gives: []const Memory = &.{},
+    allocator: Origin = .none,
     /// Whether it is a handle, such as an allocator: what gets it borrows
     /// what the handle does, and not the handle.
     handle: bool = false,
@@ -281,6 +298,27 @@ pub const Flow = struct {
     borrows: []const Borrows = &.{},
     /// Whether the result is a pointer or a slice, or may be one.
     points: bool = false,
+    /// The allocators among its parameters, and those named an arena, one
+    /// bit each.
+    allocators: u32 = 0,
+    arenas: u32 = 0,
+    /// Those named a general-purpose one.
+    general: u32 = 0,
+    unread: []const Unread = &.{},
+    /// Whether zct could not read all of the function. It then says nothing
+    /// about it, and only knows some of the functions that it calls.
+    partial: bool = false,
+};
+
+/// A call that zct could not read, in code after a construct that it does
+/// not know, say. All that it knows is what the source names. Provisional
+/// name.
+pub const Unread = struct {
+    /// Null if that takes the type of what comes before the name.
+    callee: ?Key,
+    name: []const u8,
+    args: []const Origin,
+    at: usize,
 };
 
 /// A line `ensures |r| borrows(r, p)` for the parameter `param`, at `at`.
@@ -451,7 +489,7 @@ pub const Rest = struct { conflicts: u32 = 0, notes: []const Message = &.{}, dou
 /// those of the whole run, with borrow conflicts at the level `borrows`
 /// and doubts at `doubts`.
 /// `files` has the file of each unit. `gpa` backs what the analysis needs.
-pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const File, borrows: Level, doubts: Doubts) Allocator.Error!Rest {
+pub fn solve(gpa: Allocator, arena: Allocator, all: []const Flow, files: []const File, borrows: Level, doubts: Doubts) Allocator.Error!Rest {
     const outer = timing.enter(.ownership);
     defer timing.leave(outer);
     var states = std.heap.ArenaAllocator.init(gpa);
@@ -459,6 +497,10 @@ pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const Fil
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var solver: Solver = .{ .scratch = &scratch, .arena = arena, .state_arena = states.allocator(), .files = files };
+    try solver.findArenas(all);
+    var whole: std.ArrayList(Flow) = .empty;
+    for (all) |flow| if (!flow.partial) try whole.append(solver.state_arena, flow);
+    const flows = whole.items;
     for (flows, 0..) |flow, i| {
         const entry = try solver.by_key.getOrPutValue(solver.state_arena, flow.key, .empty);
         try entry.value_ptr.append(solver.state_arena, @intCast(i));
@@ -628,6 +670,114 @@ const Solver = struct {
     /// The flows of each function: several for a generic one.
     by_key: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
     summaries: std.ArrayList(Summary) = .empty,
+    /// Which parameters of each function are arenas.
+    regions: std.AutoHashMapUnmanaged(Key, Regions) = .empty,
+    /// The functions with an allocator among their parameters, by name.
+    named: std.StringHashMapUnmanaged(std.ArrayList(Key)) = .empty,
+
+    /// Of the allocators among a function's parameters, one bit each.
+    const Regions = struct {
+        allocators: u32,
+        params: u32,
+        /// Those that each call so far passes the allocator of an arena.
+        all: u32 = 0,
+        /// Those that some call passes one.
+        some: u32 = 0,
+        /// Those that some call passes a general-purpose one.
+        other: u32 = 0,
+        /// Those that are named an arena.
+        named: u32,
+        /// The first call that passes no arena, or that may not.
+        not: [32]?struct { unit: u32, at: usize } = @splat(null),
+
+        /// Those that count as arenas.
+        fn arenas(r: Regions) u32 {
+            return r.all | r.named & ~r.other;
+        }
+    };
+
+    /// Finds the parameters that only get arenas (ownership spec, "Arenas
+    /// behind parameters"): each one that a call passes something starts as
+    /// one, and each call that passes something else turns that off, until
+    /// none does.
+    fn findArenas(s: *Solver, flows: []const Flow) Allocator.Error!void {
+        for (flows) |flow| {
+            if (flow.allocators == 0) continue;
+            const again = s.regions.contains(flow.key);
+            const known = try s.regions.getOrPutValue(s.state_arena, flow.key, .{ .allocators = 0, .named = 0, .params = @intCast(flow.params.len) });
+            known.value_ptr.allocators |= flow.allocators;
+            known.value_ptr.named |= flow.arenas;
+            const same = try s.named.getOrPutValue(s.state_arena, flow.name, .empty);
+            if (!again) try same.value_ptr.append(s.state_arena, flow.key);
+        }
+        for (flows) |flow| {
+            for (flow.blocks) |block| for (block.events.items) |event| {
+                if (event.op == .call) if (s.regions.getPtr(event.op.call.callee orelse continue)) |to| {
+                    to.all = to.allocators;
+                };
+            };
+            for (flow.unread) |call| if (s.regions.getPtr(call.callee orelse continue)) |to| {
+                to.all = to.allocators;
+            };
+        }
+        // Of a function that nothing calls, the name says it.
+        for (flows) |flow| if (s.regions.getPtr(flow.key)) |known| {
+            known.other |= flow.general & ~known.all;
+        };
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (flows) |flow| {
+                for (flow.blocks) |block| for (block.events.items) |event| {
+                    if (event.op != .call) continue;
+                    const call = event.op.call;
+                    const to = s.regions.getPtr(call.callee orelse continue) orelse continue;
+                    for (call.args[0..@min(call.args.len, 32)], 0..) |arg, i| {
+                        if (s.passes(flow, to, i, arg.allocator, event.at)) changed = true;
+                    }
+                };
+                for (flow.unread) |call| {
+                    // Any function of its name may be the callee.
+                    const callees = if (call.callee) |key| &.{key} else (s.named.get(call.name) orelse continue).items;
+                    for (callees) |key| {
+                        const to = s.regions.getPtr(key) orelse continue;
+                        // The receiver comes first, and is no argument.
+                        if (call.args.len > to.params) continue;
+                        const first = to.params - call.args.len;
+                        for (call.args, first..) |arg, i| {
+                            if (i < 32 and s.passes(flow, to, i, arg, call.at)) changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes that a call at `at` in `flow` passes an allocator from `origin`
+    /// as the argument `i` of the function that `to` is about. Returns
+    /// whether that says something new.
+    fn passes(s: *Solver, flow: Flow, to: *Regions, i: usize, origin: Origin, at: usize) bool {
+        const bit = @as(u32, 1) << @intCast(i);
+        if (to.allocators & bit == 0) return false;
+        const old = to.*;
+        const arena, const other = switch (origin) {
+            .none => .{ false, false },
+            .arena => .{ true, false },
+            .other => .{ false, true },
+            .param => |p| of: {
+                const from = s.regions.get(flow.key).?;
+                break :of .{ from.arenas() >> @intCast(p) & 1 != 0, from.other >> @intCast(p) & 1 != 0 };
+            },
+        };
+        if (arena) {
+            to.some |= bit;
+            return false;
+        }
+        to.all &= ~bit;
+        if (other) to.other |= bit;
+        if (to.not[i] == null or to.other != old.other) to.not[i] = .{ .unit = flow.key.unit, .at = at };
+        return to.all != old.all or to.other != old.other;
+    }
 
     /// What the function `key` does, over all its instances, or null if it
     /// has no flow.
@@ -782,6 +932,8 @@ const Resource = struct {
     param: ?u32 = null,
     path: Path = &.{},
     cell: Cell = 0,
+    /// The parameters among the allocators that made it, one bit each.
+    source: u32 = 0,
 };
 
 /// What a loan is on: the storage of a variable, what a cell that is no
@@ -1857,14 +2009,25 @@ const Analysis = struct {
     fn madeBy(a: *Analysis, event: *const Event, kind: Kind, source: Source, text: []const u8) Allocator.Error!CellState {
         const loans = try a.arenasOf(source);
         if (loans.len > 0) return .{ .loans = loans };
-        if (source.arena) {
+        if (a.fromArena(source)) {
             // An arena of the caller's.
             const loan = try a.loanOf(event, true);
             for (source.cells) |c| for (try a.content(c)) |t| try a.addTarget(loan, t);
             a.borrowing = true;
             return .{ .loans = try single(a.arena, loan) };
         }
-        return .{ .own = try a.newResource(event, 0, kind, text, .live) };
+        const own = try a.newResource(event, 0, kind, text, .live);
+        a.resources.items[own[0]].source = source.params;
+        a.resources.items[own[0] + 1].source = source.params;
+        return .{ .own = own };
+    }
+
+    /// Whether one of the allocators in `source` is an arena, by its name or
+    /// by what the callers pass.
+    fn fromArena(a: *Analysis, source: Source) bool {
+        if (source.arena) return true;
+        const known = a.solver.regions.get(a.flow.key) orelse return false;
+        return source.params & known.arenas() != 0;
     }
 
     /// The loans on arenas of the allocators in `source`.
@@ -1888,8 +2051,10 @@ const Analysis = struct {
                 const known = a.resources.items[r];
                 // One `errdefer` covers every way to fail.
                 const again = a.messages != null and exit == .failure and (try a.failed.getOrPut(a.arena, r)).found_existing;
-                if (!again and try a.report("leak: '{s}' is not {s} {s}", .{ known.name, known.kind.done(), exit.text() }))
+                if (!again and try a.report("leak: '{s}' is not {s} {s}", .{ known.name, known.kind.done(), exit.text() })) {
                     try a.note(known.at, "'{s}' is {s} here", .{ known.name, if (known.kind == .value) "made" else "allocated" });
+                    try a.noArena(known.source);
+                }
                 // One report for each path is enough, and for a value and
                 // the fields it owns.
                 try a.setResource(r, .{ .flags = .initOne(.lent) });
@@ -1899,6 +2064,22 @@ const Analysis = struct {
                     for ((try a.cell(field)).own) |q| try a.setResource(q, .{ .flags = .initOne(.lent) });
                 }
             }
+        }
+    }
+
+    /// Says which call passes no arena, if others do or the name says so.
+    fn noArena(a: *Analysis, params: u32) Allocator.Error!void {
+        const known = a.solver.regions.get(a.flow.key) orelse return;
+        for (a.flow.params[0..@min(a.flow.params.len, 32)], 0..) |param, i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            if (params & (known.some | known.named) & bit == 0) continue;
+            const call_ = known.not[i] orelse continue;
+            const name = a.info(param orelse continue).name;
+            if (known.other & bit != 0)
+                try a.note(call_.at, "this call passes '{s}' a general-purpose allocator", .{name})
+            else
+                try a.note(call_.at, "zct cannot tell whether '{s}' is an arena's allocator in this call", .{name});
+            a.messages.?.items[a.messages.?.items.len - 1].unit = call_.unit;
         }
     }
 
@@ -2103,7 +2284,7 @@ const Analysis = struct {
     fn call(a: *Analysis, event: *const Event, c: *const Call) Allocator.Error!void {
         const callee = if (c.callee) |key| a.solver.summaryOf(key) else null;
         const arenas = try a.arenasOf(c.source);
-        const arena_only = c.source.arena or arenas.len > 0;
+        const arena_only = a.fromArena(c.source) or arenas.len > 0;
         for (c.args, 0..) |arg, i| {
             const use_: Use = if (callee) |s| s.uses[i] else .{};
             // The value that a `deinit` ends.
