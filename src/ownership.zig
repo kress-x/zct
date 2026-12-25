@@ -3454,7 +3454,11 @@ const Analysis = struct {
                     const state = a.resource(r);
                     const gone: ResourceState = .{ .flags = .initOne(.gone), .spent = .{ .at = a.at, .how = .returned } };
                     if (a.resources.items[r].param != null) {
-                        if (by_value and part == v and a.resources.items[r].path.len == 0) {
+                        if (by_value and part == v and a.resources.items[r].path.len == 0 and state.flags.eql(.initOne(.held))) {
+                            // `return self;`: a copy, and what it is a copy of
+                            // stays as good.
+                            try a.handsOver(part, v, a.resources.items[r]);
+                        } else if (by_value and part == v and a.resources.items[r].path.len == 0) {
                             try a.gives(part, v, false, false);
                             try a.setResource(r, gone);
                         } else if (state.flags.contains(.out)) {
