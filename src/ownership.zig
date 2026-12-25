@@ -396,6 +396,9 @@ const Use = struct {
     kept: []const Memory = &.{},
     /// Whether it keeps it on some paths only. Provisional name.
     keeps_some: bool = false,
+    /// Whether something else of the caller's points at it afterwards, and so
+    /// may own it. Provisional name.
+    leads: bool = false,
     /// The memory that it may change.
     changes: []const Memory = &.{},
     /// The parts that the result now owns instead, as after
@@ -493,7 +496,7 @@ const Summary = struct {
         if (a.owned.len != b.owned.len or !sameMemories(a.from, b.from)) return false;
         for (a.owned, b.owned) |x, y| if (x.idle != y.idle or x.maybe != y.maybe or (x.was == null) != (y.was == null) or !samePath(x.path, y.path)) return false;
         for (a.uses, b.uses) |x, y| {
-            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.grown, y.grown) or x.arena != y.arena or x.lost != y.lost or x.keeps_some != y.keeps_some or !samePaths(x.some, y.some) or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
+            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.grown, y.grown) or x.arena != y.arena or x.lost != y.lost or x.keeps_some != y.keeps_some or x.leads != y.leads or !samePaths(x.some, y.some) or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
         }
         return true;
     }
@@ -930,7 +933,7 @@ const Solver = struct {
         // The part that zct could not read may free what the other keeps, or
         // give back something else.
         const uses = try s.state_arena.alloc(Use, all.uses.len);
-        for (all.uses, uses, 0..) |known, *to, p| to.* = .{ .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 or for (all.from) |m| {
+        for (all.uses, uses, 0..) |known, *to, p| to.* = .{ .leads = known.leads, .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 or for (all.from) |m| {
             // Memory that it made keeps it.
             if (m.param == p and hasName(m.holder, "*")) break true;
         } else false };
@@ -1229,6 +1232,9 @@ const Analysis = struct {
     /// The parameters that something may keep or free that zct cannot read,
     /// one bit each.
     lost_params: u64 = 0,
+    /// The parameters that lead to memory which something else of the caller's
+    /// points at afterwards, one bit each. Provisional name.
+    leading_params: u64 = 0,
     /// The arena that ended, for the notes.
     died_name: []const u8 = "",
     owned: std.ArrayList(Owned) = .empty,
@@ -2313,17 +2319,16 @@ const Analysis = struct {
         }
     }
 
-    /// Whether the cell `c` is in what a library container's method said is
-    /// one of the items, so that zct cannot tell which. Provisional name.
+    /// Whether the cell `c` is or leads to what a library container's method
+    /// said is one of the items, so that zct cannot tell which. Provisional name.
     fn itemOf(a: *Analysis, c: Cell) Allocator.Error!bool {
         var at = c;
-        while (a.behind(at)) {
-            at = a.info(at).parent.?;
+        while (true) {
             const s = try a.cell(at);
-            if (s.own.len > 0) continue;
-            for (s.loans) |l| if (a.loans.items[l].item) return true;
+            if (s.own.len == 0) for (s.loans) |l| if (a.loans.items[l].item) return true;
+            if (!a.behind(at)) return false;
+            at = a.info(at).parent.?;
         }
-        return false;
     }
 
     /// Those of `loans` that are on an arena.
@@ -2628,6 +2633,7 @@ const Analysis = struct {
         for (try a.ownParts(from)) |part| {
             const s = try a.cell(part);
             loans = try unite(a.arena, try unite(a.arena, loans, s.loans), s.holds);
+            for (try unite(a.arena, s.loans, s.holds)) |l| if (!a.loans.items[l].region) for (a.pointees(l)) |t| try a.leads(t, into);
             for (s.own) |r| {
                 try a.keep(r, owned);
                 if (owned) continue;
@@ -2639,6 +2645,18 @@ const Analysis = struct {
             }
         }
         return loans;
+    }
+
+    /// Memory `into` of the caller's gets a value that points at `t`: if that
+    /// is the caller's too, the value may own it from now on.
+    fn leads(a: *Analysis, t: Target, into: []const Target) Allocator.Error!void {
+        if (t.root != .resource) return;
+        const p = a.resources.items[t.root.resource].param orelse return;
+        for (into) |to| {
+            if (to.root != .resource) continue;
+            const other = a.resources.items[to.root.resource].param orelse continue;
+            if (other != p) a.leading_params |= @as(u64, 1) << @intCast(@min(p, 63));
+        }
     }
 
     /// Reports the store of `from` in the memory `into`, if what `from`
@@ -3001,6 +3019,11 @@ const Analysis = struct {
                     if (s.uses[i].keeps_some and c.tells) a.loans.items[try a.loanOf(event, false)].maybe = true;
                 }
                 if (s.uses[i].lost) try a.lose(value);
+                if (s.uses[i].leads) for (try a.ownParts(value)) |part| for ((try a.cell(part)).own) |r| {
+                    if (a.resources.items[r].param) |p| {
+                        a.leading_params |= @as(u64, 1) << @intCast(@min(p, 63));
+                    } else a.s.doubted = try unite(a.arena, a.s.doubted, try single(a.arena, r));
+                };
             } else if (a.solver.loses(c, i)) {
                 try a.lose(value);
             } else if (arg.kept != 0) for (c.args, 0..) |other, j| {
@@ -3163,6 +3186,10 @@ const Analysis = struct {
         };
         const source = if (m.path.len == 0) arg.value else try a.argumentPart(arg, m.path);
         const loans = try a.leading(source orelse return out);
+        // What an iterator gives is one of the items.
+        for (loans) |l| if (a.loans.items[l].iterates != .no) {
+            a.loans.items[loan].item = true;
+        };
         if (m.maybe) {
             // What the argument borrows from, this only may.
             for (loans) |l| if (a.loans.items[l].region) {
@@ -3482,7 +3509,7 @@ const Analysis = struct {
             const keeps_some = kept.items.len > 0 and for (a.resources.items, 0..) |known, i| {
                 if (known.param != null and known.param.? == p and known.path.len == 0 and i < a.ok.items.len and a.ok.items[i].contains(.held) and a.ok.items[i].contains(.lent)) break true;
             } else false;
-            to.* = .{ .keeps_some = keeps_some, .arena = arena_, .lost = a.lost_params >> @intCast(@min(p, 63)) & 1 != 0, .ok = x.items, .err = y.items, .some = z.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items, .grown = grown.items };
+            to.* = .{ .keeps_some = keeps_some, .leads = a.leading_params >> @intCast(@min(p, 63)) & 1 != 0, .arena = arena_, .lost = a.lost_params >> @intCast(@min(p, 63)) & 1 != 0, .ok = x.items, .err = y.items, .some = z.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items, .grown = grown.items };
         }
         std.mem.sort(Owned, a.owned.items, {}, Owned.less);
         return .{ .uses = uses, .owned = a.owned.items, .from = a.from.items };

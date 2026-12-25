@@ -81,6 +81,8 @@ fn dropMade(gpa: Allocator) !void {
 
 /// The variant that holds one is still lost where its prong forgets it.
 fn forgets(gpa: Allocator) !void {
+    // expect: 91:1: error: possible leak: '.{ .heap = try gpa.alloc(u8, 4) }.heap' is not freed before it goes out of scope
+    // expect: 86:39: note: '.{ .heap = try gpa.alloc(u8, 4) }.heap' is allocated here
     const data: Data = .{ .heap = try gpa.alloc(u8, 4) };
     switch (data) {
         .heap => {},

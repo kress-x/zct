@@ -1551,7 +1551,13 @@ const Builder = struct {
             // The code says nothing about another variant, so what it owns
             // is not known. A `deinit` would say it.
             if (case.payload_token == null and of.ty == .tagged_union and try b.deinitOf(of.ty) == null) {
-                if (b.exact(of.place)) |c| try b.emit(tree.firstToken(case_node), .{ .absent = c });
+                const owns = for (try b.t.membersOf(of.ty)) |m| {
+                    const named_ = for (case.ast.values) |item| {
+                        if (tree.nodeTag(item) == .enum_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(item)), m.name)) break true;
+                    } else false;
+                    if (named_ and try b.holds(m.ty.*)) break true;
+                } else false;
+                if (b.exact(of.place)) |c| try b.emit(tree.firstToken(case_node), if (owns) .{ .doubt = c } else .{ .absent = c });
             }
             if (of.place) |p| if (case.payload_token != null and case.ast.values.len == 1 and tree.nodeTag(case.ast.values[0]) == .enum_literal and of.ty == .tagged_union) {
                 const name = tree.tokenSlice(tree.nodeMainToken(case.ast.values[0]));
