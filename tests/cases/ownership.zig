@@ -132,8 +132,8 @@ fn after(gpa: Allocator) !u8 {
 
 /// Spec scenario "Copy then deinit both".
 fn copyBoth(gpa: Allocator) !void {
-    // expect: 141:5: error: use after move: 'list' is already moved
-    // expect: 139:9: note: 'list' is moved into 'b' here
+    // expect: 141:5: error: double free: 'list' is already deinitialized
+    // expect: 140:5: note: 'list' is deinitialized here
     var list: ArrayList(u32) = .empty;
     try list.append(gpa, 1);
     var b = list;

@@ -108,15 +108,14 @@ fn maybeDropped(gpa: Allocator, drop: bool) !u32 {
 /// ... or after a loop that may call it. The file's own function `deinit`
 /// is another function, and changes nothing.
 fn droppedInLoop(gpa: Allocator, given: ArrayList(u32), n: u32) !u32 {
-    // expect: 110:4: error: 'droppedInLoop' uses up 'given' on some paths only, so its caller cannot know who owns it
-    // expect: 124:29: error: double free: 'list' is already deinitialized
-    // expect: 124:29: note: 'list' is deinitialized here
-    // expect: 126:12: error: use after free: 'list.items' is already deinitialized
-    // expect: 124:29: note: 'list' is deinitialized here
-    // expect: 126:22: error: cannot prove 0 < list.items.len (index out of bounds)
-    // expect: 126:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
-    // expect: 126:22: note: the facts allow list.items.len = 0
-    // expect: 126:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
+    // expect: 123:29: error: double free: 'list' is already deinitialized
+    // expect: 123:29: note: 'list' is deinitialized here
+    // expect: 125:12: error: use after free: 'list.items' is already deinitialized
+    // expect: 123:29: note: 'list' is deinitialized here
+    // expect: 125:22: error: cannot prove 0 < list.items.len (index out of bounds)
+    // expect: 125:22: note: known facts: list.items.len >= 0, list.items.len <= 18446744073709551615
+    // expect: 125:22: note: the facts allow list.items.len = 0
+    // expect: 125:22: note: to fix: test 'if (0 < list.items.len)' first, assert it at the start of the function, or state a loop invariant
     var list = given;
     if (list.items.len == 0) return 0;
     var i: u32 = 0;
@@ -169,7 +168,7 @@ fn inBranch(gpa: Allocator, c: bool) void {
 
 /// An `ArrayList` has no literal: its fields are not all in the table.
 fn literal() usize {
-    // expect: 173:33: error: unsupported construct: 'std.ArrayList(u8)' literal
+    // expect: 172:33: error: unsupported construct: 'std.ArrayList(u8)' literal
     const list: ArrayList(u8) = .{ .items = &.{}, .capacity = 0, .pointer_stability = .{} };
     return list.items.len;
 }
@@ -192,9 +191,6 @@ fn undeclared(gpa: Allocator) !void {
     try list.ensureTotalCapacityPrecise(gpa, 4);
     list.deinit(gpa);
 }
-// expect: 192:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 192:9: note: 'list.ensureTotalCapacityPrecise' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: zct: 19 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 ownership gap
 
 test "each function runs on values that do not trap" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -222,3 +218,6 @@ test "each function runs on values that do not trap" {
     _ = fileMethod(.{ .x = 1 });
     try undeclared(gpa);
 }
+// expect: 191:9: note: 'list.ensureTotalCapacityPrecise' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 191:9: note: 'list.ensureTotalCapacityPrecise' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 19 functions checked, 0 laws proven, 0 trusted, 1 unchecked call, 0 calls from unchecked code, 1 doubt (list with --doubts note), 1 ownership gap

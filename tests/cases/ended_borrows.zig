@@ -229,9 +229,10 @@ fn byTag(gpa: Allocator, buffer: *Buffer) void {
     }
 }
 
-/// Spec scenario "Other condition".
+/// Spec scenario "Other condition": what the caller knows about `done` is
+/// not known here, so this is a doubt too.
 fn byOther(gpa: Allocator, buf: []u8, done: bool) void {
-    // expect: 233:4: error: 'byOther' uses up 'buf' on some paths only, so its caller cannot know who owns it
+    // expect: 234:4: error: 'byOther' uses up 'buf' on some paths only, so its caller may not know who owns it
     if (done) gpa.free(buf);
 }
 
@@ -245,7 +246,7 @@ fn readsStruct(data: []const u8) !unread.Row {
 
 /// The names that a directory's iterator gives lie in its buffer.
 fn lastName(io: std.Io, dir: std.Io.Dir) !usize {
-    // expect: 251:16: error: 'it' changes while 'last' still borrows from it
+    // expect: 252:16: error: 'it' changes while 'last' still borrows from it
     var it = dir.iterate();
     var last: []const u8 = "";
     while (try it.next(io)) |entry| last = entry.name;
@@ -268,7 +269,7 @@ fn rowOf() usize {
 
 /// Spec scenario "Pointer out of a block".
 fn outOfBlock() usize {
-    // expect: 274:9: error: 'row' ends while 'blk: { const row = unread.makeRow(); break :blk row.all(); }' still points into it
+    // expect: 275:9: error: 'row' ends while 'blk: { const row = unread.makeRow(); break :blk row.all(); }' still points into it
     const cells = blk: {
         const row = unread.makeRow();
         break :blk row.all();
@@ -300,7 +301,7 @@ fn laterFails(gpa: Allocator, source: *Reader) !Whole {
 
 /// A field that nothing frees if a later one fails.
 fn laterLeaks(gpa: Allocator) !struct { a: []u8, b: []u8 } {
-    // expect: 304:47: error: leak: '.{ .a = try gpa.alloc(u8, 4), .b = try gpa.alloc(u8, 4) }.a' is not freed if this fails
+    // expect: 305:47: error: leak: '.{ .a = try gpa.alloc(u8, 4), .b = try gpa.alloc(u8, 4) }.a' is not freed if this fails
     return .{ .a = try gpa.alloc(u8, 4), .b = try gpa.alloc(u8, 4) };
 }
 
@@ -320,7 +321,7 @@ fn ofBlock(gpa: Allocator, some: bool) !usize {
 
 /// Its type has no name, so `deinit` says that it frees each part.
 fn pair(gpa: Allocator) !usize {
-    // expect: 330:11: error: 'both' may change through 'both.a' while 'both.a.buf.len' still borrows from it
+    // expect: 331:11: error: 'both' may change through 'both.a' while 'both.a.buf.len' still borrows from it
     var both = blk: {
         var a: Part = try .init(gpa);
         errdefer a.deinit(gpa);

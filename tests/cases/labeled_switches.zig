@@ -112,8 +112,7 @@ fn leakInRound(gpa: Allocator, x: u8) !void {
 }
 
 fn freedInTwoRounds(gpa: Allocator, x: u8) !void {
-    // expect: 123:17: error: double free: 'm' is already freed
-    // expect: 125:1: error: leak: 'm' is not freed before it goes out of scope
+    // expect: 122:17: error: double free: 'm' is already freed
     const m = try gpa.alloc(u8, 3);
     again: switch (x) {
         0 => {
@@ -133,7 +132,7 @@ fn freedInLastRound(gpa: Allocator, x: u8) !void {
 }
 
 fn leakAfterBreak(gpa: Allocator, x: u8) !void {
-    // expect: 143:1: error: leak: 'm' is not freed before it goes out of scope
+    // expect: 142:1: error: leak: 'm' is not freed before it goes out of scope
     const m = try gpa.alloc(u8, 3);
     again: switch (x) {
         0 => break :again,

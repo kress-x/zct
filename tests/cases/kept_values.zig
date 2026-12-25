@@ -66,9 +66,8 @@ const Pool = struct {
         p.len += 1;
     }
 
-    /// It neither frees nor keeps it on the last path.
+    /// It neither frees nor keeps it on one path, which is a doubt.
     fn releaseSome(p: *Pool, buf: []u8) void {
-        // expect: 70:8: error: 'releaseSome' uses up 'buf' on some paths only, so its caller cannot know who owns it
         if (p.len == p.free.len) return;
         p.gpa.free(buf);
     }
@@ -96,8 +95,8 @@ fn first(gpa: Allocator) !usize {
 }
 
 fn firstDropped(gpa: Allocator) !usize {
-    // expect: 104:5: error: leak: 'text' is not freed before this return
-    // expect: 103:22: note: 'text' is allocated here
+    // expect: 103:5: error: leak: 'text' is not freed before this return
+    // expect: 102:22: note: 'text' is allocated here
     var buf: [8]u8 = undefined;
     var state: std.heap.BufferFirstAllocator = .init(&buf, gpa);
     const text = try state.allocator().dupe(u8, "x");
@@ -121,15 +120,15 @@ test "kept and shared values" {
 // expect: 50:37: note: '.initCompleteInput' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 51:11: note: 'scanner.deinit' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 54:12: note: 'std.json.parseFromTokenSourceLeaky' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 80:18: note: 'io.async' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 81:5: note: 'future.await' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 94:22: note: 'state.allocator' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 79:18: note: 'io.async' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 80:5: note: 'future.await' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 93:22: note: 'state.allocator' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 20:44: note: '.init' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 24:18: note: 's.all.iterator' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 25:16: note: 'it.next' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 50:37: note: '.initCompleteInput' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 54:12: note: 'std.json.parseFromTokenSourceLeaky' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 80:18: note: 'io.async' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 81:5: note: 'future.await' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 93:48: note: '.init' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 94:22: note: 'state.allocator' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 79:18: note: 'io.async' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 80:5: note: 'future.await' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 92:48: note: '.init' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 93:22: note: 'state.allocator' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

@@ -42,9 +42,9 @@ fn callerFrees(gpa: Allocator) !usize {
     return c.len;
 }
 
-/// A function that uses its parameter up on some paths only is wrong ...
+/// A function that uses its parameter up on some paths only is a doubt,
+/// which is only counted here ...
 fn some(gpa: Allocator, buf: []u8, c: bool) void {
-    // expect: 46:4: error: 'some' uses up 'buf' on some paths only, so its caller cannot know who owns it
     if (c) gpa.free(buf);
 }
 
@@ -165,8 +165,9 @@ fn builtAndLost(gpa: Allocator) !usize {
 }
 
 fn neverEnded(gpa: Allocator) !void {
-    // expect: 172:1: error: leak: 'b' is not deinitialized before it goes out of scope
-    // expect: 170:22: note: 'b' is made here
+    // expect: 173:1: error: leak: 'b' is not deinitialized before it goes out of scope
+    // expect: 171:22: note: 'b' is made here
+    // expect: 178:1: note: 'free' is trusted: zct does not check its body
     var b: Builder = .{ .gpa = gpa };
     try b.set("abc");
 }
@@ -183,9 +184,6 @@ fn trustedFree(gpa: Allocator) !void {
     free(gpa, buf);
     gpa.free(buf);
 }
-// expect: 177:1: note: 'free' is trusted: zct does not check its body
-// expect: 183:5: note: 'free' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: zct: 26 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 ownership gap
 
 test "ownership around calls" {
     const gpa = std.testing.allocator;
@@ -213,3 +211,5 @@ test "ownership around calls" {
     try neverEnded(arena);
     _ = &.{ &calleeFrees, &afterRecursion, &afterFailure, &trustedFree };
 }
+// expect: 184:5: note: 'free' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: zct: 26 functions checked, 0 laws proven, 1 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 doubt (list with --doubts note), 1 ownership gap, laws digest 2be89f0e
