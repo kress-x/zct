@@ -88,3 +88,23 @@ fn endedAfterStore(gpa: std.mem.Allocator, out: *Document) void {
     out.* = .{ .arena = arena.state, .text = "" };
     arena.deinit();
 }
+
+/// Spec scenario "Promoted arena that grows": what it made is lost where the
+/// state never gets back.
+//@ check
+fn promotedFrom(keeper: *Keeper, gpa: std.mem.Allocator) !void {
+    // expect: 98:9: error: leak: 'arena' is not deinitialized if this fails
+    var arena = keeper.arena.promote(gpa);
+    _ = try arena.allocator().alloc(u8, 3);
+    keeper.arena = arena.state;
+}
+
+/// A state of its own may be where the arena starts.
+//@ check
+fn fromNothing(gpa: std.mem.Allocator) !Document {
+    // expect: 108:18: error: leak: 'arena' is not deinitialized if this fails
+    const state: ArenaAllocator.State = .{};
+    var arena = state.promote(gpa);
+    const text = try arena.allocator().dupe(u8, "text");
+    return .{ .arena = arena.state, .text = text };
+}

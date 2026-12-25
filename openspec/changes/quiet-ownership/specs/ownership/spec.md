@@ -402,6 +402,10 @@ What a callee puts into its result, or into memory that the result leads to, SHA
 - **WHEN** checked code passes `arena.state` to a function that promotes and deinitializes it
 - **THEN** zct reports no leak, and a use after free if code deinitializes the arena too
 
+#### Scenario: Promoted arena that grows
+- **WHEN** checked code runs `var arena = keeper.arena.promote(gpa);`, allocates from it, and may fail before `keeper.arena = arena.state;`
+- **THEN** zct reports that the arena is not deinitialized if this fails
+
 #### Scenario: Prong that forgets its value
 - **WHEN** a checked function looks at a union in one `switch`, and frees its payload in the next
 - **THEN** zct reports nothing

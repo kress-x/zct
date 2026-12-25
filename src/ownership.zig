@@ -3176,7 +3176,8 @@ const Analysis = struct {
         var result: CellState = .{};
         var idle = c.idle;
         for (c.args) |arg| if (arg.becomes) {
-            idle = true;
+            // What an arena allocates is nothing that this sees.
+            idle = !c.empty;
             if (arg.value) |x| for ((try a.cell(x)).own) |r| {
                 if (a.resource(r).flags.contains(.live)) idle = false;
                 try a.keep(r, false);

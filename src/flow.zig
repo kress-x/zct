@@ -906,10 +906,11 @@ const Builder = struct {
         if (allocates) if (try b.allocation(node, method, nodes, ret, name)) |result| return result;
 
         // Who has the state of an arena can make it one again.
-        if (called.receiver) |ty| if (std.mem.eql(u8, method, "promote") and b.isArenaState(pointee(ty))) {
-            const x = try b.value(nodes[0]);
+        const promotes = if (called.receiver) |ty| std.mem.eql(u8, method, "promote") and b.isArenaState(pointee(ty)) else false;
+        // What the function does to that arena, it does to its parameter.
+        if (promotes and tree.nodeTag(nodes[0]) == .identifier) if (b.named(tree.tokenSlice(tree.nodeMainToken(nodes[0])))) |of| if (of.cell) |c| if (b.cells.items[c].param != null) {
             for (nodes[1..]) |arg| _ = try b.value(arg);
-            return .{ .cell = x.cell, .ty = ret };
+            return .{ .cell = c, .ty = ret };
         };
 
         // Zig takes the addresses once it has evaluated the arguments.
@@ -979,6 +980,7 @@ const Builder = struct {
         if (std.mem.startsWith(u8, method, "fromOwnedSlice") and list.len > 0) if (try b.deinitOf(ret)) |of| if (of.library) {
             list[list.len - 1].becomes = true;
         };
+        if (promotes and list.len > 0) list[0].becomes = true;
         const inside = deinit != null and deinit.?.library and !owned and !ends and called.borrows.len == 0 and list.len > 0 and b.pointsInside(called.function);
         const to: ?Cell = if (ret == .error_union or try b.holds(ret)) try b.temporary(name) else null;
         if (called.receiver != null and translate.isAllocator(ret) and list.len > 0 and isRegion(called.receiver.?)) {
@@ -991,7 +993,7 @@ const Builder = struct {
         const c = try b.arena.create(ownership.Call);
         const key: ?ownership.Key = if (called.function) |f| .{ .unit = f.unit, .node = @backingInt(f.decl) } else null;
         c.* = .{
-            .gap = if (!ends and try b.gap(called, list, kinds.items, ret)) .{ .name = try b.text(fn_expr), .key = key } else null,
+            .gap = if (!ends and !promotes and try b.gap(called, list, kinds.items, ret)) .{ .name = try b.text(fn_expr), .key = key } else null,
             .callee = if (called.checked) .{ .unit = called.function.?.unit, .node = @backingInt(called.function.?.decl) } else null,
             .args = list,
             .borrows = try b.arena.dupe(u32, called.borrows),
@@ -1014,7 +1016,7 @@ const Builder = struct {
             else
                 .no,
             .idle = source.items.len == 0 and !arena and (library or !changes),
-            .empty = library and ret != .error_union and nodes.len == 1 and list.len == 1 and list[0].allocator != .none,
+            .empty = promotes or library and called.receiver == null and ret != .error_union and nodes.len == 1 and list.len == 1 and list[0].allocator != .none,
             .source = .{ .cells = source.items, .arena = arena, .params = from, .fields = fields.items },
             .grows = deinit != null and !deinit.?.library,
             .text = name,
