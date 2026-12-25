@@ -2,14 +2,14 @@
 
 ## 1. What ends a borrow
 
-- [ ] 1.1 Give each change a harm, and report a conflict only for what design D1 says; verify with a case for each scenario of "What ends a borrow" and with `evidence/stale.zig.txt`
-- [ ] 1.2 Count doubts and add `--doubts` (design D3); verify with tests for each scenario of "Doubts", of the CLI and of the summary line
-- [ ] 1.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 1.1 Give each change a harm, and report a conflict only for what design D1 says; verify with a case for each scenario of "What ends a borrow" and with `evidence/stale.zig.txt`
+- [x] 1.2 Count doubts and add `--doubts` (design D3); verify with tests for each scenario of "Doubts", of the CLI and of the summary line
+- [x] 1.3 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 2. Functions that are not checked
 
-- [ ] 2.1 Work out their harms from their source (design D2), and measure the cost on the six projects; verify with a case for each scenario, and stop to show Chris if it is over 1.5 times the instructions
-- [ ] 2.2 Verify that `mise run ci` passes and `zig build bench` stays within its budget
+- [x] 2.1 Work out their harms from their source (design D2), and measure the cost on the six projects; verify with a case for each scenario, and stop to show Chris if it is over 1.5 times the instructions
+- [x] 2.2 Verify that `mise run ci` passes and `zig build bench` stays within its budget
 
 ## 3. Arenas, literals and handles
 

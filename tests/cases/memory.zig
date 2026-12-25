@@ -367,12 +367,9 @@ fn keptThenSet(b: *Box) void {
 
 /// A callee that returns `&x` lets it escape too.
 fn returned() void {
-    // expect: 379:5: error: 'x' changes while 'q' still borrows from it
-    // expect: 377:15: note: borrowed here
-    // expect: 380:12: note: 'q' is used later here
-    // expect: 380:5: error: cannot prove q.* == before (assert)
-    // expect: 380:5: note: known facts: q.* (earlier) >= 0, q.* (earlier) <= 4294967295
-    // expect: 380:5: note: the facts allow q.* = 1, q.* (earlier) = 0
+    // expect: 377:5: error: cannot prove q.* == before (assert)
+    // expect: 377:5: note: known facts: q.* (earlier) >= 0, q.* (earlier) <= 4294967295
+    // expect: 377:5: note: the facts allow q.* = 1, q.* (earlier) = 0
     var x: u32 = 0;
     const q = id(&x);
     const before = q.*;
@@ -382,11 +379,11 @@ fn returned() void {
 
 /// A loop that writes through the pointer kept may change `x`.
 fn escapedLoop(b: *Box, n: usize) void {
-    // expect: 394:5: error: cannot prove x == 0 (assert)
-    // expect: 394:5: note: known facts: x >= 0, x <= 4294967295
-    // expect: 394:5: note: the facts allow x = 1
-    // expect: 395:1: error: 'x' ends while 'b' still points into it
-    // expect: 391:5: note: borrowed here
+    // expect: 391:5: error: cannot prove x == 0 (assert)
+    // expect: 391:5: note: known facts: x >= 0, x <= 4294967295
+    // expect: 391:5: note: the facts allow x = 1
+    // expect: 392:1: error: 'x' ends while 'b' still points into it
+    // expect: 388:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     x = 0;
@@ -396,11 +393,11 @@ fn escapedLoop(b: *Box, n: usize) void {
 
 /// A loop that assigns `x` may change what the pointer kept points at.
 fn keptReadLoop(b: *Box, n: usize) void {
-    // expect: 408:5: error: cannot prove b.p.* == before (assert)
-    // expect: 408:5: note: known facts: b.*.p (earlier).* (earlier) >= 0, b.*.p (earlier).* (earlier) <= 4294967295
-    // expect: 408:5: note: the facts allow b.*.p.* = 1, b.*.p (earlier).* (earlier) = 0
-    // expect: 409:1: error: 'x' ends while 'b' still points into it
-    // expect: 405:5: note: borrowed here
+    // expect: 405:5: error: cannot prove b.p.* == before (assert)
+    // expect: 405:5: note: known facts: b.*.p (earlier).* (earlier) >= 0, b.*.p (earlier).* (earlier) <= 4294967295
+    // expect: 405:5: note: the facts allow b.*.p.* = 1, b.*.p (earlier).* (earlier) = 0
+    // expect: 406:1: error: 'x' ends while 'b' still points into it
+    // expect: 402:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     const before = b.p.*;
@@ -410,11 +407,11 @@ fn keptReadLoop(b: *Box, n: usize) void {
 
 /// A pointer kept in one pass of a loop may be written in the next.
 fn escapedInLoop(b: *Box, n: usize) void {
-    // expect: 422:9: error: cannot prove x == 0 (assert)
-    // expect: 422:9: note: known facts: x >= 0, x <= 4294967295
-    // expect: 422:9: note: the facts allow x = 1
-    // expect: 425:1: error: 'x' ends while 'b' still points into it
-    // expect: 423:9: note: borrowed here
+    // expect: 419:9: error: cannot prove x == 0 (assert)
+    // expect: 419:9: note: known facts: x >= 0, x <= 4294967295
+    // expect: 419:9: note: the facts allow x = 1
+    // expect: 422:1: error: 'x' ends while 'b' still points into it
+    // expect: 420:9: note: borrowed here
     var x: u32 = 0;
     for (0..n) |_| {
         x = 0;
@@ -426,11 +423,11 @@ fn escapedInLoop(b: *Box, n: usize) void {
 
 /// An arm of a join that writes through the pointer kept may change `x`.
 fn escapedJoin(b: *Box, c: bool) void {
-    // expect: 438:5: error: cannot prove x == 0 (assert)
-    // expect: 438:5: note: known facts: x >= 0, x <= 4294967295
-    // expect: 438:5: note: the facts allow x = 1
-    // expect: 439:1: error: 'x' ends while 'b' still points into it
-    // expect: 435:5: note: borrowed here
+    // expect: 435:5: error: cannot prove x == 0 (assert)
+    // expect: 435:5: note: known facts: x >= 0, x <= 4294967295
+    // expect: 435:5: note: the facts allow x = 1
+    // expect: 436:1: error: 'x' ends while 'b' still points into it
+    // expect: 432:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     x = 0;
@@ -440,11 +437,11 @@ fn escapedJoin(b: *Box, c: bool) void {
 
 /// So does the other arm of `orelse`, of `catch`, or of `and`.
 fn escapedOrelse(b: *Box, m: ?u8) void {
-    // expect: 452:5: error: cannot prove x == 0 (assert)
-    // expect: 452:5: note: known facts: x >= 0, x <= 4294967295
-    // expect: 452:5: note: the facts allow x = 1
-    // expect: 453:1: error: 'x' ends while 'b' still points into it
-    // expect: 449:5: note: borrowed here
+    // expect: 449:5: error: cannot prove x == 0 (assert)
+    // expect: 449:5: note: known facts: x >= 0, x <= 4294967295
+    // expect: 449:5: note: the facts allow x = 1
+    // expect: 450:1: error: 'x' ends while 'b' still points into it
+    // expect: 446:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     x = 0;
@@ -453,11 +450,11 @@ fn escapedOrelse(b: *Box, m: ?u8) void {
 }
 
 fn escapedCatch(b: *Box, c: bool) void {
-    // expect: 465:5: error: cannot prove x == 0 (assert)
-    // expect: 465:5: note: known facts: x >= 0, x <= 4294967295
-    // expect: 465:5: note: the facts allow x = 1
-    // expect: 466:1: error: 'x' ends while 'b' still points into it
-    // expect: 462:5: note: borrowed here
+    // expect: 462:5: error: cannot prove x == 0 (assert)
+    // expect: 462:5: note: known facts: x >= 0, x <= 4294967295
+    // expect: 462:5: note: the facts allow x = 1
+    // expect: 463:1: error: 'x' ends while 'b' still points into it
+    // expect: 459:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     x = 0;
@@ -466,11 +463,11 @@ fn escapedCatch(b: *Box, c: bool) void {
 }
 
 fn escapedAnd(b: *Box, c: bool) void {
-    // expect: 478:5: error: cannot prove x == 0 (assert)
-    // expect: 478:5: note: known facts: x >= 0, x <= 4294967295
-    // expect: 478:5: note: the facts allow x = 1
-    // expect: 479:1: error: 'x' ends while 'b' still points into it
-    // expect: 475:5: note: borrowed here
+    // expect: 475:5: error: cannot prove x == 0 (assert)
+    // expect: 475:5: note: known facts: x >= 0, x <= 4294967295
+    // expect: 475:5: note: the facts allow x = 1
+    // expect: 476:1: error: 'x' ends while 'b' still points into it
+    // expect: 472:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     x = 0;
@@ -480,8 +477,8 @@ fn escapedAnd(b: *Box, c: bool) void {
 
 /// A write of another type leaves an escaped local alone.
 fn escapedOtherType(b: *Box, xs: []u8) void {
-    // expect: 491:1: error: 'x' ends while 'b' still points into it
-    // expect: 487:5: note: borrowed here
+    // expect: 488:1: error: 'x' ends while 'b' still points into it
+    // expect: 484:5: note: borrowed here
     if (xs.len == 0) return;
     var x: u32 = 0;
     keep(b, &x);
@@ -492,8 +489,8 @@ fn escapedOtherType(b: *Box, xs: []u8) void {
 
 /// And an assignment to one leaves memory of another type alone.
 fn escapedAssignOther(b: *Box, xs: []const u8) void {
-    // expect: 503:1: error: 'x' ends while 'b' still points into it
-    // expect: 499:5: note: borrowed here
+    // expect: 500:1: error: 'x' ends while 'b' still points into it
+    // expect: 496:5: note: borrowed here
     if (xs.len == 0) return;
     var x: u32 = 0;
     keep(b, &x);
@@ -510,8 +507,8 @@ fn keepConst(b: *ConstBox, p: *const u32) void {
 
 /// A `const` local never changes, whatever pointers to it are kept.
 fn constKept(b: *ConstBox, c: *Box) void {
-    // expect: 519:1: error: 'x' ends while 'b' still points into it
-    // expect: 516:5: note: borrowed here
+    // expect: 516:1: error: 'x' ends while 'b' still points into it
+    // expect: 513:5: note: borrowed here
     const x: u32 = 3;
     keepConst(b, &x);
     poke(c);
@@ -520,8 +517,8 @@ fn constKept(b: *ConstBox, c: *Box) void {
 
 /// Nor does a loop that passes `&x` of a `const`.
 fn constKeptLoop(b: *ConstBox, n: usize) void {
-    // expect: 528:1: error: 'x' ends while 'b' still points into it
-    // expect: 526:20: note: borrowed here
+    // expect: 525:1: error: 'x' ends while 'b' still points into it
+    // expect: 523:20: note: borrowed here
     const x: u32 = 3;
     for (0..n) |_| keepConst(b, &x);
     assert(x == 3);
@@ -530,8 +527,8 @@ fn constKeptLoop(b: *ConstBox, n: usize) void {
 /// A call given `&x` for a `*const` pointer changes neither `x` nor what
 /// the pointer kept points at.
 fn keptThenRead(b: *Box) void {
-    // expect: 540:1: error: 'x' ends while 'b' still points into it
-    // expect: 536:5: note: borrowed here
+    // expect: 537:1: error: 'x' ends while 'b' still points into it
+    // expect: 533:5: note: borrowed here
     var x: u32 = 0;
     keep(b, &x);
     const before = b.p.*;
@@ -560,13 +557,13 @@ fn clearOpt(b: *OptBox) void {
 
 /// What a test showed about an escaped local is lost when it is.
 fn escapedNarrowed(b: *OptBox) u32 {
-    // expect: 572:20: error: 'x' ends while 'b' still points into it
-    // expect: 571:5: note: borrowed here
-    // expect: 574:5: error: 'x' ends while 'b' still points into it
-    // expect: 571:5: note: borrowed here
-    // expect: 574:13: error: cannot prove x != null (null unwrap)
-    // expect: 574:13: note: known facts: x.? >= 0, x.? <= 4294967295
-    // expect: 574:13: note: to fix: test 'if (x != null)' first, or use 'orelse'
+    // expect: 569:20: error: 'x' ends while 'b' still points into it
+    // expect: 568:5: note: borrowed here
+    // expect: 571:5: error: 'x' ends while 'b' still points into it
+    // expect: 568:5: note: borrowed here
+    // expect: 571:13: error: cannot prove x != null (null unwrap)
+    // expect: 571:13: note: known facts: x.? >= 0, x.? <= 4294967295
+    // expect: 571:13: note: to fix: test 'if (x != null)' first, or use 'orelse'
     var x: ?u32 = 5;
     keepOpt(b, &x);
     if (x == null) return 0;
@@ -589,13 +586,13 @@ fn clearLabel(b: *LabeledBox) void {
 
 /// So is what a test showed about a field of one.
 fn escapedFieldNarrowed(b: *LabeledBox) u32 {
-    // expect: 601:26: error: 'x' ends while 'b' still points into it
-    // expect: 600:5: note: borrowed here
-    // expect: 603:5: error: 'x' ends while 'b' still points into it
-    // expect: 600:5: note: borrowed here
-    // expect: 603:19: error: cannot prove x.label != null (null unwrap)
-    // expect: 603:19: note: known facts: x.label.? >= 0, x.label.? <= 4294967295
-    // expect: 603:19: note: to fix: test 'if (x.label != null)' first, or use 'orelse'
+    // expect: 598:26: error: 'x' ends while 'b' still points into it
+    // expect: 597:5: note: borrowed here
+    // expect: 600:5: error: 'x' ends while 'b' still points into it
+    // expect: 597:5: note: borrowed here
+    // expect: 600:19: error: cannot prove x.label != null (null unwrap)
+    // expect: 600:19: note: known facts: x.label.? >= 0, x.label.? <= 4294967295
+    // expect: 600:19: note: to fix: test 'if (x.label != null)' first, or use 'orelse'
     var x: Labeled = .{ .label = 5 };
     keepLabeled(b, &x);
     if (x.label == null) return 0;
@@ -610,9 +607,9 @@ fn zeroFirst(xs: []u8) u8 {
 
 /// An arm of a join that writes forgets memory too.
 fn joinWrites(xs: []u8, ys: []u8, c: bool) void {
-    // expect: 619:5: error: cannot prove xs[0] == before (assert)
-    // expect: 619:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 619:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 616:5: error: cannot prove xs[0] == before (assert)
+    // expect: 616:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 616:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     _ = if (c) zeroFirst(ys) else 0;
@@ -621,9 +618,9 @@ fn joinWrites(xs: []u8, ys: []u8, c: bool) void {
 
 /// So does the other arm of `orelse`, of `catch`, or of `and`.
 fn orelseWrites(xs: []u8, ys: []u8, m: ?u8) void {
-    // expect: 630:5: error: cannot prove xs[0] == before (assert)
-    // expect: 630:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 630:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 627:5: error: cannot prove xs[0] == before (assert)
+    // expect: 627:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 627:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     _ = m orelse zeroFirst(ys);
@@ -636,9 +633,9 @@ fn mayFail(c: bool) error{No}!u8 {
 }
 
 fn catchWrites(xs: []u8, ys: []u8, c: bool) void {
-    // expect: 645:5: error: cannot prove xs[0] == before (assert)
-    // expect: 645:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 645:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 642:5: error: cannot prove xs[0] == before (assert)
+    // expect: 642:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 642:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     _ = mayFail(c) catch zeroFirst(ys);
@@ -646,9 +643,9 @@ fn catchWrites(xs: []u8, ys: []u8, c: bool) void {
 }
 
 fn andWrites(xs: []u8, ys: []u8, c: bool) void {
-    // expect: 655:5: error: cannot prove xs[0] == before (assert)
-    // expect: 655:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 655:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 652:5: error: cannot prove xs[0] == before (assert)
+    // expect: 652:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 652:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     _ = c and zeroFirst(ys) == 0;
@@ -657,9 +654,9 @@ fn andWrites(xs: []u8, ys: []u8, c: bool) void {
 
 /// `@memcpy` writes what its destination points at.
 fn copyForgets(dst: []u8, src: []const u8, xs: []u8) void {
-    // expect: 666:5: error: cannot prove xs[0] == before (assert)
-    // expect: 666:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 666:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 663:5: error: cannot prove xs[0] == before (assert)
+    // expect: 663:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 663:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0 or dst.len != src.len) return;
     const before = xs[0];
     @memcpy(dst, src);
@@ -667,9 +664,9 @@ fn copyForgets(dst: []u8, src: []const u8, xs: []u8) void {
 }
 
 fn loopCopies(dst: []u8, src: []const u8, xs: []u8, n: usize) void {
-    // expect: 676:5: error: cannot prove xs[0] == before (assert)
-    // expect: 676:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 676:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 673:5: error: cannot prove xs[0] == before (assert)
+    // expect: 673:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 673:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0 or dst.len != src.len) return;
     const before = xs[0];
     for (0..n) |_| @memcpy(dst, src);
@@ -678,10 +675,10 @@ fn loopCopies(dst: []u8, src: []const u8, xs: []u8, n: usize) void {
 
 /// An element plus one can pass its type's maximum.
 fn bump(xs: []u8, i: usize) void {
-    // expect: 686:11: error: cannot prove xs[i] + 1 <= 255 (u8 overflow)
-    // expect: 686:11: note: known facts: xs[i] >= 0, xs[i] <= 255
-    // expect: 686:11: note: the facts allow xs[i] = 255
-    // expect: 686:11: note: to fix: assert a bound at the start of the function, or use '+%='
+    // expect: 683:11: error: cannot prove xs[i] + 1 <= 255 (u8 overflow)
+    // expect: 683:11: note: known facts: xs[i] >= 0, xs[i] <= 255
+    // expect: 683:11: note: the facts allow xs[i] = 255
+    // expect: 683:11: note: to fix: assert a bound at the start of the function, or use '+%='
     if (i >= xs.len) return;
     xs[i] += 1;
 }
@@ -708,9 +705,9 @@ fn addressKept() u32 {
 
 /// ... and a field through a pointer to it.
 fn addressOfField(pair: *Pair) void {
-    // expect: 716:5: error: cannot prove pair.b == before (assert)
-    // expect: 716:5: note: known facts: pair.*.b (earlier) >= 0, pair.*.b (earlier) <= 4294967295
-    // expect: 716:5: note: the facts allow pair.*.b = 1, pair.*.b (earlier) = 0
+    // expect: 713:5: error: cannot prove pair.b == before (assert)
+    // expect: 713:5: note: known facts: pair.*.b (earlier) >= 0, pair.*.b (earlier) <= 4294967295
+    // expect: 713:5: note: the facts allow pair.*.b = 1, pair.*.b (earlier) = 0
     const before = pair.b;
     setFive(&pair.a);
     assert(pair.b == before);
@@ -719,7 +716,7 @@ fn addressOfField(pair: *Pair) void {
 /// Zig rejects a write through a `*const` pointer, once the function is
 /// used; zct rejects it at once.
 fn throughConst(p: *const u32) void {
-    // expect: 723:5: error: unsupported construct: assignment through '*const u32'
+    // expect: 720:5: error: unsupported construct: assignment through '*const u32'
     p.* = 1;
 }
 
@@ -739,9 +736,9 @@ fn clearAny(xs: anytype) void {
 /// A loop judges a call of a generic function by its parameters' types
 /// with the call's types: `zeroHead(u8, ys)` may write.
 fn loopGenericWrites(xs: []u8, ys: []u8) void {
-    // expect: 748:5: error: cannot prove xs[0] == before (assert)
-    // expect: 748:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 748:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 745:5: error: cannot prove xs[0] == before (assert)
+    // expect: 745:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 745:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     for (0..2) |_| zeroHead(u8, ys);
@@ -758,9 +755,9 @@ fn loopGenericReads(xs: []u8, ys: []u8) void {
 
 /// An `anytype` parameter may be written through.
 fn loopAnytypeWrites(xs: []u8, ys: []u8) void {
-    // expect: 767:5: error: cannot prove xs[0] == before (assert)
-    // expect: 767:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
-    // expect: 767:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
+    // expect: 764:5: error: cannot prove xs[0] == before (assert)
+    // expect: 764:5: note: known facts: xs[0] (earlier) >= 0, xs[0] (earlier) <= 255
+    // expect: 764:5: note: the facts allow xs[0] = 1, xs[0] (earlier) = 0
     if (xs.len == 0) return;
     const before = xs[0];
     for (0..2) |_| clearAny(ys);

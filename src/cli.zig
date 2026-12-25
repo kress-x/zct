@@ -26,7 +26,7 @@ pub const Status = enum(u8) {
 };
 
 const usage =
-    \\usage: zct check [--borrows error|warning] [--expect-digest <file>] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
+    \\usage: zct check [--borrows error|warning] [--doubts count|note|error] [--expect-digest <file>] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
     \\       zct suggest [--borrows error|warning] [--jobs <n>] [--module <name>=<path>]... [--zig-lib-dir <path>] <paths...>
     \\       zct laws [--module <name>=<path>]... <paths...>
     \\
@@ -81,6 +81,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     var zig_lib_dir: []const u8 = build_options.zig_lib_dir;
     var digest_path: ?[]const u8 = null;
     var borrows: ownership.Level = .@"error";
+    var doubts: ownership.Doubts = .count;
     var jobs: ?usize = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -107,6 +108,14 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
             i += 1;
             borrows = std.meta.stringToEnum(ownership.Level, if (i < args.len) args[i] else "") orelse {
                 try stderr.writeAll("zct: error: '--borrows' takes 'error' or 'warning'\n" ++ usage);
+                return .cannot_run;
+            };
+            continue;
+        }
+        if (command == .check and std.mem.eql(u8, arg, "--doubts")) {
+            i += 1;
+            doubts = std.meta.stringToEnum(ownership.Doubts, if (i < args.len) args[i] else "") orelse {
+                try stderr.writeAll("zct: error: '--doubts' takes 'count', 'note' or 'error'\n" ++ usage);
                 return .cannot_run;
             };
             continue;
@@ -319,7 +328,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     for (unit_files.items, units.list.items[0..analyzed.len], analyzed) |index, unit, *to| {
         to.* = .{ .tree = unit.tree, .blocks = unit.blocks, .messages = &loader.loaded.items[index].messages };
     }
-    const ignored = try ownership.solve(gpa, arena, units.flows.items, analyzed, borrows);
+    const rest = try ownership.solve(gpa, arena, units.flows.items, analyzed, borrows, doubts);
     if (command == .suggest) {
         const suggested = try suggest.suggest(gpa, arena, &units, checked_files, workers);
         var errors: usize = 0;
@@ -351,7 +360,7 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
         gaps += 1;
         try notes.append(arena, .{ .file = in, .message = message });
     }
-    for (ignored.notes) |message| try notes.append(arena, .{ .file = unit_files.items[message.unit.?], .message = message });
+    for (rest.notes) |message| try notes.append(arena, .{ .file = unit_files.items[message.unit.?], .message = message });
     for (notes.items) |note| {
         const in = loader.loaded.items[note.file];
         try source.write(stderr, in.path, in.text, note.message);
@@ -374,7 +383,8 @@ pub fn runAfter(gpa: Allocator, io: Io, cwd: Io.Dir, args: []const [:0]const u8,
     });
     if (unchecked_operations > 0) try stderr.print(", {d} unchecked operation{s}", .{ unchecked_operations, if (unchecked_operations == 1) "" else "s" });
     if (rule_writers > 0) try stderr.print(", {d} unchecked rule writer{s}", .{ rule_writers, if (rule_writers == 1) "" else "s" });
-    if (ignored.conflicts > 0) try stderr.print(", {d} ignored borrow conflict{s}", .{ ignored.conflicts, if (ignored.conflicts == 1) "" else "s" });
+    if (rest.conflicts > 0) try stderr.print(", {d} ignored borrow conflict{s}", .{ rest.conflicts, if (rest.conflicts == 1) "" else "s" });
+    if (rest.doubts > 0) try stderr.print(", {d} doubt{s}{s}", .{ rest.doubts, if (rest.doubts == 1) "" else "s", if (doubts == .count) " (list with --doubts note)" else "" });
     try stderr.print(", {d} ownership gap{s}, " ++ digest.label ++ "{s}\n", .{ gaps, if (gaps == 1) "" else "s", computed[0..8] });
     return status;
 }
@@ -1136,6 +1146,36 @@ test "a level of '--borrows' that zct does not know exits 2 and names those it d
     try expectRun(.cannot_run, &.{ "check", "--borrows", "off", "src" }, true, failed);
     try expectRun(.cannot_run, &.{ "check", "src", "--borrows" }, true, failed);
     try expectRun(.cannot_run, &.{ "laws", "--borrows", "warning", "src" }, false, "'--borrows'");
+}
+
+/// A function with a doubt and nothing else.
+const doubt_zig =
+    \\//@ check
+    \\fn f(line: []u8) usize {
+    \\    const part = line[0..];
+    \\    @memset(line, 0);
+    \\    return part.len;
+    \\}
+    \\
+;
+
+test "a doubt only counts unless '--doubts' makes it a note or an error" {
+    const counts = "zct: 1 function checked, 0 laws proven, 0 trusted, 0 unchecked calls, 0 calls from unchecked code, 1 doubt";
+    const gaps = ", 0 ownership gaps\n";
+    const text = "'line' may change while 'part' still borrows from it\n" ++
+        "a.zig:3:18: note: borrowed here\na.zig:5:12: note: 'part' is used later here\n" ++ counts ++ gaps;
+    const sources: []const [2][]const u8 = &.{.{ "a.zig", doubt_zig }};
+    const counted = counts ++ " (list with --doubts note)" ++ gaps;
+    try expectFiles(sources, .ok, &.{ "check", "a.zig" }, counted);
+    try expectFiles(sources, .ok, &.{ "check", "--doubts", "count", "a.zig" }, counted);
+    try expectFiles(sources, .ok, &.{ "check", "--doubts", "note", "a.zig" }, "a.zig:4:5: note: " ++ text);
+    try expectFiles(sources, .errors, &.{ "check", "--doubts", "error", "--borrows", "warning", "a.zig" }, "a.zig:4:5: error: " ++ text);
+}
+
+test "a level of '--doubts' that zct does not know exits 2 and names those it does" {
+    const failed = "zct: error: '--doubts' takes 'count', 'note' or 'error'\n" ++ usage;
+    try expectRun(.cannot_run, &.{ "check", "--doubts", "off", "src" }, true, failed);
+    try expectRun(.cannot_run, &.{ "check", "src", "--doubts" }, true, failed);
 }
 
 /// `ignore` comments in a method, before a loop and at the end of a block.

@@ -72,7 +72,7 @@ In a checked function:
 - The `assert` calls at the start of the body are the precondition. The body may rely on them, and every checked caller must prove them.
 - A later `assert` is a claim. zct proves it from what it knows at that point, and it is a fact after it.
 - A `comptime assert` is a fact, since the compiler checks it.
-- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` lengths must match, `unreachable` and `@panic` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
+- Every operation must be safe for every input the precondition allows: arithmetic must not overflow, a divisor must not be zero, a shift must fit the type, `@intCast` must fit its target, indexes and slices must stay in bounds, `@memcpy` and `@memmove` lengths must match, `unreachable` and `@panic` must not be reached, `.?` must not unwrap `null`, and `catch unreachable` must not catch an error. A function without asserts must be safe for every value of its parameter types.
 
 Ghost code is a `//@` line in a body that holds Zig code instead of an annotation word: `//@ assert(...)`, `//@ const`, `//@ if`, `//@ switch` and calls. zct checks it, and the compiler never sees it. Ghost code may read real variables, but must not assign them, write memory or return. It may call a checked function that changes nothing and that zct proves to end. Its arithmetic is exact: `x + y` in ghost code never overflows. [`tests/cases/ghost.zig`](tests/cases/ghost.zig) shows each form.
 

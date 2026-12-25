@@ -20,35 +20,46 @@ See proposal.md for the reason, `evidence/sample.md` for the 30 errors and why e
 
 ### D1: A borrow ends with what it points at (Chris, 2026-12-25)
 
-Rust forbids each change while a borrow lives, because it checks a function against the signatures of the others. zct sees their code, so it can ask what matters: is what the pointer was taken for still there? A change is one of four harms, from least to most:
+Rust forbids each change while a borrow lives, because it checks a function against the signatures of the others. zct sees their code, so it can ask what matters: is what the pointer was taken for still there? A change is one of five harms, from least to most:
 
 | Harm | Example | Reported as |
 |---|---|---|
 | `written` | `self.full = true`, `p.* = 5` | nothing, but an error if it gives a union or optional another value while something points into its payload |
 | `shuffled` | `@memmove` in a buffer, a callee that writes the elements of a slice | a doubt, but an error if what is still used is the result of filling the same buffer |
-| `unsure` | a call through a function pointer, or of code zct does not have | a doubt |
-| `ended` | `append`, `orderedRemove`, `remove`, a reader that fills its buffer | an error |
+| `unsure` | a call through a function pointer, or of code zct does not have; `pop`, `toOwnedSlice` or a smaller `len`, which take only the last items | a doubt |
+| `removed` | `remove` of a hash map: one item is gone, zct cannot tell which, and the others stay | an error for a pointer to an item, a doubt for an iterator |
+| `ended` | `append`, `orderedRemove`, `free`, `deinit` | an error |
 
 - Over "only what frees or moves the memory", the first plan: it misses all four bugs of `evidence/stale.zig.txt`.
 - Over Rust's rule: 7 of the 30 errors are changes to another field or bytes in place, and none is a bug.
+- A reader or a writer that goes on is `shuffled` with the mark that it fills a buffer, so what an earlier call gave back is an error and any other slice of the buffer is a doubt.
 - What zct proves about values does not rest on the old rule. In each case under `tests/cases/` that writes a value through another name, the claim about it fails on its own, next to the conflict.
+- A value without a name whose address code takes, as in `makeRow().all()`, ends with the block around its statement, since Zig code relies on that. ⚠️ The language reference does not say so.
 - Growing or emptying a container ends what it holds, not a pointer to the container itself.
 
 ### D2: What an unchecked function does, from its source (Claude's call)
 
-A new pass walks the syntax tree of a callee that has no flow and says, for each parameter, the worst harm it does to what the parameter leads to. It follows locals and calls, and stops at what it cannot name, which is `unsure`. It takes for `ended`:
+`src/effects.zig` walks the syntax tree of a callee that has no flow. It says what happens to each place that a parameter leads to, named by its path, such as `*.items.*`, and which of them the result holds, and in which field. It follows locals, captures and calls, and goes round recursive functions until nothing changes. These end what they are given:
 
-- a call of `free`, `destroy`, `realloc`, `remap` or `resize` of an allocator on what the parameter leads to;
-- writing `.len` of a slice there, unless the new length is the old one plus something;
-- writing `undefined` there, as `HashMap.remove` does to what it removes;
-- a call through the `vtable` of a `std.Io.Reader` or `std.Io.Writer`, which may fill or drain its buffer;
-- a method of a library container whose name says so, such as `clearRetainingCapacity`: a hash map marks its slots as free, which looks like any other write.
+- `free`, `destroy`, `realloc`, `remap` or `resize` of an allocator;
+- another `.len` for a slice, unless it is the old one plus something or `capacity`;
+- `undefined`;
+- the methods of the library's containers, by name, since what they do inside is one memory to zct.
+
+What it cannot follow:
+
+- A callee without source, or with something it cannot name, may change what it gets and what is beyond, but frees only what is beyond, as the ownership gaps already assume.
+- What such a callee returns may point into its arguments, if the types allow that. A conflict that rests on this alone is a doubt and says `may still borrow`. If zct cannot read the type of the result, it stays the ownership gap that the summary counts already.
+- What implements a reader, a writer or `std.Io` fills or drains the buffers it gets, and frees nothing of its callers'. It keeps something only where the types ask for it, as the names in a list of directory entries.
+- A callee keeps an argument where its source stores it. This narrows the old rule, that a method keeps each argument of a generic type. For the other parameters it only means no leak: as borrows they gave some 50 errors about cycles in `build.zig` files.
+- The cycle rule does not look at what an unchecked callee gives back: what the library links up, it also takes apart.
 
 The result is kept for the run by function and type arguments, so the order of the threads does not show.
 
 - Over translating these functions in full, the first plan: the translator follows each path to prove claims, which none of this needs.
 - Over contracts by hand in `std_table.zig`: 6,275 of the calls that zct leaves unchecked on the six projects have no contract, to many different functions.
-- ⚠️ The cost is unknown. Task 2.1 measures it.
+- Measured: 1.06 times the instructions of `7168f5f` over the six projects (`evidence/README.md`).
+- An `Allocator`, a `std.Io`, a file and a value without pointers borrow nothing from where they are copied from, so this pass drops them too.
 
 ### D3: Doubts (Chris, 2026-12-25)
 
@@ -74,4 +85,5 @@ The summaries go from callee to caller until nothing changes. This goes the othe
 ## Provisional names
 
 - The change `quiet-ownership`, the word "doubt", the option `--doubts` and its values `count`, `note` and `error`.
-- The harms `written`, `shuffled`, `unsure` and `ended`, and the file `src/effects.zig`.
+- The harms `written`, `shuffled`, `unsure`, `removed` and `ended`, and the file `src/effects.zig`.
+- In the code: `Does`, `Change`, `Given`, `Place`, `Holds`, `Search`, `Walk`, `Loan.maybe`, `Loan.filled`, `Loan.iterates`, `Arg.handle` and `bindName`.

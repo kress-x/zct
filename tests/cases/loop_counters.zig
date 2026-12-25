@@ -82,8 +82,7 @@ fn set(xs: []const u8, k: usize) u8 {
 }
 
 fn through(xs: []const u8, k: usize) u8 {
-    // expect: 90:9: error: 'i' changes while 'p' still borrows from it
-    // expect: 91:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 90:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     const p = &i;
     while (i > 0) {
@@ -100,7 +99,7 @@ fn restart(p: *usize, k: usize) void {
 
 /// The address may also be taken in the loop itself.
 fn taken(xs: []const u8, k: usize) u8 {
-    // expect: 107:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 106:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     while (i > 0) {
         i -= 1;
@@ -111,7 +110,7 @@ fn taken(xs: []const u8, k: usize) u8 {
 }
 
 fn wrapping(xs: []const u8) u8 {
-    // expect: 118:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 117:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     while (i != 1) {
         i -%= 1;
@@ -121,7 +120,7 @@ fn wrapping(xs: []const u8) u8 {
 }
 
 fn swapped(xs: []const u8, k: usize) u8 {
-    // expect: 129:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 128:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     var j = k;
     while (i > 0) {
@@ -141,7 +140,7 @@ test "loop counters" {
 
 /// One that moves up first and down after it has no bound either.
 fn upAndDown(xs: []const u8, up: bool) u8 {
-    // expect: 149:15: error: cannot prove i < xs.len (index out of bounds)
+    // expect: 148:15: error: cannot prove i < xs.len (index out of bounds)
     var i = xs.len;
     while (i > 0) {
         if (up) i +|= 2;
@@ -153,7 +152,7 @@ fn upAndDown(xs: []const u8, up: bool) u8 {
 
 /// Adding a signed number may take from the local.
 fn signed(start: i32, d: i32, n: u8) i32 {
-    // expect: 160:5: error: cannot prove x >= start (assert)
+    // expect: 159:5: error: cannot prove x >= start (assert)
     var x = start;
     var k = n;
     while (k > 0) : (k -= 1) x +|= d;

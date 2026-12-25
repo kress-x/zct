@@ -1,0 +1,43 @@
+# What quiet-ownership finds, and what it cost, 2026-12-25
+
+All numbers are from the six projects of `sample.md`, ReleaseFast builds, one run each, on a Mac with 12 cores.
+
+## Milestones 1 and 2
+
+| | `7168f5f` | with this change |
+|---|---|---|
+| Borrow conflicts reported as errors | 259 | 44 |
+| Doubts | none | 147 of 11,327 checked functions, 1.30 for each 100 |
+| Instructions, billions | 134.5 | 141.4, 1.05 times |
+| Claims that zct cannot prove | 6,850 | 6,864: it now reads `@memmove`, which was one unsupported construct each |
+
+A conflict here is an error that says `still borrows`. By project, errors then doubts: http.zig 2 and 7, websocket.zig 3 and 4, libvaxis 1 and 3, zigimg 1 and 1, ghostty 30 and 65, zls 7 and 67.
+
+- The output is the same with 1 and with 8 threads, and between a ReleaseFast and a ReleaseSafe build.
+- The four bugs of `stale.zig.txt` are errors, and its three functions without a bug give nothing.
+- The replay of 54 past fixes loses no ownership bug. The five errors that are gone at one fix, ghostty `1a93d5395`, have nothing to do with it: that fix is about arithmetic.
+- Five leaks are no longer reported in ghostty's `CApi.zig` and `sentry_envelope.zig` and zls's `DocumentStore.zig`. All five were false: the memory leaves in the result.
+- Eight more false leaks are gone, in http.zig's `request.zig` (6) and in ghostty's `search/terminal.zig` and `snapshot/terminal.zig`. A method keeps the memory, and zct now reads that in its source.
+
+## Bugs it found
+
+- ghostty `pkg/android-ndk/build.zig:172`: `latest_.name` keeps `file.name` of a directory iterator, whose buffer the next `iterator.next()` fills again, and line 186 uses it. Judged by reading, not by a test. Not reported to ghostty.
+- websocket.zig `src/client/client.zig:357`: `key` is a slice of `encoded_key`, a variable of the block that the slice leaves, and lines 360 and 362 use it. Judged by reading, not by a test. Not reported to websocket.zig.
+- zct itself, a use after free: the list of type bindings was saved by copying its struct, and an `append` to the original freed the items. A release build read the old values by luck. A safe build reported `name 'T'` in ghostty's `src/cli/args.zig`. Found because the two builds disagreed, not by zct. Fixed in `d520b67`.
+- zct itself, an assertion that does not hold: a safe build of `5814834` stopped on zls and on ghostty. Fixed in `d520b67`, with the case `nested_generics.zig`.
+
+## What went wrong on the way
+
+- The first pass followed calls again at each use, so its cost grew without bound on zls. It now keeps what each function does and goes round until nothing changes.
+- That search did not end either, once it told fields apart: a set of 24 places that overflowed became a smaller one, which could grow again. A set must only grow.
+- A quieter rule for what containers hold also silenced `std.fmt.bufPrint` into the same buffer twice, a bug that the first version found. The case for the spec's scenario caught it. A writer's own `buffer` counts again.
+- A loop that writes `b.* = 0` over the elements of its argument was no change at all. It is now a doubt, as the spec says.
+- Letting each callee without source give back its arguments made 595 doubts, 5.25 for each 100 functions. With the types of the result and the arguments it was 196, against 188 before the change.
+- My comparison of the errors with those of `7168f5f` looked for some messages only, and not for `points into`. So nine new errors went unread until the numbers here were checked. One is the bug in websocket.zig, and eight were false, all in ghostty. The causes: a callee that gets the address of a variable was taken to keep all its other arguments there, a value of a generic type was taken to be kept by a writer, and a value without a name ended with its statement. zct now reads what a callee keeps, and such a value lives as long as the block around it. The comparison now covers every message.
+- The first fix for these let nothing behind a `vtable` keep anything, and lost the bug in `build.zig` above. The types now decide there.
+- Using what a callee keeps for every parameter, and not only for those of a generic type, gave some 50 errors about cycles, nearly all in `build.zig` files. zct uses it there only to report no leak.
+
+## Known misses
+
+- A callee without source whose result type zct cannot read, such as the result of a function pointer, may give back its argument. zct counts an ownership gap there and no doubt.
+- A pointer that a callee stores through a parameter that is not of a generic type gives no borrow, as before this change. zct reads that it is stored, but uses this only against false leaks.

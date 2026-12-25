@@ -40,16 +40,14 @@ fn fresh(gpa: Allocator, node: *Node) !void {
 }
 
 fn freshAfter(gpa: Allocator, node: *Node) !void {
-    // expect: 48:5: error: 'c' changes through 'c.parent' while 'node.left' still borrows from it
-    // expect: 47:5: note: borrowed here
-    // expect: 48:5: error: 'node' leads back to 'c.parent', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+    // expect: 46:5: error: 'node' leads back to 'c.parent', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
     const c = try gpa.create(Node);
     node.left = c;
     c.parent = node;
 }
 
 fn toItself(node: *Node) void {
-    // expect: 53:5: error: 'node' leads back to 'node.first', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
+    // expect: 51:5: error: 'node' leads back to 'node.first', which it is stored in: zct tracks no parent pointers or cycles, so only a '//@ trusted' function may make them
     node.first = node;
 }
 
@@ -69,19 +67,19 @@ fn directTrusted(node: *Node) void {
 }
 
 fn casts(p: *u32) u32 {
-    // expect: 73:21: error: unsupported construct: '@ptrCast'
+    // expect: 71:21: error: unsupported construct: '@ptrCast'
     const q: *i32 = @ptrCast(p);
     q.* = 1;
     return p.*;
 }
 
 fn many(p: [*]u8) u8 {
-    // expect: 80:13: error: unsupported construct: indexing
+    // expect: 78:13: error: unsupported construct: indexing
     return p[0];
 }
 
 fn manyFrom(xs: []u8) u8 {
-    // expect: 85:17: error: unsupported construct: field access
+    // expect: 83:17: error: unsupported construct: field access
     const p = xs.ptr;
     return p[0];
 }
@@ -121,7 +119,7 @@ test "shapes" {
     b.first = &a;
     _ = calls(&b, &x);
 }
-// expect: 67:1: note: 'directTrusted' is trusted: zct does not check its body
-// expect: 90:1: note: 'castsTrusted' is trusted: zct does not check its body
-// expect: 97:5: note: 'directTrusted' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 98:12: note: 'castsTrusted' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 65:1: note: 'directTrusted' is trusted: zct does not check its body
+// expect: 88:1: note: 'castsTrusted' is trusted: zct does not check its body
+// expect: 95:5: note: 'directTrusted' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 96:12: note: 'castsTrusted' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

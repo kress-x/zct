@@ -41,8 +41,16 @@ A borrow SHALL end with what its pointer or slice points at. That is when a chan
 - **WHEN** a checked function takes `const l = &self.list;`, appends to `self.list`, and then uses `l`
 - **THEN** zct reports nothing
 
+#### Scenario: Pointer out of a block
+- **WHEN** a checked function takes the value of a block that gives a slice of an array declared in that block, and then reads the slice
+- **THEN** zct reports that the array ends while the slice still points into it
+
+#### Scenario: Method of a returned value
+- **WHEN** a checked function takes `const cells = makeRow().all();`, where `all` gives a slice of the row, and then reads `cells` in the same block
+- **THEN** zct reports nothing
+
 ### Requirement: Doubts
-Where zct cannot tell whether a change ends a borrow that is still used, or whether an ownership error it has found is one, it SHALL count a doubt instead of reporting an error or staying silent. These SHALL be doubts: a change of unknown effect, such as by a function whose source zct does not have; elements of a slice that change in place, all at once or in a callee, while another slice of them is still used; and a function that uses up a parameter on some paths only, where a part of that parameter decides which. `//@ ignore borrow "<reason>"` SHALL hide a doubt about a borrow as it hides a conflict.
+Where zct cannot tell whether a change ends a borrow that is still used, it SHALL count a doubt instead of reporting an error or staying silent. A change of unknown effect SHALL be a doubt, and so SHALL elements of a slice that change in place, all at once or in a callee, while another slice of them is still used. `//@ ignore borrow "<reason>"` SHALL hide a doubt as it hides a conflict.
 
 #### Scenario: Function without source
 - **WHEN** a checked function holds a slice of `list.items`, passes `&list` to a function of a module that zct does not have, and then uses the slice
@@ -52,6 +60,13 @@ Where zct cannot tell whether a change ends a borrow that is still used, or whet
 - **WHEN** a checked function holds two slices of `line`, moves bytes within `line` with `@memmove`, and then reads one of the slices
 - **THEN** zct counts a doubt at the `@memmove`
 
+#### Scenario: Doubt settled
+- **WHEN** `//@ ignore borrow "sort() moves nothing here"` comes before a statement that has one doubt
+- **THEN** zct counts no doubt there, and counts an ignored borrow conflict
+
+### Requirement: Owners named by a tag
+A function that uses up a parameter on some paths only SHALL be a doubt if a part of that parameter decides which, since its caller can know that part too, and SHALL stay an error otherwise.
+
 #### Scenario: Tag that says who owns it
 - **WHEN** a checked function frees `buffer.data` only in the prong `.heap` of `switch (buffer.kind)`
 - **THEN** zct counts a doubt at the function and reports no error
@@ -60,12 +75,8 @@ Where zct cannot tell whether a change ends a borrow that is still used, or whet
 - **WHEN** a checked function frees its parameter `buf` only if another parameter `done` is true
 - **THEN** zct reports the error it reports today
 
-#### Scenario: Doubt settled
-- **WHEN** `//@ ignore borrow "sort() moves nothing here"` comes before a statement that has one doubt
-- **THEN** zct counts no doubt there, and counts an ignored borrow conflict
-
 ### Requirement: Functions that are not checked
-Where zct has the source of a function it does not check, one of the standard library included, it SHALL work out whether the function may end what each argument leads to, and report no error inside it. Where it cannot, because the source is missing or has a construct it cannot read, a borrow that is still used after the call SHALL be a doubt.
+Where zct has the source of a function it does not check, one of the standard library included, it SHALL work out whether the function may end what each argument leads to, and report no error inside it. Where it cannot, because the source is missing or has a construct it cannot read, a borrow that is still used after the call SHALL be a doubt. So SHALL a conflict with what such a function returns, if the types of its result and an argument allow the one to point into the other.
 
 #### Scenario: Reader of a slice
 - **WHEN** checked code passes a mutable slice to a function that zct does not check and that only reads it, while another slice of the same buffer is still used
@@ -74,6 +85,20 @@ Where zct has the source of a function it does not check, one of the standard li
 #### Scenario: Function that frees
 - **WHEN** a function that zct does not check frees its argument, and checked code reads a slice of it after the call
 - **THEN** zct reports the conflict at the call
+
+Such a function keeps an argument in what another one leads to only if its source says so, or, where zct cannot read it, if it may.
+
+#### Scenario: Struct that is read
+- **WHEN** a checked function returns the struct that an unchecked one read from a local reader, and the struct holds no pointer
+- **THEN** zct reports nothing
+
+#### Scenario: Memory that a callee keeps
+- **WHEN** checked code allocates `name` and calls an unchecked method that stores `name` in its receiver
+- **THEN** zct reports no leak of `name`
+
+#### Scenario: Result that may point into the argument
+- **WHEN** checked code passes `p` to an `extern` function from `*Item` to `*Item`, destroys `p`, and then reads the result
+- **THEN** zct counts a doubt at the `destroy`
 
 ### Requirement: Arenas behind parameters
 An `Allocator` parameter SHALL count as an arena if checked code calls the function and each call that zct sees passes the allocator of an arena, directly or through such a parameter. The allocator of a `std.Build` SHALL count as an arena. A parameter whose name contains `arena` SHALL count as one only if no call that zct sees passes another allocator.

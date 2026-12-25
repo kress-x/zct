@@ -447,16 +447,17 @@ const std_import = "@import(\"std\")";
 /// The builtins whose result depends on their arguments only, and which
 /// change nothing. Provisional name.
 const pure_builtins: std.StaticStringMap(void) = .initComptime(.{
-    .{"@abs"},         .{"@addWithOverflow"}, .{"@alignOf"},         .{"@as"},              .{"@bitCast"},
-    .{"@bitReverse"},  .{"@bitSizeOf"},       .{"@byteSwap"},        .{"@ceil"},            .{"@clz"},
-    .{"@constCast"},   .{"@ctz"},             .{"@divExact"},        .{"@divFloor"},        .{"@divTrunc"},
-    .{"@enumFromInt"}, .{"@errorName"},       .{"@exp"},             .{"@floatCast"},       .{"@floatFromInt"},
-    .{"@floor"},       .{"@intCast"},         .{"@intFromBool"},     .{"@intFromEnum"},     .{"@intFromFloat"},
-    .{"@log"},         .{"@max"},             .{"@memcpy"},          .{"@memset"},          .{"@min"},
-    .{"@mod"},         .{"@mulAdd"},          .{"@mulWithOverflow"}, .{"@panic"},           .{"@popCount"},
-    .{"@rem"},         .{"@round"},           .{"@shlExact"},        .{"@shlWithOverflow"}, .{"@shrExact"},
-    .{"@sizeOf"},      .{"@sqrt"},            .{"@subWithOverflow"}, .{"@tagName"},         .{"@This"},
-    .{"@trunc"},       .{"@truncate"},        .{"@TypeOf"},          .{"@backingInt"},      .{"@fromBackingInt"},
+    .{"@abs"},            .{"@addWithOverflow"}, .{"@alignOf"},     .{"@as"},              .{"@bitCast"},
+    .{"@bitReverse"},     .{"@bitSizeOf"},       .{"@byteSwap"},    .{"@ceil"},            .{"@clz"},
+    .{"@constCast"},      .{"@ctz"},             .{"@divExact"},    .{"@divFloor"},        .{"@divTrunc"},
+    .{"@enumFromInt"},    .{"@errorName"},       .{"@exp"},         .{"@floatCast"},       .{"@floatFromInt"},
+    .{"@floor"},          .{"@intCast"},         .{"@intFromBool"}, .{"@intFromEnum"},     .{"@intFromFloat"},
+    .{"@log"},            .{"@max"},             .{"@memcpy"},      .{"@memmove"},         .{"@memset"},
+    .{"@min"},            .{"@mod"},             .{"@mulAdd"},      .{"@mulWithOverflow"}, .{"@panic"},
+    .{"@popCount"},       .{"@rem"},             .{"@round"},       .{"@shlExact"},        .{"@shlWithOverflow"},
+    .{"@shrExact"},       .{"@sizeOf"},          .{"@sqrt"},        .{"@subWithOverflow"}, .{"@tagName"},
+    .{"@This"},           .{"@trunc"},           .{"@truncate"},    .{"@TypeOf"},          .{"@backingInt"},
+    .{"@fromBackingInt"},
 });
 
 /// The functions of `std` that zct knows to compute their results from their

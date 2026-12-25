@@ -79,8 +79,7 @@ fn created(gpa: Allocator, other: *const Node) !void {
 
 /// Another pointer to it, such as a slice, ends that, ...
 fn sliced(gpa: Allocator) !void {
-    // expect: 87:5: error: 'buf' changes while 'part' still borrows from it
-    // expect: 89:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 88:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     const part = buf[0..2];
@@ -91,7 +90,7 @@ fn sliced(gpa: Allocator) !void {
 
 /// ... from then on.
 fn slicedLater(gpa: Allocator, xs: []const u8) !void {
-    // expect: 103:5: error: cannot prove xs[0] == 7 (assert)
+    // expect: 102:5: error: cannot prove xs[0] == 7 (assert)
     if (xs.len == 0 or xs[0] != 7) return;
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
@@ -104,7 +103,7 @@ fn slicedLater(gpa: Allocator, xs: []const u8) !void {
 }
 
 fn address(gpa: Allocator) !void {
-    // expect: 113:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 112:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     const alias = buf;
@@ -119,7 +118,7 @@ fn zero(xs: []u8) void {
 
 /// A call may keep it.
 fn given(gpa: Allocator) !void {
-    // expect: 127:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 126:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     buf[0] = 1;
@@ -129,7 +128,7 @@ fn given(gpa: Allocator) !void {
 
 /// A later round may see what an earlier one stored.
 fn storedInLoop(gpa: Allocator, n: usize) !void {
-    // expect: 139:9: error: cannot prove buf[0] == 1 (assert)
+    // expect: 138:9: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     var last: []u8 = &.{};
@@ -142,8 +141,7 @@ fn storedInLoop(gpa: Allocator, n: usize) !void {
 }
 
 fn captured(gpa: Allocator) !void {
-    // expect: 150:9: error: 'buf' changes while 'x' still borrows from it
-    // expect: 152:9: error: cannot prove buf[0] == 1 (assert)
+    // expect: 150:9: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 1);
     defer gpa.free(buf);
     for (buf) |*x| {
@@ -154,7 +152,7 @@ fn captured(gpa: Allocator) !void {
 }
 
 fn inBranch(gpa: Allocator, cond: bool) !void {
-    // expect: 164:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 162:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     var last: []u8 = &.{};
@@ -165,7 +163,7 @@ fn inBranch(gpa: Allocator, cond: bool) !void {
 }
 
 fn inArm(gpa: Allocator, cond: bool, other: []u8) !void {
-    // expect: 174:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 172:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     const last = if (cond) buf else other;
@@ -192,7 +190,7 @@ fn returned(gpa: Allocator, xs: []u8) ![]u8 {
 
 /// Ghost code may name it too.
 fn ghostSlice(gpa: Allocator) !void {
-    // expect: 202:9: error: cannot prove s[0] == before (assert)
+    // expect: 200:9: error: cannot prove s[0] == before (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     buf[0] = 1;
@@ -203,7 +201,7 @@ fn ghostSlice(gpa: Allocator) !void {
 }
 
 fn ghostAlias(gpa: Allocator) !void {
-    // expect: 212:9: error: cannot prove s[0] == 1 (assert)
+    // expect: 210:9: error: cannot prove s[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     buf[0] = 1;
@@ -215,8 +213,7 @@ fn ghostAlias(gpa: Allocator) !void {
 const Inner = struct { a: [4]u8, n: u32 };
 
 fn innerArray(gpa: Allocator) !void {
-    // expect: 223:5: error: 'p' changes while 's' still borrows from it
-    // expect: 225:5: error: cannot prove p.a[0] == 1 (assert)
+    // expect: 222:5: error: cannot prove p.a[0] == 1 (assert)
     const p = try gpa.create(Inner);
     defer gpa.destroy(p);
     const s = p.a[0..];
@@ -226,8 +223,7 @@ fn innerArray(gpa: Allocator) !void {
 }
 
 fn elementAddress(gpa: Allocator) !void {
-    // expect: 234:5: error: 'p' changes while 's' still borrows from it
-    // expect: 236:5: error: cannot prove p[0].n == 1 (assert)
+    // expect: 232:5: error: cannot prove p[0].n == 1 (assert)
     const p = try gpa.alloc(Inner, 2);
     defer gpa.free(p);
     const s = &p[0];
@@ -237,7 +233,7 @@ fn elementAddress(gpa: Allocator) !void {
 }
 
 fn blockArm(gpa: Allocator, c: bool, other: []u8) !void {
-    // expect: 250:5: error: cannot prove buf[0] == 1 (assert)
+    // expect: 246:5: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     const last = blk: {
@@ -252,7 +248,7 @@ fn blockArm(gpa: Allocator, c: bool, other: []u8) !void {
 
 /// Deferred code runs after what follows it.
 fn deferred(gpa: Allocator, xs: []u8) !void {
-    // expect: 263:9: error: cannot prove buf[0] == 1 (assert)
+    // expect: 259:9: error: cannot prove buf[0] == 1 (assert)
     const buf = try gpa.alloc(u8, 4);
     defer gpa.free(buf);
     var last: []u8 = xs;
@@ -267,7 +263,7 @@ fn deferred(gpa: Allocator, xs: []u8) !void {
 
 /// What it holds may point anywhere.
 fn pointers(gpa: Allocator, x: *u32) !void {
-    // expect: 276:5: error: cannot prove x.* == 1 (assert)
+    // expect: 272:5: error: cannot prove x.* == 1 (assert)
     const buf = try gpa.alloc(*u32, 1);
     defer gpa.free(buf);
     buf[0] = x;

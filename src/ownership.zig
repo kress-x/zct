@@ -41,6 +41,9 @@ pub const CellInfo = struct {
     /// The index of the parameter it is.
     param: ?u32 = null,
     temporary: bool = false,
+    /// Whether it is a slice, so that a write to what it points at is one to
+    /// an element.
+    slice: bool = false,
     /// The `deinit` of the type of what it is a part of.
     deinit: ?Key = null,
 };
@@ -118,6 +121,28 @@ pub const Exit = enum {
 /// one of them is an arena by its name.
 pub const Source = struct { cells: []const Cell = &.{}, arena: bool = false };
 
+/// What a change does to a pointer or slice that leads to what changes, from
+/// least to most (ownership spec, "What ends a borrow"; design D1 of
+/// `quiet-ownership`). Provisional names.
+pub const Harm = enum {
+    /// Another value is in the same place.
+    written,
+    /// Elements change all at once, or in a callee.
+    shuffled,
+    /// zct cannot tell.
+    unsure,
+    /// One of the items is gone, and the others stay, as in a hash map.
+    removed,
+    /// What was there is gone: freed, moved, or no longer that item.
+    ended,
+
+    pub fn most(a: ?Harm, b: ?Harm) ?Harm {
+        const x = a orelse return b;
+        const y = b orelse return a;
+        return if (@backingInt(x) > @backingInt(y)) x else y;
+    }
+};
+
 pub const Arg = struct {
     /// What the argument is, or what it is the address of if `address`.
     cell: ?Cell,
@@ -126,11 +151,20 @@ pub const Arg = struct {
     address: bool = false,
     /// Whether the callee may write through it.
     mutable: bool = false,
-    /// Whether it is a container that an unchecked callee may grow, which
-    /// moves what it holds.
+    /// What it leads to that a callee without a flow may change, and that
+    /// its result may point at.
+    changes: []const Memory = &.{},
+    gives: []const Memory = &.{},
+    /// Whether it is a handle, such as an allocator: what gets it borrows
+    /// what the handle does, and not the handle.
+    handle: bool = false,
+    /// Whether it is a container of the library.
     container: bool = false,
-    /// Whether an unchecked callee may keep it.
-    kept: bool = false,
+    /// Whether it is only a part of a buffer.
+    partial: bool = false,
+    /// The arguments that lead to where an unchecked callee keeps it, one
+    /// bit each.
+    kept: u32 = 0,
     /// Whether nothing says if an unchecked callee keeps it: no leak then,
     /// and no borrow.
     lost: bool = false,
@@ -150,6 +184,9 @@ pub const Call = struct {
     /// Whether the result points into what the first argument, a container,
     /// holds, as that of `addOne` does.
     inside: bool = false,
+    /// Whether the result goes through the items of the first argument, a
+    /// container, and points at none of them.
+    iterates: bool = false,
     /// The index of the argument that the call deinitializes, as `x` in
     /// `x.deinit()`.
     ends: ?usize = null,
@@ -190,15 +227,21 @@ pub const Op = union(enum) {
     /// `.empty` or `.{ .buf = buf }`.
     build: struct { to: Cell, text: []const u8 },
     /// The cell gets the value read from the place.
-    load: struct { to: Cell, from: Place },
+    /// A `handle`, such as an allocator, does not need the place later.
+    load: struct { to: Cell, from: Place, handle: bool = false },
     /// The temporary also is or holds what `from` does.
     join: struct { to: Cell, from: Cell },
-    /// The cell gets the address of the place, or a slice of it.
-    borrow: struct { to: Cell, of: Place, region: bool = false },
+    /// The cell gets the address of the place, or a slice of it. The place
+    /// is `above` fields below a union or optional whose payload it is in,
+    /// if it is in one.
+    borrow: struct { to: Cell, of: Place, region: bool = false, above: ?usize = null },
     /// Code reads the place.
     read: Place,
     /// Code writes to the place.
-    write: Place,
+    write: struct { place: Place, harm: Harm = .written },
+    /// The values at the place, or what they point at if `inside`, are gone,
+    /// as those of a slice whose `len` shrinks.
+    spoil: struct { of: Place, harm: Harm, inside: bool },
     /// The cell gets the value of `from`, which came from `origin`.
     assign: struct { to: Cell, from: Cell, origin: ?Cell = null },
     /// What `from` is goes into a part of `to` that has no cell.
@@ -257,7 +300,7 @@ const Use = struct {
 /// Memory that a parameter leads to: what is `inner` in what its part
 /// `path` points at. If `deep`, also what the values there point at, and if
 /// `far`, only something that they do.
-const Memory = struct {
+pub const Memory = struct {
     param: u32,
     path: Path = &.{},
     inner: Path = &.{},
@@ -267,14 +310,25 @@ const Memory = struct {
     region: bool = false,
     /// The part of the result that points there, for a result.
     holder: Path = &.{},
+    /// For a result, how much of `inner` leads to a union or optional whose
+    /// payload it is in.
+    variant: ?usize = null,
+    /// For a change, what it does, and whether that is to what the values
+    /// there point at alone, or to the payload of a union or optional there.
+    harm: Harm = .ended,
+    inside: bool = false,
+    payload: bool = false,
+    /// For a result, whether zct cannot tell if it points there.
+    maybe: bool = false,
 
     fn same(a: Memory, b: Memory) bool {
-        return a.param == b.param and a.region == b.region and a.deep == b.deep and a.far == b.far and samePath(a.path, b.path) and samePath(a.inner, b.inner) and samePath(a.holder, b.holder);
+        return a.param == b.param and a.region == b.region and a.deep == b.deep and a.far == b.far and samePath(a.path, b.path) and samePath(a.inner, b.inner) and samePath(a.holder, b.holder) and a.harm == b.harm and a.inside == b.inside and a.payload == b.payload and a.variant == b.variant and a.maybe == b.maybe;
     }
 
     /// Whether `b` is a part of `a`.
     fn covers(a: Memory, b: Memory) bool {
-        return a.param == b.param and a.region == b.region and samePath(a.holder, b.holder) and (a.deep or !b.deep) and a.far == b.far and samePath(a.path, b.path) and a.inner.len <= b.inner.len and samePath(a.inner, b.inner[0..a.inner.len]);
+        return a.param == b.param and a.region == b.region and samePath(a.holder, b.holder) and (a.deep or !b.deep) and a.far == b.far and samePath(a.path, b.path) and a.inner.len <= b.inner.len and samePath(a.inner, b.inner[0..a.inner.len]) and
+            @backingInt(a.harm) >= @backingInt(b.harm) and a.inside == b.inside and a.payload == b.payload and a.variant == b.variant and (!a.maybe or b.maybe);
     }
 
     fn less(_: void, a: Memory, b: Memory) bool {
@@ -284,6 +338,11 @@ const Memory = struct {
         if (a.region != b.region) return b.region;
         if (!samePath(a.path, b.path)) return lessPath({}, a.path, b.path);
         if (!samePath(a.inner, b.inner)) return lessPath({}, a.inner, b.inner);
+        if (a.harm != b.harm) return @backingInt(a.harm) < @backingInt(b.harm);
+        if (a.inside != b.inside) return b.inside;
+        if (a.payload != b.payload) return b.payload;
+        if (!std.meta.eql(a.variant, b.variant)) return (a.variant orelse 0) < (b.variant orelse 1);
+        if (a.maybe != b.maybe) return b.maybe;
         return lessPath({}, a.holder, b.holder);
     }
 };
@@ -321,7 +380,7 @@ const Summary = struct {
     }
 };
 
-fn samePath(a: Path, b: Path) bool {
+pub fn samePath(a: Path, b: Path) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
@@ -338,7 +397,7 @@ fn hasPath(paths: []const Path, path: Path) bool {
     return false;
 }
 
-fn hasName(path: Path, name: []const u8) bool {
+pub fn hasName(path: Path, name: []const u8) bool {
     for (path) |part| if (std.mem.eql(u8, part, name)) return true;
     return false;
 }
@@ -376,21 +435,27 @@ pub const File = struct { tree: Ast, blocks: []const annotations.Block, messages
 /// How serious a borrow conflict is.
 pub const Level = enum { @"error", warning };
 
-/// The borrow conflicts that comments hid: how many, and a note for each
-/// comment that hid one. Provisional name.
-pub const Ignored = struct { conflicts: u32 = 0, notes: []const Message = &.{} };
+/// What a doubt does: only counts, is also a note, or is an error.
+/// Provisional names.
+pub const Doubts = enum { count, note, @"error" };
+
+/// What the messages of the files do not tell: how many borrow conflicts
+/// comments hid, a note for each comment that hid one, and how many doubts
+/// there are. Provisional name.
+pub const Rest = struct { conflicts: u32 = 0, notes: []const Message = &.{}, doubts: u32 = 0 };
 
 /// Appends to the messages of each file the errors in `flows`, which are
-/// those of the whole run, with borrow conflicts at the level `borrows`.
+/// those of the whole run, with borrow conflicts at the level `borrows`
+/// and doubts at `doubts`.
 /// `files` has the file of each unit. `gpa` backs what the analysis needs.
-pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const File, borrows: Level) Allocator.Error!Ignored {
+pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const File, borrows: Level, doubts: Doubts) Allocator.Error!Rest {
     const outer = timing.enter(.ownership);
     defer timing.leave(outer);
     var states = std.heap.ArenaAllocator.init(gpa);
     defer states.deinit();
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    var solver: Solver = .{ .scratch = &scratch, .arena = arena, .state_arena = states.allocator() };
+    var solver: Solver = .{ .scratch = &scratch, .arena = arena, .state_arena = states.allocator(), .files = files };
     for (flows, 0..) |flow, i| {
         const entry = try solver.by_key.getOrPutValue(solver.state_arena, flow.key, .empty);
         try entry.value_ptr.append(solver.state_arena, @intCast(i));
@@ -439,6 +504,8 @@ pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const Fil
         }
     }
     var hider: Hider = .{ .arena = solver.state_arena, .files = files };
+    // The instances of a generic function have the same doubt.
+    var doubted: std.StringHashMapUnmanaged(void) = .empty;
     for (flows, said) |flow, added| {
         const list = files[flow.key.unit].messages;
         var shown = false;
@@ -446,18 +513,30 @@ pub fn solve(gpa: Allocator, arena: Allocator, flows: []Flow, files: []const Fil
             if (m.kind == .@"error") {
                 // The note about an instance ends each of its errors.
                 if (shown) if (flow.instance) |instance| try list.append(arena, instance);
-                shown = !m.conflict or !try hider.hides(flow.key.unit, m);
+                shown = !(m.conflict or m.doubt) or !try hider.hides(flow.key.unit, m);
+                if (shown and m.doubt) {
+                    try doubted.put(solver.state_arena, try placed(solver.state_arena, flow.key.unit, m), {});
+                    shown = doubts != .count;
+                }
             }
             if (!shown) continue;
             try list.append(arena, m);
-            if (m.conflict and borrows == .warning) list.items[list.items.len - 1].kind = .warning;
+            const last = &list.items[list.items.len - 1];
+            if (m.doubt) {
+                if (doubts == .note) last.kind = .note;
+            } else if (m.conflict and borrows == .warning) last.kind = .warning;
         }
         if (shown) if (flow.instance) |instance| try list.append(arena, instance);
     }
-    return .{ .conflicts = hider.hidden.count(), .notes = try hider.tell(arena, &solver) };
+    return .{ .conflicts = hider.hidden.count(), .notes = try hider.tell(arena, &solver), .doubts = doubted.count() };
 }
 
-/// Hides the borrow conflicts that `ignore` comments cover. Provisional
+/// The message `m` of the file `unit`, as the key of a set.
+fn placed(arena: Allocator, unit: u32, m: Message) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ unit, m.offset, m.text });
+}
+
+/// Hides the borrow conflicts and doubts that `ignore` comments cover. Provisional
 /// name.
 const Hider = struct {
     arena: Allocator,
@@ -468,13 +547,13 @@ const Hider = struct {
     /// function have the same conflict.
     hidden: std.StringHashMapUnmanaged(void) = .empty,
 
-    /// Whether a comment covers the conflict `m` in the file `unit`.
+    /// Whether a comment covers the conflict or doubt `m` in the file `unit`.
     fn hides(h: *Hider, unit: u32, m: Message) Allocator.Error!bool {
         const file = h.files[unit];
         for (file.blocks, 0..) |block, i| {
             if (!annotations.ignores(file.tree, block, .borrow, m.offset)) continue;
             try h.used.put(h.arena, .{ unit, i }, {});
-            try h.hidden.put(h.arena, try std.fmt.allocPrint(h.arena, "{d}:{d}:{s}", .{ unit, m.offset, m.text }), {});
+            try h.hidden.put(h.arena, try placed(h.arena, unit, m), {});
             return true;
         }
         return false;
@@ -542,6 +621,7 @@ const Solver = struct {
     arena: Allocator,
     /// For the summaries.
     state_arena: Allocator,
+    files: []const File,
     /// The flows of each function: several for a generic one.
     by_key: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
     summaries: std.ArrayList(Summary) = .empty,
@@ -705,7 +785,33 @@ const Resource = struct {
 /// known resource points at, or a resource.
 const Root = union(enum) { storage: Cell, content: Cell, resource: u32 };
 /// If `far`, something that the values there point at.
-const Target = struct { root: Root, path: Path, far: bool = false };
+const Target = struct {
+    root: Root,
+    path: Path,
+    far: bool = false,
+    /// How much of `path` leads to a union or optional whose payload the
+    /// place is in.
+    variant: ?usize = null,
+};
+
+/// A change to some places: what it does, and to what there. Provisional
+/// name.
+const Change = struct {
+    harm: Harm = .ended,
+    /// Whether what the values there point at goes with them, or, if
+    /// `inside`, only that.
+    deep: bool = false,
+    inside: bool = false,
+    /// Whether only the payload of a union or optional there may go.
+    payload: bool = false,
+    /// Whether it fills a buffer, so that what an earlier call wrote there
+    /// is gone.
+    fills: bool = false,
+
+    fn of(m: Memory) Change {
+        return .{ .harm = m.harm, .deep = m.deep, .inside = m.inside, .payload = m.payload };
+    }
+};
 
 const Loan = struct {
     at: usize,
@@ -718,6 +824,15 @@ const Loan = struct {
     alias: bool = false,
     /// The field, if `alias`.
     source: Cell = 0,
+    /// Whether it is on what a call wrote to all of a buffer, so that the
+    /// next such call ends it. Provisional name.
+    filled: bool = false,
+    /// Whether it is that of an iterator (`Call.iterates`).
+    iterates: bool = false,
+    /// Whether zct cannot tell if the value borrows at all. Provisional name.
+    maybe: bool = false,
+    /// Whether the source of a callee without a flow says so.
+    unchecked: bool = false,
 };
 
 const Analysis = struct {
@@ -749,6 +864,8 @@ const Analysis = struct {
     ok: std.ArrayList(Flags) = .empty,
     err: std.ArrayList(Flags) = .empty,
     emptied: std.ArrayList(u32) = .empty,
+    /// Where each resource of a parameter was used up before some exit.
+    ended: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     kept: []std.ArrayList(Memory) = &.{},
     /// Whether this is the last pass, over the states of every path.
     exits: bool = false,
@@ -828,7 +945,7 @@ const Analysis = struct {
     fn isAnother(a: *Analysis, r: u32) Allocator.Error!bool {
         const c = a.resources.items[r].cell;
         if (has((try a.cell(c)).own, r)) return false;
-        try a.record(&a.changes, try a.storage(c), .deep, &.{});
+        try a.noteChange(try a.storage(c), .{ .inside = true });
         return true;
     }
 
@@ -1051,14 +1168,17 @@ const Analysis = struct {
 
     fn addTarget(a: *Analysis, loan: u32, target: Target) Allocator.Error!void {
         const targets = &a.loans.items[loan].targets;
-        for (targets.items) |t| if (std.meta.eql(t.root, target.root) and t.far == target.far and samePath(t.path, target.path)) return;
+        for (targets.items) |t| if (std.meta.eql(t.root, target.root) and t.far == target.far and t.variant == target.variant and samePath(t.path, target.path)) return;
         if (targets.items.len < 32) try targets.append(a.arena, target);
     }
 
     fn extended(a: *Analysis, targets: []const Target, path: Path) Allocator.Error![]const Target {
         if (path.len == 0) return targets;
         const out = try a.arena.dupe(Target, targets);
-        for (out) |*t| t.path = try std.mem.concat(a.arena, []const u8, &.{ t.path, path });
+        for (out) |*t| {
+            t.path = try std.mem.concat(a.arena, []const u8, &.{ t.path, path });
+            t.variant = null;
+        }
         return out;
     }
 
@@ -1111,11 +1231,31 @@ const Analysis = struct {
 
     /// Adds to `out` the memory of a parameter that `targets` are, if they
     /// are one's, for the part `holder` of the result.
-    fn record(a: *Analysis, out: *std.ArrayList(Memory), targets: []const Target, how: enum { all, deep, region }, holder: Path) Allocator.Error!void {
+    fn record(a: *Analysis, out: *std.ArrayList(Memory), targets: []const Target, how: struct { region: bool = false, maybe: bool = false }, holder: Path) Allocator.Error!void {
         for (targets) |t| {
             if (t.root != .resource) continue;
             const known = a.resources.items[t.root.resource];
-            try a.addMemory(out, .{ .param = known.param orelse continue, .path = known.path, .inner = t.path, .deep = how == .deep, .far = t.far, .region = how == .region, .holder = holder });
+            try a.addMemory(out, .{ .param = known.param orelse continue, .path = known.path, .inner = t.path, .far = t.far, .region = how.region, .maybe = how.maybe, .holder = holder, .variant = t.variant });
+        }
+    }
+
+    /// Notes that this function makes `change` to `targets`, where they are
+    /// memory of a parameter.
+    fn noteChange(a: *Analysis, targets: []const Target, change: Change) Allocator.Error!void {
+        for (targets) |t| {
+            if (t.root != .resource) continue;
+            const known = a.resources.items[t.root.resource];
+            const element = a.info(known.cell).slice or hasName(t.path, "[]");
+            try a.addMemory(&a.changes, .{
+                .param = known.param orelse continue,
+                .path = known.path,
+                .inner = t.path,
+                .far = t.far,
+                .deep = change.deep,
+                .inside = change.inside,
+                .payload = change.payload,
+                .harm = if (change.harm == .written and element) .shuffled else change.harm,
+            });
         }
     }
 
@@ -1133,14 +1273,19 @@ const Analysis = struct {
         try out.append(arena, new);
     }
 
-    /// The callee may change the memory `m` of the argument `arg`.
-    fn mayChange(a: *Analysis, arg: Arg, m: Memory) Allocator.Error!void {
+    /// The callee may change the memory `m` of the argument `arg`, and fills
+    /// it if `fills`.
+    fn mayChange(a: *Analysis, arg: Arg, m: Memory, fills: bool) Allocator.Error!void {
         const by = arg.cell orelse arg.value orelse return;
         var c = by;
         var rest = m.path;
         if (arg.address and rest.len > 0) rest = rest[1..];
         while (rest.len > 0) : (rest = rest[1..]) c = a.childIf(c, rest[0]) orelse break;
-        if (rest.len == 0) return a.invalidate(try a.memoryOf(arg, m), m.deep, by, null);
+        if (rest.len == 0) {
+            var change: Change = .of(m);
+            change.fills = fills and !arg.partial;
+            return a.invalidate(try a.memoryOf(arg, m), change, by, null);
+        }
         // Nothing here names it, so nothing here borrows from it, but the
         // caller may.
         const pointer = std.mem.eql(u8, rest[0], "*");
@@ -1149,7 +1294,7 @@ const Analysis = struct {
             const known = a.resources.items[t.root.resource];
             const path = try std.mem.concat(a.arena, []const u8, &.{ known.path, &.{"*"}, t.path, if (pointer) rest[1..] else rest });
             if (path.len > max_depth) continue;
-            try a.addMemory(&a.changes, .{ .param = known.param orelse continue, .path = path, .inner = m.inner, .deep = m.deep });
+            try a.addMemory(&a.changes, .{ .param = known.param orelse continue, .path = path, .inner = m.inner, .deep = m.deep, .harm = m.harm, .inside = m.inside, .payload = m.payload });
         }
     }
 
@@ -1163,7 +1308,11 @@ const Analysis = struct {
             try a.storage(arg.cell.?)
         else
             try a.content(part);
-        return a.extended(targets, m.inner);
+        const out = try a.extended(targets, m.inner);
+        if (m.variant) |v| for (try a.arena.dupe(Target, out), 0..) |t, i| {
+            @constCast(out)[i].variant = t.path.len - m.inner.len + v;
+        };
+        return out;
     }
 
     /// `targets`, and what the cells stored in them point at or are.
@@ -1213,6 +1362,7 @@ const Analysis = struct {
         while (at) |i| : (at = a.info(i).parent) {
             const s = try a.cell(i);
             var died = false;
+            var maybe = false;
             const spent: Spent = s.spent orelse for (s.own) |r| {
                 const state = a.resource(r);
                 const own = a.held.get(i) == r;
@@ -1220,13 +1370,15 @@ const Analysis = struct {
             } else for (s.loans) |l| {
                 if (!has(a.s.dead, l)) continue;
                 died = true;
+                maybe = a.loans.items[l].maybe;
                 break a.s.died.?;
             } else continue;
             if (a.messages != null and (try a.told.getOrPut(a.arena, .{ a.block, spent.at })).found_existing) return true;
             const name = a.info(c).name;
             const twice = if (how) |h| h.isFree() and spent.how.isFree() else false;
             const kind = if (twice) "double free" else if (spent.how.isFree()) "use after free" else "use after move";
-            if (try a.report("{s}: '{s}' is already {s}", .{ kind, name, spent.how.text() })) {
+            if (try a.report("{s}: '{s}' {s} already {s}", .{ kind, name, if (maybe) "may be" else "is", spent.how.text() })) {
+                a.messages.?.items[a.messages.?.items.len - 1].doubt = maybe;
                 if (spent.into.len > 0)
                     try a.note(spent.at, "'{s}' is {s} into '{s}' here", .{ a.info(i).name, spent.how.text(), spent.into })
                 else
@@ -1241,7 +1393,7 @@ const Analysis = struct {
     fn take(a: *Analysis, c: Cell, how: How) Allocator.Error!void {
         if (try a.use(c, how)) return;
         const targets = try std.mem.concat(a.arena, Target, &.{ try a.content(c), if (how == .deinitialized) try a.storage(c) else &.{} });
-        try a.invalidate(targets, how == .deinitialized, c, how);
+        try a.invalidate(targets, .{ .deep = how == .deinitialized }, c, how);
         try a.spend(c, .{ .at = a.at, .how = how });
     }
 
@@ -1301,16 +1453,18 @@ const Analysis = struct {
         try a.setResource(r, state);
     }
 
-    /// Reports each loan on `targets` that something still uses after this
-    /// event, which uses them up as `how` says, or changes them. A loan on
-    /// an arena ends without an error until something uses it. `by` is the
-    /// cell that the code goes through. If `deep`, what the values there
-    /// point at goes with them.
-    fn invalidate(a: *Analysis, places: []const Target, deep: bool, by: Cell, how: ?How) Allocator.Error!void {
-        try a.record(&a.changes, places, if (deep) .deep else .all, &.{});
+    /// Reports each loan on `places` that `change` ends and that something
+    /// still uses after this event, which uses them up as `how` says, or
+    /// changes them. A loan on an arena ends without an error until
+    /// something uses it. `by` is the cell that the code goes through.
+    fn invalidate(a: *Analysis, places: []const Target, made: Change, by: Cell, how: ?How) Allocator.Error!void {
+        const maybe = try a.uncertain(by);
+        var change = made;
+        if (maybe and @backingInt(change.harm) > @backingInt(Harm.unsure)) change.harm = .unsure;
+        try a.noteChange(places, change);
         if (!a.borrowing) return;
         // Most changes meet no loan that needs them.
-        var targets: ?[]const Target = if (deep) null else places;
+        var targets: ?[]const Target = if (change.deep or change.inside) null else places;
         // What leads to `by` is no other name of it.
         var mine = (try a.cell(by)).loans;
         var above = by;
@@ -1324,14 +1478,18 @@ const Analysis = struct {
             for (held) |l| {
                 if (has(mine, l)) continue;
                 const loan = a.loans.items[l];
-                const on = if (!loan.alias) on: {
-                    const all = targets orelse try a.deepened(places);
+                const hit: Hit = if (loan.alias) hit: {
+                    if (!change.deep and !change.inside or @backingInt(change.harm) < @backingInt(Harm.unsure)) continue;
+                    break :hit .{ .on = partOf(loan.targets.items, places) orelse continue, .doubt = change.harm == .unsure };
+                } else hit: {
+                    const all = targets orelse all: {
+                        const deepened_ = try a.deepened(places);
+                        break :all if (change.inside) deepened_[places.len..] else deepened_;
+                    };
                     targets = all;
-                    break :on meeting(loan.targets.items, all, how == .deinitialized) orelse continue;
-                } else if (deep)
-                    partOf(loan.targets.items, places) orelse continue
-                else
-                    continue;
+                    if (how != null) break :hit .{ .on = meeting(loan.targets.items, all, how == .deinitialized) orelse continue, .doubt = false };
+                    break :hit hitting(loan, all, change) orelse continue;
+                };
                 if (loan.region) {
                     // What an arena made stays where it is if the arena moves.
                     if (how == null or how == .moved) continue;
@@ -1344,19 +1502,51 @@ const Analysis = struct {
                 if (a.conflicts.contains(.{ a.at, l })) continue;
                 const later = try a.laterUse(c) orelse continue;
                 if (later.ending and !has(s.loans, l) or later.freeing and c != a.base(c)) continue;
-                const owner = a.rootName(on.root);
+                const owner = a.rootName(hit.on.root);
+                const verb = if (hit.doubt) "may change" else "changes";
+                const still = if (loan.maybe or maybe and how != null) "may still borrow" else "still borrows";
                 const reported = if (how) |h|
-                    try a.report("'{s}' is {s} while '{s}' still borrows from it", .{ owner, h.text(), a.info(c).name })
+                    try a.report("'{s}' is {s} while '{s}' {s} from it", .{ owner, h.text(), a.info(c).name, still })
                 else if (std.mem.startsWith(u8, owner, a.info(by).name))
-                    try a.report("'{s}' changes while '{s}' still borrows from it", .{ a.info(by).name, a.info(c).name })
+                    try a.report("'{s}' {s} while '{s}' {s} from it", .{ a.info(by).name, verb, a.info(c).name, still })
                 else
-                    try a.report("'{s}' changes through '{s}' while '{s}' still borrows from it", .{ owner, a.info(by).name, a.info(c).name });
+                    try a.report("'{s}' {s} through '{s}' while '{s}' {s} from it", .{ owner, verb, a.info(by).name, a.info(c).name, still });
                 try a.conflicts.put(a.arena, .{ a.at, l }, {});
                 if (!reported) continue;
-                if (how == null) a.messages.?.items[a.messages.?.items.len - 1].conflict = true;
+                const last = &a.messages.?.items[a.messages.?.items.len - 1];
+                last.conflict = how == null;
+                last.doubt = hit.doubt or loan.maybe or maybe;
                 try a.noteLoan(loan, c, later);
             }
         }
+    }
+
+    /// What of a loan a change ends, or only may end if `doubt`.
+    const Hit = struct { on: Target, doubt: bool };
+
+    /// What of `loan` the change `change` to `places` ends (design D1 of
+    /// `quiet-ownership`). Provisional name.
+    fn hitting(loan: Loan, places: []const Target, change: Change) ?Hit {
+        var doubt: ?Hit = null;
+        for (loan.targets.items) |t| for (places) |place| {
+            if (t.far or place.far or !std.meta.eql(t.root, place.root)) continue;
+            const elements = change.harm == .shuffled and place.path.len > 0 and std.mem.eql(u8, place.path[place.path.len - 1], "[]");
+            const path = place.path[0 .. place.path.len - @intFromBool(elements)];
+            // What the change is a part of stays where it is.
+            if (path.len > t.path.len or !samePath(path, t.path[0..path.len])) continue;
+            // It may be another variant now, or `null`.
+            const variant = if (t.variant) |v| path.len <= v else false;
+            const sure = switch (change.harm) {
+                .written => if (variant) true else continue,
+                .shuffled => variant or (loan.filled and change.fills),
+                .unsure => if (change.payload and !variant) continue else false,
+                .removed => !loan.iterates,
+                .ended => true,
+            };
+            if (sure) return .{ .on = t, .doubt = false };
+            doubt = .{ .on = t, .doubt = true };
+        };
+        return doubt;
     }
 
     fn noteLoan(a: *Analysis, loan: Loan, holder: Cell, later: Later) Allocator.Error!void {
@@ -1406,7 +1596,8 @@ const Analysis = struct {
                 .join => |j| .{ a.touches(j.from, c), false },
                 .borrow => |b| .{ a.readBy(b.of, c), a.within(c, b.to) },
                 .read => |place| .{ a.readBy(place, c), false },
-                .write => |place| .{ place.deref and a.touches(place.cell, c), false },
+                .write => |w| .{ w.place.deref and a.touches(w.place.cell, c), false },
+                .spoil => .{ false, false },
                 .assign => |x| .{ a.touches(x.from, c), a.within(c, x.to) },
                 .store => |x| .{ a.touches(x.from, c), false },
                 .take => |t| .{ a.touches(t.of, c), false },
@@ -1432,7 +1623,7 @@ const Analysis = struct {
     fn step(a: *Analysis, event: *const Event) Allocator.Error!void {
         switch (event.op) {
             .plain => |c| {
-                try a.invalidate(try a.storage(c), false, c, null);
+                try a.invalidate(try a.storage(c), .{ .harm = .written }, c, null);
                 try a.forget(c);
                 if (a.behind(c)) return a.replace(c, .{});
                 try a.lost(c, .assignment);
@@ -1462,10 +1653,14 @@ const Analysis = struct {
                 if (l.from.deref or l.from.path.len > 0) {
                     // What a value in memory points at.
                     const loan = try a.loanOf(event, false);
+                    a.loans.items[loan].maybe = try a.uncertain(l.from.cell);
                     for (try a.farther(l.from.cell)) |t| try a.addTarget(loan, t);
                     const holds = (try a.cell(l.from.cell)).holds;
                     a.borrowing = true;
-                    try a.reset(l.to, .{ .loans = try unite(a.arena, holds, try single(a.arena, loan)), .holds = holds });
+                    const loans = try unite(a.arena, holds, try single(a.arena, loan));
+                    try a.reset(l.to, .{ .loans = if (l.handle) try a.regions(try unite(a.arena, loans, (try a.cell(l.from.cell)).loans)) else loans, .holds = holds });
+                } else if (l.handle and a.info(l.from.cell).parent != null) {
+                    try a.reset(l.to, .{ .loans = try a.regions((try a.cell(l.from.cell)).loans) });
                 } else {
                     try a.copy(l.to, l.from.cell);
                     try a.named(event, l.to, l.from.cell);
@@ -1483,18 +1678,27 @@ const Analysis = struct {
             .borrow => |b| {
                 _ = try a.use(b.of.cell, null);
                 const loan = try a.loanOf(event, b.region);
+                a.loans.items[loan].maybe = try a.uncertain(b.of.cell);
                 const targets = if (b.region) try a.content(b.of.cell) else try a.targetsOf(b.of);
-                for (targets) |t| try a.addTarget(loan, t);
-                const parent = (try a.cell(b.of.cell)).loans;
+                for (targets) |t| {
+                    var place = t;
+                    if (b.above) |n| place.variant = if (n <= t.path.len) t.path.len - n else null;
+                    try a.addTarget(loan, place);
+                }
+                // What the cell points at does not end with the pointers
+                // that lead to the cell, unless an arena holds it all.
+                const leading_ = try a.leading(b.of.cell);
+                const parent = if (b.of.deref) try unite(a.arena, (try a.cell(b.of.cell)).loans, try a.regions(leading_)) else leading_;
                 a.s.dead = try without(a.arena, a.s.dead, loan);
                 a.borrowing = true;
                 try a.reset(b.to, .{ .loans = try unite(a.arena, parent, try single(a.arena, loan)) });
             },
             .read => |place| _ = try a.use(place.cell, null),
-            .write => |place| {
-                if (place.deref and try a.use(place.cell, null)) return;
-                try a.invalidate(try a.targetsOf(place), false, place.cell, null);
+            .write => |w| {
+                if (w.place.deref and try a.use(w.place.cell, null)) return;
+                try a.invalidate(try a.targetsOf(w.place), .{ .harm = w.harm }, w.place.cell, null);
             },
+            .spoil => |x| try a.invalidate(try a.targetsOf(x.of), .{ .harm = x.harm, .inside = x.inside }, x.of.cell, null),
             .assign => |x| try a.assign(event, x.to, x.from, x.origin),
             .store => |x| {
                 try a.acyclic(x.from, try a.content(x.to), a.info(x.to).name);
@@ -1555,6 +1759,40 @@ const Analysis = struct {
         try a.setCell(to, s);
     }
 
+    /// The loans of the cell `c`, and those of the pointers that lead to it.
+    fn leading(a: *Analysis, c: Cell) Allocator.Error!Set {
+        var out = (try a.cell(c)).loans;
+        var at = c;
+        while (a.behind(at)) {
+            at = a.info(at).parent.?;
+            out = try unite(a.arena, out, (try a.cell(at)).loans);
+        }
+        return out;
+    }
+
+    /// Whether zct cannot tell what the cell `c`, or a pointer that leads to
+    /// it, points at (`Loan.maybe`).
+    fn uncertain(a: *Analysis, c: Cell) Allocator.Error!bool {
+        var at = c;
+        while (true) : (at = a.info(at).parent.?) {
+            const s = try a.cell(at);
+            const all = s.own.len == 0 and s.loans.len > 0 and for (s.loans) |l| {
+                if (!a.loans.items[l].maybe) break false;
+            } else true;
+            if (all) return true;
+            if (!a.behind(at)) return false;
+        }
+    }
+
+    /// Those of `loans` that are on an arena.
+    fn regions(a: *Analysis, loans: Set) Allocator.Error!Set {
+        var out: Set = &.{};
+        for (loans) |l| if (a.loans.items[l].region) {
+            out = try unite(a.arena, out, try single(a.arena, l));
+        };
+        return out;
+    }
+
     /// The part of `to` that `part` is of `from`.
     fn sameIn(a: *Analysis, part: Cell, from: Cell, to: Cell) Allocator.Error!Cell {
         if (part == from) return to;
@@ -1600,10 +1838,12 @@ const Analysis = struct {
             const entry = try a.older.getOrPut(a.arena, .{ l, new });
             if (!entry.found_existing) {
                 entry.value_ptr.* = @intCast(a.loans.items.len);
-                try a.loans.append(a.arena, .{ .at = loan.at, .region = loan.region, .alias = loan.alias, .source = loan.source });
+                var copied = loan;
+                copied.targets = .empty;
+                try a.loans.append(a.arena, copied);
             }
             const other = entry.value_ptr.*;
-            for (loan.targets.items) |t| try a.addTarget(other, if (std.meta.eql(t.root, .{ .resource = new })) .{ .root = .{ .resource = new + 1 }, .path = t.path, .far = t.far } else t);
+            for (loan.targets.items) |t| try a.addTarget(other, if (std.meta.eql(t.root, .{ .resource = new })) .{ .root = .{ .resource = new + 1 }, .path = t.path, .far = t.far, .variant = t.variant } else t);
             out = try unite(a.arena, try without(a.arena, out, l), try single(a.arena, other));
         }
         return out;
@@ -1692,17 +1932,20 @@ const Analysis = struct {
                 if (a.conflicts.contains(.{ a.at, l })) continue;
                 const later = try a.laterUse(holder) orelse continue;
                 try a.conflicts.put(a.arena, .{ a.at, l }, {});
+                const maybe = a.loans.items[l].maybe;
                 const reported = if (later.leaving and a.info(a.base(holder)).temporary)
-                    try a.report("the returned value points into '{s}', which ends when '{s}' returns", .{ a.info(c).name, a.flow.name })
+                    try a.report("the returned value {s} into '{s}', which ends when '{s}' returns", .{ if (maybe) "may point" else "points", a.info(c).name, a.flow.name })
                 else
-                    try a.report("'{s}' ends while '{s}' still points into it", .{ a.info(c).name, a.info(holder).name });
-                if (reported) try a.noteLoan(a.loans.items[l], holder, later);
+                    try a.report("'{s}' ends while '{s}' {s} into it", .{ a.info(c).name, a.info(holder).name, if (maybe) "may still point" else "still points" });
+                if (!reported) continue;
+                a.messages.?.items[a.messages.?.items.len - 1].doubt = maybe;
+                try a.noteLoan(a.loans.items[l], holder, later);
             }
         }
     }
 
     fn assign(a: *Analysis, event: *const Event, to: Cell, from: Cell, origin: ?Cell) Allocator.Error!void {
-        try a.invalidate(try a.storage(to), false, to, null);
+        try a.invalidate(try a.storage(to), .{ .harm = .written }, to, null);
         try a.forget(to);
         if (a.behind(to)) {
             try a.acyclic(from, try a.storage(to), a.info(to).name);
@@ -1726,7 +1969,7 @@ const Analysis = struct {
             const flags = a.resource(r).flags;
             if (a.resources.items[r].param != null or !flags.contains(.live)) return;
         }
-        try a.invalidate(try a.storage(moved), true, moved, .moved);
+        try a.invalidate(try a.storage(moved), .{ .deep = true }, moved, .moved);
         try a.reset(moved, .{ .spent = .{ .at = a.at, .how = .moved, .into = a.info(to).name } });
     }
 
@@ -1748,7 +1991,7 @@ const Analysis = struct {
     /// longer what the caller gave.
     fn replace(a: *Analysis, c: Cell, with: CellState) Allocator.Error!void {
         try a.reset(c, with);
-        if (a.held.get(c)) |r| if (isUsedUp(a.resource(r).flags)) try a.record(&a.changes, try a.storage(c), .deep, &.{});
+        if (a.held.get(c)) |r| if (isUsedUp(a.resource(r).flags)) try a.noteChange(try a.storage(c), .{ .inside = true });
         for (try a.partsOf(c)) |part| {
             const r = a.held.get(part) orelse continue;
             const state = a.resource(r);
@@ -1769,7 +2012,7 @@ const Analysis = struct {
             for (s.own) |r| {
                 try a.keep(r, owned);
                 if (owned) continue;
-                if (a.resources.items[r].param) |p| if (!hasName(a.resources.items[r].path, "*")) try a.record(&a.kept[p], into, .all, &.{});
+                if (a.resources.items[r].param) |p| if (!hasName(a.resources.items[r].path, "*")) try a.record(&a.kept[p], into, .{}, &.{});
                 const loan = try a.loanOf(event, false);
                 try a.addTarget(loan, .{ .root = .{ .resource = r }, .path = &.{} });
                 a.borrowing = true;
@@ -1783,6 +2026,8 @@ const Analysis = struct {
     /// points at leads there: the two would then point at each other.
     fn acyclic(a: *Analysis, from: Cell, into: []const Target, to: []const u8) Allocator.Error!void {
         if (a.messages == null) return;
+        // What the library links up itself, it also takes apart.
+        for ((try a.cell(from)).loans) |l| if (a.loans.items[l].unchecked) return;
         var reached: std.ArrayList(Target) = .empty;
         try reached.appendSlice(a.arena, try a.content(from));
         const known = try std.mem.concat(a.arena, Cell, &.{ a.s.cells.keys(), a.nested.items });
@@ -1876,9 +2121,11 @@ const Analysis = struct {
                 continue;
             }
             if (arg.takes) if (arg.cell) |x| try a.take(x, .passed);
-            if (callee == null) {
-                if (arg.mutable) try a.invalidate(try a.memoryOf(arg, .{ .param = 0 }), arg.container, (arg.cell orelse arg.value).?, null);
-            } else for (use_.changes) |m| try a.mayChange(arg, m);
+            for (if (callee == null) arg.changes else use_.changes) |m| {
+                // What it leads to needs a name for what that points at.
+                if (callee == null and m.inside) _ = try a.argumentPart(arg, try std.mem.concat(a.arena, []const u8, &.{ m.path, &.{"*"}, m.inner }));
+                try a.mayChange(arg, m, givesBack(if (callee) |s| s.from else arg.gives, @intCast(i), m));
+            }
             for (use_.emptied) |path| {
                 const part = try a.argumentPart(arg, path) orelse continue;
                 for ((try a.cell(part)).own) |r| {
@@ -1923,8 +2170,8 @@ const Analysis = struct {
                 }
             } else if (arg.lost) {
                 for (try a.ownParts(value)) |part| for ((try a.cell(part)).own) |r| try a.keep(r, false);
-            } else if (arg.kept) for (c.args, 0..) |other, j| {
-                if (i != j and other.mutable) try a.holdIn(event, other.cell orelse continue, value, try a.memoryOf(other, .{ .param = 0 }));
+            } else if (arg.kept != 0) for (c.args, 0..) |other, j| {
+                if (j < 32 and arg.kept & @as(u32, 1) << @intCast(j) != 0) try a.holdIn(event, other.cell orelse continue, value, try a.memoryOf(other, .{ .param = 0 }));
             };
         }
         const to = c.to orelse return;
@@ -1940,6 +2187,7 @@ const Analysis = struct {
         if (callee) |s| for (s.from, 1..) |m, n| {
             if (m.holder.len == 0) result.loans = try unite(a.arena, result.loans, try a.pointsAt(event, c, m, n));
         };
+        var given: usize = 0;
         if (callee == null) for (c.borrows) |i| {
             const loan = try a.loanOf(event, false);
             for (try a.memoryOf(c.args[i], .{ .param = i })) |t| try a.addTarget(loan, t);
@@ -1958,6 +2206,13 @@ const Analysis = struct {
             }
             // It ends with what leads to the container, too.
             if (!c.args[0].address) result.loans = try unite(a.arena, result.loans, (try a.cell(x)).loans);
+        };
+        if (callee == null and !c.owned) for (c.args, 0..) |arg, i| {
+            for (arg.gives) |m| {
+                given += 1;
+                if (c.inside and i == 0) continue;
+                result.loans = try unite(a.arena, result.loans, try a.pointsAt(event, c, m, given));
+            }
         };
         result.fails = c;
         try a.reset(to, result);
@@ -1981,19 +2236,48 @@ const Analysis = struct {
         }
     }
 
+    /// Whether a callee whose result points at `from` gives back what it
+    /// writes to the memory `m` of its parameter `param`, as one that fills a
+    /// buffer does.
+    fn givesBack(from: []const Memory, param: u32, m: Memory) bool {
+        if (m.harm != .shuffled) return false;
+        // What an unchecked one fills is beyond what the argument is.
+        if (m.inside) return true;
+        for (from) |f| {
+            if (f.param == param and !f.region and samePath(f.path, m.path)) return true;
+        }
+        return false;
+    }
+
     /// The loans of the part of the result of the call `c` that points at the
     /// memory `m` of an argument, its loan number `n`.
     fn pointsAt(a: *Analysis, event: *const Event, c: *const Call, m: Memory, n: usize) Allocator.Error!Set {
         const arg = c.args[m.param];
+        if (arg.handle) return if (arg.value) |x| (try a.cell(x)).loans else &.{};
         const loan = try a.loanFor(event, m.region, n);
+        a.loans.items[loan].maybe = m.maybe or if (arg.value orelse arg.cell) |x| try a.uncertain(x) else false;
+        a.loans.items[loan].unchecked = c.callee == null;
+        const changes = if (c.callee) |key| a.solver.summaryOf(key).?.uses[m.param].changes else arg.changes;
+        a.loans.items[loan].iterates = c.iterates;
+        a.loans.items[loan].filled = !arg.partial and for (changes) |change| {
+            if (change.harm == .shuffled and (change.inside or samePath(change.path, m.path))) break true;
+        } else false;
         for (try a.memoryOf(arg, m)) |t| try a.addTarget(loan, t);
         a.borrowing = true;
-        var out = try single(a.arena, loan);
+        const out = try single(a.arena, loan);
         const source = if (m.path.len == 0) arg.value else try a.argumentPart(arg, m.path);
-        for ((try a.cell(source orelse return out)).loans) |l| {
-            if (a.loans.items[l].region or !arg.address) out = try unite(a.arena, out, try single(a.arena, l));
+        const loans = try a.leading(source orelse return out);
+        if (m.maybe) {
+            // What the argument borrows from, this only may.
+            for (loans) |l| if (a.loans.items[l].region) {
+                const region = try a.loanFor(event, true, n);
+                a.loans.items[region].maybe = true;
+                for (a.loans.items[l].targets.items) |t| try a.addTarget(region, t);
+            } else for (a.pointees(l)) |t| try a.addTarget(loan, t);
+            const region = a.loan_of.get(.{ event, true, n }) orelse return out;
+            return unite(a.arena, out, try single(a.arena, region));
         }
-        return out;
+        return unite(a.arena, out, if (arg.address and m.path.len == 0) try a.regions(loans) else loans);
     }
 
     /// The call `c` failed: it has not used up what it uses up only where
@@ -2021,7 +2305,7 @@ const Analysis = struct {
             if (arg.empties or use_.emptied.len > 0) if (arg.cell) |x| for ((try a.cell(if (arg.address) x else a.childIf(x, "*") orelse x)).own) |r| {
                 if (a.resource(r).emptied == c) try a.setResource(r, .{ .flags = .initOne(.live) });
             };
-            if (!(if (callee != null) use_.kept.len > 0 else arg.kept or arg.lost)) continue;
+            if (!(if (callee != null) use_.kept.len > 0 else arg.kept != 0 or arg.lost)) continue;
             for (try a.ownParts(arg.value orelse continue)) |part| for ((try a.cell(part)).own) |r| {
                 var state = a.resource(r);
                 if (!state.flags.contains(.lent) or a.resources.items[r].param != null) continue;
@@ -2062,7 +2346,7 @@ const Analysis = struct {
                             given = try unite(a.arena, given, try single(a.arena, r));
                             try a.gives(part, v, false);
                             if (!has(a.emptied.items, r)) try a.emptied.append(a.arena, r);
-                        } else try a.record(&a.from, &.{.{ .root = .{ .resource = r }, .path = &.{} }}, .all, path);
+                        } else try a.record(&a.from, &.{.{ .root = .{ .resource = r }, .path = &.{} }}, .{}, path);
                         continue;
                     }
                     if (state.flags.contains(.live) or state.flags.contains(.idle)) {
@@ -2082,7 +2366,7 @@ const Analysis = struct {
                 for (try unite(a.arena, s.loans, s.holds)) |l| {
                     var others: std.ArrayList(Target) = .empty;
                     for (a.pointees(l)) |t| if (t.root != .resource or !has(given, t.root.resource)) try others.append(a.arena, t);
-                    try a.record(&a.from, others.items, if (a.loans.items[l].region) .region else .all, path);
+                    try a.record(&a.from, others.items, .{ .region = a.loans.items[l].region, .maybe = a.loans.items[l].maybe }, path);
                 }
             }
         };
@@ -2093,6 +2377,7 @@ const Analysis = struct {
             const r: u32 = @intCast(i);
             while (list.items.len <= r) try list.append(a.arena, .empty);
             const flags = a.resource(r).flags;
+            if (isUsedUp(flags)) if (a.resource(r).spent) |spent| try a.ended.put(a.arena, r, spent.at);
             list.items[r].setUnion(if (isUsedUp(flags) and try a.isAnother(r)) .initOne(.replaced) else flags);
         }
     }
@@ -2120,7 +2405,7 @@ const Analysis = struct {
     /// left out: it is new.
     fn sources(a: *Analysis) Allocator.Error!void {
         var from: Set = &.{};
-        for (a.from.items) |m| if (!m.region) {
+        for (a.from.items) |m| if (!m.region and !m.maybe) {
             from = try unite(a.arena, from, try single(a.arena, m.param));
         };
         const lines = a.flow.borrows;
@@ -2138,6 +2423,34 @@ const Analysis = struct {
         const first = a.paramName(from[0]);
         const second = a.paramName(from[1]);
         _ = try a.report("the result of '{s}' may point into '{s}' or '{s}': say which with '//@ ensures |r| borrows(r, {s})' or '//@ ensures |r| borrows(r, {s})', or both", .{ a.flow.name, first, second, first, second });
+    }
+
+    /// Whether a part of the parameter `param`, such as a tag, decides if the
+    /// code at `at` runs: a condition around it, or one before it that may
+    /// return. Provisional name.
+    fn tagged(a: *Analysis, param: u32, at: usize) bool {
+        const tree = a.solver.files[a.flow.key.unit].tree;
+        const function: Ast.Node.Index = @fromBackingInt(a.flow.key.node);
+        const end = tree.tokenStart(tree.lastToken(function));
+        const name = a.paramName(param);
+        for (@as(usize, a.flow.key.node) + 1..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) == .fn_decl) break;
+            const condition = if (tree.fullIf(node)) |full| full.ast.cond_expr else if (tree.fullSwitch(node)) |full| full.ast.condition else continue;
+            const start = tree.tokenStart(tree.firstToken(node));
+            if (start > at or start > end) continue;
+            const last = tree.lastToken(node);
+            var decides = at <= tree.tokenStart(last);
+            var token = tree.lastToken(condition);
+            while (!decides and token < last) : (token += 1) decides = tree.tokenTag(token) == .keyword_return;
+            if (!decides) continue;
+            for (tree.firstToken(condition)..tree.lastToken(condition)) |t| {
+                const first: Ast.TokenIndex = @intCast(t);
+                if (tree.tokenTag(first) != .identifier or !std.mem.eql(u8, tree.tokenSlice(first), name)) continue;
+                if (tree.tokenTag(first - 1) != .period and (tree.tokenTag(first + 1) == .period or tree.tokenTag(first + 1) == .period_asterisk)) return true;
+            }
+        }
+        return false;
     }
 
     fn paramName(a: *Analysis, param: u32) []const u8 {
@@ -2159,7 +2472,9 @@ const Analysis = struct {
                 try out.append(arena, try copyPath(arena, known.path));
                 if (deinit or !(exits[r].contains(.held) or exits[r].contains(.replaced) or exits[r].contains(.out))) continue;
                 a.at = a.flow.at;
-                _ = try a.report("'{s}' uses up '{s}' on some paths only, so its caller cannot know who owns it", .{ a.flow.name, known.name });
+                const doubt = if (a.ended.get(@intCast(r))) |at| a.tagged(p, at) else false;
+                if (!try a.report("'{s}' uses up '{s}' on some paths only, so its caller {s} know who owns it", .{ a.flow.name, known.name, if (doubt) "may not" else "cannot" })) continue;
+                a.messages.?.items[a.messages.?.items.len - 1].doubt = doubt;
             }
         }
         if (a.messages != null) try a.sources();

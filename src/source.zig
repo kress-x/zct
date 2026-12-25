@@ -36,6 +36,9 @@ pub const Message = struct {
     /// Whether it is a borrow conflict, which a comment may hide and an
     /// option may turn into a warning. Provisional name.
     conflict: bool = false,
+    /// Whether it is a doubt: zct cannot tell whether it is an error.
+    /// Provisional name.
+    doubt: bool = false,
 
     pub const Kind = enum { @"error", warning, note, suggestion };
 };

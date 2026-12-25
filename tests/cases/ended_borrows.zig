@@ -1,0 +1,276 @@
+// options: --doubts error
+//! What ends a borrow (ownership spec, "What ends a borrow", "Doubts",
+//! "Functions that are not checked", "Owners named by a tag" and "Copied
+//! handles"). Doubts are errors that say `may` here, so that each has its
+//! place.
+//@ check
+const std = @import("std");
+const unread = @import("lib/unread.zig");
+const Allocator = std.mem.Allocator;
+const Reader = std.Io.Reader;
+
+const Item = struct { id: u32 = 0, tag: u8 = 0 };
+const Items = std.ArrayList(Item);
+const Map = std.AutoHashMapUnmanaged(u32, u32);
+
+// Errors: what the pointer points at is gone.
+
+/// Spec scenario "List that grows".
+fn grows(gpa: Allocator, list: *Items) !void {
+    // expect: 23:9: error: 'list' changes while 'p' still borrows from it
+    if (list.items.len == 0) return;
+    const p = &list.items[0];
+    try list.append(gpa, .{});
+    p.id = 5;
+}
+
+/// Spec scenario "Item removed".
+fn itemRemoved(list: *Items) u32 {
+    // expect: 32:9: error: 'list' changes while 'first' still borrows from it
+    if (list.items.len == 0) return 0;
+    const first = &list.items[0];
+    _ = list.orderedRemove(0);
+    return first.id;
+}
+
+/// Spec scenario "Map value removed".
+fn valueRemoved(map: *Map) u32 {
+    // expect: 40:9: error: 'map' changes while 'p' still borrows from it
+    const p = map.getPtr(1) orelse return 0;
+    _ = map.remove(1);
+    return p.*;
+}
+
+/// Spec scenario "Reader that goes on".
+fn readsOn(r: *Reader) !u8 {
+    // expect: 48:13: error: 'r' changes while 'a' still borrows from it
+    const a = try r.take(4);
+    _ = try r.take(4);
+    if (a.len == 0) return 0;
+    return a[0];
+}
+
+/// Spec scenario "Buffer filled twice".
+fn filledTwice(buf: []u8, x: u32, y: u32) !usize {
+    // expect: 57:19: error: 'buf' changes while 'a' still borrows from it
+    const a = try std.fmt.bufPrint(buf, "{d}", .{x});
+    const b = try std.fmt.bufPrint(buf, "{d}", .{y});
+    return a.len +| b.len;
+}
+
+const Chunk = struct { bytes: [4]u8 = @splat(0), used: u8 = 0 };
+const Stream = struct {
+    chunk: ?Chunk = null,
+    pool: Items = .empty,
+    n: u32 = 0,
+    full: bool = false,
+
+    fn drop(self: *Stream) void {
+        self.chunk = null;
+    }
+
+    fn fill(self: *Stream) void {
+        self.full = true;
+    }
+};
+
+/// Spec scenario "Payload of an optional".
+fn payload(self: *Stream) u8 {
+    // expect: 82:5: error: 'self' changes while 'c' still borrows from it
+    if (self.chunk == null) return 0;
+    const c = &self.chunk.?;
+    self.drop();
+    return c.used;
+}
+
+// Nothing: what the pointer points at is still there.
+
+/// Spec scenario "Another field".
+fn anotherField(self: *Stream) usize {
+    const pool = &self.pool;
+    self.fill();
+    return pool.items.len;
+}
+
+/// Spec scenario "Same place through another name".
+fn samePlace(self: *Stream) u32 {
+    const p = &self.n;
+    self.n = 4;
+    return p.*;
+}
+
+/// Spec scenario "Pointer to the container".
+fn container(gpa: Allocator, self: *Stream) !usize {
+    const l = &self.pool;
+    try self.pool.append(gpa, .{});
+    return l.items.len;
+}
+
+/// Growing the capacity first is what keeps a pointer right.
+fn withinCapacity(gpa: Allocator, list: *Items) !u32 {
+    try list.ensureUnusedCapacity(gpa, 2);
+    list.appendAssumeCapacity(.{});
+    if (list.items.len == 0) return 0;
+    const p = &list.items[0];
+    list.appendAssumeCapacity(.{});
+    return p.id;
+}
+
+/// A value that `get` copied is no part of the map.
+fn copied(map: *Map) u32 {
+    const v = map.get(1) orelse return 0;
+    _ = map.remove(1);
+    return v;
+}
+
+/// Spec scenario "Allocator kept in the object".
+const Parser = struct {
+    gpa: Allocator,
+    bytes: []u8,
+
+    fn deinit(self: *Parser) void {
+        self.gpa.free(self.bytes);
+    }
+
+    fn destroy(self: *Parser) void {
+        const gpa = self.gpa;
+        self.deinit();
+        gpa.destroy(self);
+    }
+};
+
+// Doubts: zct cannot tell.
+
+/// Spec scenario "Function without source".
+fn withoutSource(list: *Items, visit: *const fn (*Items) void) usize {
+    // expect: 148:5: error: 'list' may change while 'part' still borrows from it
+    const part = list.items[0..];
+    visit(list);
+    return part.len;
+}
+
+/// Spec scenario "Bytes in place".
+fn inPlace(line: []u8) u8 {
+    // expect: 157:5: error: 'line' may change through 'line[0..4]' while 'key' still borrows from it
+    if (line.len < 8) return 0;
+    const key = line[0..4];
+    @memmove(line[0..4], line[4..8]);
+    return key[0];
+}
+
+extern fn successor(item: *Item) *Item;
+
+/// What a function without source returns may point into its argument, if
+/// their types allow it.
+fn mayGiveBack(gpa: Allocator) !u32 {
+    // expect: 170:5: error: 'p' is destroyed while 'q' may still borrow from it
+    const p = try gpa.create(Item);
+    p.* = .{};
+    const q = successor(p);
+    gpa.destroy(p);
+    return q.id;
+}
+
+fn mayGiveBackOfArena(gpa: Allocator) !u32 {
+    // expect: 182:12: error: use after free: 'q' may be already deinitialized
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const p = try arena.allocator().create(Item);
+    p.* = .{};
+    const q = successor(p);
+    arena.deinit();
+    return q.id;
+}
+
+/// Spec scenario "Doubt settled".
+fn settled(list: *Items, sort: *const fn (*Items) void) usize {
+    const part = list.items[0..];
+    //@ ignore borrow "sort() moves nothing here"
+    sort(list);
+    return part.len;
+}
+
+// Functions that are not checked.
+
+/// Spec scenario "Reader of a slice".
+fn onlyRead(buf: []u8) usize {
+    const part = buf[0..];
+    const n = unread.sum(buf);
+    return part.len +| n;
+}
+
+/// Spec scenario "Function that frees".
+fn frees(gpa: Allocator, list: *std.ArrayList(u32)) usize {
+    // expect: 206:5: error: 'list' changes while 'part' still borrows from it
+    const part = list.items[0..];
+    unread.release(gpa, list);
+    return part.len;
+}
+
+/// One that writes the elements leaves a doubt.
+fn writes(buf: []u8) usize {
+    // expect: 214:5: error: 'buf' may change while 'part' still borrows from it
+    const part = buf[0..];
+    unread.zero(buf);
+    return part.len;
+}
+
+// Owners named by a tag.
+
+const Buffer = struct { kind: enum { heap, borrowed }, data: []u8 };
+
+/// Spec scenario "Tag that says who owns it".
+fn byTag(gpa: Allocator, buffer: *Buffer) void {
+    // expect: 223:4: error: 'byTag' uses up 'buffer.data' on some paths only, so its caller may not know who owns it
+    switch (buffer.kind) {
+        .heap => gpa.free(buffer.data),
+        .borrowed => {},
+    }
+}
+
+/// Spec scenario "Other condition".
+fn byOther(gpa: Allocator, buf: []u8, done: bool) void {
+    // expect: 232:4: error: 'byOther' uses up 'buf' on some paths only, so its caller cannot know who owns it
+    if (done) gpa.free(buf);
+}
+
+// What a callee keeps.
+
+/// Spec scenario "Struct that is read".
+fn readsStruct(data: []const u8) !unread.Row {
+    var reader: Reader = .fixed(data);
+    return try unread.readStruct(&reader, unread.Row);
+}
+
+/// The names that a directory's iterator gives lie in its buffer.
+fn lastName(io: std.Io, dir: std.Io.Dir) !usize {
+    // expect: 250:16: error: 'it' changes while 'last' still borrows from it
+    var it = dir.iterate();
+    var last: []const u8 = "";
+    while (try it.next(io)) |entry| last = entry.name;
+    return last.len;
+}
+
+/// Spec scenario "Memory that a callee keeps".
+fn keepsName(gpa: Allocator, names: *unread.Names) !void {
+    const name = try gpa.alloc(u8, 4);
+    names.set(name);
+}
+
+// Values without a name.
+
+/// Spec scenario "Method of a returned value": it lives as long as the block.
+fn rowOf() usize {
+    const cells = unread.makeRow().all();
+    return cells.len;
+}
+
+/// Spec scenario "Pointer out of a block".
+fn outOfBlock() usize {
+    // expect: 273:9: error: 'row' ends while 'blk: { const row = unread.makeRow(); break :blk row.all(); }' still points into it
+    const cells = blk: {
+        const row = unread.makeRow();
+        break :blk row.all();
+    };
+    return cells.len;
+}

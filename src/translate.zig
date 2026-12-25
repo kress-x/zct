@@ -71,7 +71,7 @@
 //! enums and bools, blocks, `while` and `for` over slices and ranges, with
 //! a continue expression, `else` and a label, `break` and `continue`,
 //! calls to the file's functions, `assert`, `comptime assert` and
-//! blocks, `@memcpy`, `unreachable`, `return` and ghost code of `const`,
+//! blocks, `@memcpy`, `@memmove`, `unreachable`, `return` and ghost code of `const`,
 //! `if`, `switch`, blocks, `assert` and `unreachable`, with expressions
 //! of parameters, locals, the file's integer constants, integer, char, bool and enum literals, `+`, `-`, `*`, their wrapping
 //! forms, `/`, `%`, `<<`, `>>`, unary `-` and `-%`, `@divTrunc`,
@@ -98,6 +98,7 @@ const timing = @import("timing.zig");
 const totality = @import("totality.zig");
 const Message = @import("source.zig").Message;
 const ownership = @import("ownership.zig");
+const effects = @import("effects.zig");
 const flow = @import("flow.zig");
 const Escalation = @import("escalation.zig").Escalation;
 
@@ -155,6 +156,10 @@ pub const Units = struct {
     /// name.
     classified: ?[]const totality.Classification = null,
     table: ?*const Table = null,
+    /// What functions without a flow do, as code first calls each, and the
+    /// lock for it. Provisional names.
+    effects: effects.Known = .empty,
+    effects_lock: Io.Mutex = .init,
     /// What the ownership passes analyze: a flow for each checked function
     /// that zct could translate. Provisional name.
     flows: std.ArrayList(ownership.Flow) = .empty,
@@ -285,6 +290,8 @@ pub const ContainerDecl = struct {
     /// For one in the body of a function, the names of the `comptime T: type`
     /// parameters of the functions around it, which its code may name.
     outer: ?[]const []const u8 = null,
+    /// What each function, `const` and `var` that it declares is called.
+    members: std.StringHashMapUnmanaged(Node.Index) = .empty,
 };
 
 /// The containers that `tree` declares, the file's own struct included,
@@ -295,7 +302,13 @@ pub fn containersOf(arena: Allocator, tree: Ast) Allocator.Error![]const Contain
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
-        if (tree.fullContainerDecl(&buffer, node) != null) try containers.append(arena, .{ .node = node });
+        if (tree.fullContainerDecl(&buffer, node)) |full| {
+            var container: ContainerDecl = .{ .node = node };
+            for (full.ast.members) |member| {
+                _ = try container.members.getOrPutValue(arena, memberName(tree, member) orelse continue, member);
+            }
+            try containers.append(arena, container);
+        }
         if (tree.nodeTag(node) == .fn_decl) try functions.append(arena, node);
     }
     for (containers.items) |*container| {
@@ -829,7 +842,7 @@ fn memberAt(tree: Ast, containers: []const ContainerDecl, token: Ast.TokenIndex,
     for (containers) |c| {
         const container = c.node;
         if (token < tree.firstToken(container) or token > tree.lastToken(container)) continue;
-        if (memberIn(tree, container, name)) |member| return .{ .decl = member, .container = container };
+        if (c.members.get(name)) |member| return .{ .decl = member, .container = container };
     }
     return null;
 }
@@ -1133,7 +1146,7 @@ fn bindingsText(arena: Allocator, bindings: []const TypeBinding) Allocator.Error
 
 /// How Zig spells `ty`. The name of a type is its source, which in a
 /// generic function may name a parameter, as `[]const T` does.
-fn typeText(arena: Allocator, ty: Type) Allocator.Error![]const u8 {
+pub fn typeText(arena: Allocator, ty: Type) Allocator.Error![]const u8 {
     return switch (ty) {
         .slice => |s| std.fmt.allocPrint(arena, "[]{s}{s}", .{ if (s.mutable) "" else "const ", try typeText(arena, s.elem.*) }),
         .array => |a| if (a.named) |constant|
@@ -1187,7 +1200,7 @@ fn declLiteral(tree: Ast, node: Node.Index) bool {
 }
 
 /// Whether `param` is `comptime T: type`.
-fn typeParameter(tree: Ast, param: Ast.full.FnProto.Param) bool {
+pub fn typeParameter(tree: Ast, param: Ast.full.FnProto.Param) bool {
     const token = param.comptime_noalias orelse return false;
     if (tree.tokenTag(token) != .keyword_comptime) return false;
     return isType(tree, param.type_expr orelse return false);
@@ -2677,7 +2690,7 @@ pub const Type = union(enum) {
     /// other, found in one walk over the two, since a check each way at
     /// each level takes time exponential in how deep types nest, which a
     /// generic function that calls itself with `?T` makes them.
-    fn same(a: Type, b: Type) bool {
+    pub fn same(a: Type, b: Type) bool {
         return switch (a) {
             .comptime_int => b == .comptime_int,
             .int => |x| b == .int and x.within(b.int) and b.int.within(x),
@@ -2801,7 +2814,7 @@ fn pointsNowhere(tree: Ast, token: Ast.TokenIndex, owner: Owner) bool {
             const callee = tree.tokenSlice(open - 1);
             switch (tree.tokenTag(open - 1)) {
                 .keyword_for => return true,
-                .builtin => return std.mem.eql(u8, callee, "@memcpy") or std.mem.eql(u8, callee, "@memset"),
+                .builtin => return std.mem.eql(u8, callee, "@memcpy") or std.mem.eql(u8, callee, "@memmove") or std.mem.eql(u8, callee, "@memset"),
                 .identifier => {
                     if (open < 3 or tree.tokenTag(open - 2) != .period) return false;
                     if (!std.mem.eql(u8, callee, "free") and !std.mem.eql(u8, callee, "destroy")) return false;
@@ -3695,7 +3708,7 @@ fn opOf(tag: Node.Tag) ?Op {
 
 /// Whether a node of kind `tag` assigns its right operand to its left one,
 /// as `=` and `+=` do.
-fn isAssignmentNode(tag: Node.Tag) bool {
+pub fn isAssignmentNode(tag: Node.Tag) bool {
     return switch (tag) {
         .assign, .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_mod => true,
         .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_xor, .assign_bit_or => true,
@@ -4082,7 +4095,7 @@ pub const Translation = struct {
     }
 
     /// The tree of the unit `u`, or the std table's.
-    fn sourceOf(t: *Translation, u: u32) Allocator.Error!*const Source {
+    pub fn sourceOf(t: *Translation, u: u32) Allocator.Error!*const Source {
         if (u == Table.std_unit) return t.table_source;
         const entry = try t.unit_sources.getOrPut(t.c.arena, u);
         if (!entry.found_existing) {
@@ -4110,7 +4123,7 @@ pub const Translation = struct {
         const tree = t.file.unitAt(u).tree;
         for (t.file.unitAt(u).containers) |container| {
             if (!encloses(tree, container.node, at)) continue;
-            const decl = memberIn(tree, container.node, name) orelse continue;
+            const decl = container.members.get(name) orelse continue;
             return .{ .unit = u, .container = container.node, .decl = decl };
         }
         return null;
@@ -4253,7 +4266,7 @@ pub const Translation = struct {
             };
             if (c.table()) c = try t.twinOf(c) orelse return null;
         }
-        const decl = memberIn((try t.sourceOf(c.unit)).tree, c.node, names[names.len - 1]) orelse return null;
+        const decl = try t.memberNode(c.unit, c.node, names[names.len - 1]) orelse return null;
         return .{ .unit = c.unit, .container = c.node, .decl = decl, .args = c.args };
     }
 
@@ -4339,10 +4352,18 @@ pub const Translation = struct {
         return t.functionNamed(init);
     }
 
+    /// The member of the container `node` of the unit `u` that declares
+    /// `name`, if one does.
+    fn memberNode(t: *Translation, u: u32, node: Node.Index, name: []const u8) Allocator.Error!?Node.Index {
+        if (u == Table.std_unit) return memberIn(t.file.table.tree, node, name);
+        for (t.file.unitAt(u).containers) |container| if (container.node == node) return container.members.get(name);
+        return null;
+    }
+
     /// The member called `name` of the container `c`: the std table's, if
     /// it has one, or else the standard library's.
     pub fn memberOf(t: *Translation, c: Type.Container, name: []const u8) Allocator.Error!?Declared {
-        const decl = memberIn((try t.sourceOf(c.unit)).tree, c.node, name) orelse {
+        const decl = try t.memberNode(c.unit, c.node, name) orelse {
             if (!c.table()) return null;
             if (try t.twinOf(c)) |twin| return t.memberOf(twin, name);
             return if (c.args.len > 0) null else t.libraryMember(try std.fmt.allocPrint(t.c.arena, "{s}.{s}", .{ c.name, name }));
@@ -4402,7 +4423,7 @@ pub const Translation = struct {
 
     /// The type that the type expression `node` names. One zct cannot read
     /// is unknown by its source.
-    fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!Type {
+    pub fn typeOf(t: *Translation, node: Node.Index) Allocator.Error!Type {
         return try t.readType(node) orelse
             .{ .unknown = .{ .name = try collapsed(t.file.arena, t.text(node)), .unit = t.source.unit } };
     }
@@ -6273,7 +6294,7 @@ pub const Translation = struct {
                     if (std.mem.eql(u8, name, builtin)) return null;
                 }
                 const set = std.mem.eql(u8, name, "@memset");
-                if ((!set and !std.mem.eql(u8, name, "@memcpy")) or params.len != 2) return t.unsupported(node);
+                if ((!set and !std.mem.eql(u8, name, "@memcpy") and !std.mem.eql(u8, name, "@memmove")) or params.len != 2) return t.unsupported(node);
                 if (ghost) return t.failAt(tree.nodeMainToken(node), "ghost code cannot write to '{s}'", .{t.text(params[0])});
                 if (set) try t.memset(node, params[0], params[1]) else try t.memcpy(node, params[0], params[1]);
                 return null;
@@ -6670,7 +6691,7 @@ pub const Translation = struct {
 
     /// The latest local called `name` that the code being translated sees:
     /// real code does not see ghost ones.
-    fn localIndex(t: *Translation, name: []const u8) ?usize {
+    pub fn localIndex(t: *Translation, name: []const u8) ?usize {
         return t.localSeen(name, t.source.ghost);
     }
 
@@ -7045,7 +7066,7 @@ pub const Translation = struct {
     /// an earlier one kept. Whether it writes is judged
     /// from its tokens alone, erring towards yes: an assignment to an
     /// element, to `p.*`, to a field of either or of what a pointer points
-    /// at, or to an escaped local, `@memcpy`, or a call of a function that
+    /// at, or to an escaped local, `@memcpy`, `@memmove`, or a call of a function that
     /// may write through its arguments. Invariants never read memory, so
     /// memory first read in the loop needs no parameter.
     fn memoryIn(t: *Translation, vars: *std.ArrayList(usize), tree: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
@@ -7108,7 +7129,7 @@ pub const Translation = struct {
         token = first;
         while (token < last) : (token += 1) {
             switch (tree.tokenTag(token)) {
-                .builtin => for ([_][]const u8{ "@memcpy", "@memset" }) |name| {
+                .builtin => for ([_][]const u8{ "@memcpy", "@memmove", "@memset" }) |name| {
                     if (std.mem.eql(u8, tree.tokenSlice(token), name)) writes = true;
                 },
                 .identifier => if (tree.tokenTag(token + 1) == .l_paren) {
@@ -7225,7 +7246,7 @@ pub const Translation = struct {
     /// alone, without translating it: of a local, and of a field, an
     /// element, a payload, what a pointer points at or a call's result.
     /// Provisional name.
-    fn staticType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
+    pub fn staticType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
         const tree = t.source.tree;
         switch (tree.nodeTag(node)) {
             .identifier => {
@@ -7288,7 +7309,7 @@ pub const Translation = struct {
     /// `f`, after its `receiver`, are for, null for one that no declaration
     /// tells, and of its result. Null if the call does not fit `f`. It
     /// translates nothing.
-    fn signatureOf(t: *Translation, f: Target.Function, receiver: ?Receiver, params_: []const Node.Index) Allocator.Error!?struct { params: []const ?Type, ret: Type } {
+    pub fn signatureOf(t: *Translation, f: Target.Function, receiver: ?Receiver, params_: []const Node.Index) Allocator.Error!?struct { params: []const ?Type, ret: Type } {
         const source = try t.sourceOf(f.unit);
         const tree = source.tree;
         const args = if (receiver) |r| try std.mem.concat(t.c.arena, Node.Index, &.{ &.{r.node}, params_ }) else params_;
@@ -7321,7 +7342,7 @@ pub const Translation = struct {
     /// The receiver of a call of `fn_expr`, `x` of `x.f`, if it is a
     /// method call: what is before the `.` is a value and not a type or an
     /// `@import`, and its type follows from its names.
-    fn receiverOf(t: *Translation, fn_expr: Node.Index) Allocator.Error!?Receiver {
+    pub fn receiverOf(t: *Translation, fn_expr: Node.Index) Allocator.Error!?Receiver {
         const tree = t.source.tree;
         if (tree.nodeTag(fn_expr) != .field_access) return null;
         const lhs = tree.nodeData(fn_expr).node_and_token[0];
@@ -7332,7 +7353,7 @@ pub const Translation = struct {
     /// What a call of `fn_expr` calls, where `receiver` is the call's, if it
     /// has one. Null if that is a method and its receiver's type is not
     /// known.
-    fn targetOf(t: *Translation, fn_expr: Node.Index, receiver: ?Receiver) Allocator.Error!?Target {
+    pub fn targetOf(t: *Translation, fn_expr: Node.Index, receiver: ?Receiver) Allocator.Error!?Target {
         const tree = t.source.tree;
         const named: ?Named = switch (tree.nodeTag(fn_expr)) {
             .identifier => named: {
@@ -9544,7 +9565,7 @@ pub const Translation = struct {
     }
 
     /// The type that the literal `node` says it has, if it says so.
-    fn literalType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
+    pub fn literalType(t: *Translation, node: Node.Index) Allocator.Error!?Type {
         const tree = t.source.tree;
         var buffer: [2]Node.Index = undefined;
         if (tree.fullStructInit(&buffer, node)) |full| return try t.typeOf(full.ast.type_expr.unwrap() orelse return null);
@@ -12600,17 +12621,19 @@ pub const Translation = struct {
         return try t.arraySlice(node, value) orelse value;
     }
 
-    /// `@memcpy(dst, src)` on slices: their lengths must be equal. What
-    /// `dst` points at changes.
+    /// `@memcpy(dst, src)` or `@memmove(dst, src)` on slices: their lengths
+    /// must be equal. What `dst` points at changes.
     fn memcpy(t: *Translation, node: Node.Index, dst_node: Node.Index, src_node: Node.Index) Error!void {
         const dst = try t.asSlice(dst_node);
         const src = try t.asSlice(src_node);
+        const token = t.source.tree.nodeMainToken(node);
+        const name = t.source.tree.tokenSlice(token);
         const ok = dst.ty == .slice and dst.ty.slice.mutable and src.ty == .slice and src.ty.slice.elem.coerces(dst.ty.slice.elem.*);
-        if (!ok) return t.unsupportedAt(t.source.tree.nodeMainToken(node), "'@memcpy' of '{s}' to '{s}'", .{ src.ty.name(), dst.ty.name() });
+        if (!ok) return t.unsupportedAt(token, "'{s}' of '{s}' to '{s}'", .{ name, src.ty.name(), dst.ty.name() });
         const dst_len = (try t.length(dst)).?;
         const src_len = (try t.length(src)).?;
         const goal = try t.call(.Eq, &.{ try t.c.builtin(.Int), try t.ref(dst_len.operand), try t.ref(src_len.operand) });
-        try t.obligation(node, goal, "{s}.len == {s}.len", .{ t.text(dst_node), t.text(src_node) }, "@memcpy lengths");
+        try t.obligation(node, goal, "{s}.len == {s}.len", .{ t.text(dst_node), t.text(src_node) }, if (std.mem.eql(u8, name, "@memcpy")) "@memcpy lengths" else "@memmove lengths");
         try t.writtenAt(dst.ty.slice.elem.*, dst.operand);
     }
 

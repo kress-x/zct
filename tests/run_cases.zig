@@ -13,6 +13,9 @@
 //! summary that ends zct's output. A summary is compared without its laws
 //! digest unless a case expects one.
 //!
+//! A case that starts with a line such as `// options: --doubts note` runs
+//! with those options.
+//!
 //! A case is a `.zig` file. A case that must not compile, such as one that
 //! does not parse, ends in `.zig.invalid` instead, because `zig build test`
 //! compiles every `.zig` file under `tests/`.
@@ -58,7 +61,15 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("case {s}: no test calls the law '{s}'\n", .{ path, name });
             continue;
         }
-        const result = try std.process.run(arena, io, .{ .argv = &.{ zct, "check", path }, .cwd = .{ .dir = dir } });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ zct, "check" });
+        if (std.mem.startsWith(u8, text, options)) {
+            const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+            var words = std.mem.tokenizeScalar(u8, text[options.len..end], ' ');
+            while (words.next()) |word| try argv.append(arena, word);
+        }
+        try argv.append(arena, path);
+        const result = try std.process.run(arena, io, .{ .argv = argv.items, .cwd = .{ .dir = dir } });
         if (matches(expected, try relevant(arena, expected, result.stderr), result.term)) continue;
         failed += 1;
         std.debug.print("case {s}: expected status {d} and:\n", .{ path, expectedStatus(expected) });
@@ -88,6 +99,7 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 }
 
 const marker = "// expect: ";
+const options = "// options: ";
 const own = "zct: ";
 const note = ": note: ";
 const digest = ", laws digest ";
