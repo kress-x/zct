@@ -109,6 +109,17 @@ fn payload(ty: Type) Type {
     };
 }
 
+/// Whether a method called `name` gives an iterator, as its name says.
+fn iterator(name: []const u8) bool {
+    for ([_][]const u8{ "iterator", "keyIterator", "valueIterator" }) |known| if (std.mem.eql(u8, name, known)) return true;
+    return false;
+}
+
+/// What a value of type `ty` is, or points at.
+fn pointee(ty: Type) Type {
+    return if (ty == .pointer) ty.pointer.child.* else ty;
+}
+
 /// Whether a method called `name` ends its receiver, as its name says.
 fn endsReceiver(name: []const u8) bool {
     for ([_][]const u8{ "deinit", "destroy", "close", "release" }) |ends| {
@@ -965,15 +976,18 @@ const Builder = struct {
             .through = (ends or of_unknown) and kinds.items.len > 0 and kinds.items[0] == .pointer,
             .to = to,
             .flat = !try b.holds(ret),
+            .tells = switch (payload(ret)) {
+                .bool, .int, .enumeration => true,
+                else => false,
+            },
             .vague = payload(ret) == .unknown,
             .removes = list.len > 1 and list[0].container and std.mem.find(u8, method, "emove") != null,
             .value = !called.stored and try b.deinitOf(ret) != null,
             .owned = owned,
-            .iterates = inside_of: {
-                if (list.len == 0 or !list[0].container) break :inside_of false;
-                for ([_][]const u8{ "iterator", "keyIterator", "valueIterator" }) |name_| if (std.mem.eql(u8, method, name_)) break :inside_of true;
-                break :inside_of false;
-            },
+            .iterates = if (list.len > 0 and iterator(method))
+                if (list[0].container) .memory else if (called.receiver) |r| (if (std.mem.startsWith(u8, pointee(r).name(), "std.")) .fixed else .no) else .no
+            else
+                .no,
             .idle = source.items.len == 0 and !arena and ((try b.deinitOf(ret) orelse Deinit{ .key = null, .library = false }).library or !changes),
             .source = .{ .cells = source.items, .arena = arena, .params = from },
             .grows = deinit != null and !deinit.?.library,
@@ -1434,10 +1448,27 @@ const Builder = struct {
             try b.arm(other, full.error_token, .{ .place = null, .ty = caught }, to, after);
         } else {
             b.blocks.items[after].guard = if (b.decides(full.ast.cond_expr)) .always else .weak;
+            if (b.testedReturn(full.ast.cond_expr, full.ast.then_expr)) |c| try b.emit(tree.firstToken(node), .{ .doubt = c });
             try b.jump(after);
         }
         b.here = after;
         return .{ .cell = to, .ty = ty };
+    }
+
+    /// The local that `if (x.n != 0) return x;` tests a part of and returns,
+    /// which may say whether it owns something. Provisional name.
+    fn testedReturn(b: *Builder, condition_: Node.Index, node: Node.Index) ?Cell {
+        const tree = b.tree;
+        if (tree.nodeTag(node) != .@"return") return null;
+        const value_ = tree.nodeData(node).opt_node.unwrap() orelse return null;
+        if (tree.nodeTag(value_) != .identifier) return null;
+        const name = tree.tokenSlice(tree.nodeMainToken(value_));
+        const x = b.named(name) orelse return null;
+        for (tree.firstToken(condition_)..tree.lastToken(condition_)) |i| {
+            const token: Ast.TokenIndex = @intCast(i);
+            if (tree.tokenTag(token) == .identifier and tree.tokenTag(token + 1) == .period and std.mem.eql(u8, tree.tokenSlice(token), name)) return x.cell;
+        }
+        return null;
     }
 
     /// Whether the condition `node` may say who owns something: it tests a
@@ -1813,11 +1844,12 @@ const Builder = struct {
         const x = try b.value(operand);
         if (b.here == null) return;
         const errors = b.t.return_type == .error_union;
-        if (errors and (x.ty == .error_set or tree.nodeTag(operand) == .error_value)) return b.fail(token);
+        const outcome: Outcome = if (!errors) .value else if (x.ty == .error_set) .failure else b.outcomeOf(operand);
+        if (outcome == .failure) return b.fail(token);
         // No scope ends it, so what it is stays alive until the end.
         const result: ?Cell = if (x.cell != null) try b.newCell(.{ .name = try b.text(operand), .temporary = true }) else null;
         try b.give(token, result, x);
-        if (errors and x.ty == .error_union and b.mayFail(operand)) {
+        if (outcome == .either and x.ty == .error_union) {
             const ok = try b.fork();
             b.here = try b.fork();
             // Also for the call it came from.
@@ -1831,24 +1863,41 @@ const Builder = struct {
         b.here = null;
     }
 
-    /// Whether the value of `node`, whose type may be an error, is one in
-    /// some arm: `switch (x) { .a => .{ .n = 1 }, .b => unreachable }` is
-    /// none. Provisional name.
-    fn mayFail(b: *Builder, node: Node.Index) bool {
+    /// What the value of an expression is, whose type may be an error.
+    /// Provisional names.
+    const Outcome = enum {
+        /// It has none, as `return` and `unreachable`.
+        none,
+        value,
+        failure,
+        either,
+
+        fn both(x: Outcome, y: Outcome) Outcome {
+            if (x == .none or x == y) return y;
+            return if (y == .none) x else .either;
+        }
+    };
+
+    /// What `node` is over all its arms: `switch (x) { .a => .{ .n = 1 },
+    /// .b => unreachable }` is no error. Provisional name.
+    fn outcomeOf(b: *Builder, node: Node.Index) Outcome {
         const tree = b.tree;
         return switch (tree.nodeTag(node)) {
-            .grouped_expression => b.mayFail(tree.nodeData(node).node_and_token[0]),
+            .grouped_expression => b.outcomeOf(tree.nodeData(node).node_and_token[0]),
             .@"if", .if_simple => arms: {
                 const full = tree.fullIf(node).?;
-                const other = full.ast.else_expr.unwrap() orelse break :arms false;
-                break :arms b.mayFail(full.ast.then_expr) or b.mayFail(other);
+                const other = if (full.ast.else_expr.unwrap()) |x| b.outcomeOf(x) else .value;
+                break :arms b.outcomeOf(full.ast.then_expr).both(other);
             },
-            .@"switch", .switch_comma => for (tree.fullSwitch(node).?.ast.cases) |case| {
-                if (b.mayFail(tree.fullSwitchCase(case).?.ast.target_expr)) break true;
-            } else false,
-            .@"try", .@"return", .@"break", .@"continue", .unreachable_literal => false,
-            .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => false,
-            else => true,
+            .@"switch", .switch_comma => arms: {
+                var all: Outcome = .none;
+                for (tree.fullSwitch(node).?.ast.cases) |case| all = all.both(b.outcomeOf(tree.fullSwitchCase(case).?.ast.target_expr));
+                break :arms all;
+            },
+            .@"return", .@"break", .@"continue", .unreachable_literal => .none,
+            .error_value => .failure,
+            .@"try", .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => .value,
+            else => if (b.typeOf(node) == .error_set) .failure else .either,
         };
     }
 
