@@ -23,4 +23,4 @@
 - [x] 4.1 Replay the past bugs and the trial's; verify that each ownership bug zct names today is still named
 - [x] 4.2 Plant bugs of each kind in the six projects and count errors, doubts and misses; verify that each miss is named with its cause in `evidence/`
 - [x] 4.3 Draw 30 of the errors that are left, with a new seed, and read each; verify that at most 10 are false, and write them into `evidence/`
-- [ ] 4.4 Update the README's Memory section and gaps; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan
+- [x] 4.4 Update the README's Memory section and gaps; verify that `mise run ci` passes on klap1-mac and `zig build test` on klap0-devuan

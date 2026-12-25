@@ -19,6 +19,7 @@ All numbers are from the six projects of `sample.md`, ReleaseFast builds, one ru
 - `blind.md`: 20 projects that zct had never seen. At first sight 68% of the errors were false in the first ten, and 44% in the second ten. That is the number to expect on a new project, not the 8 of 53 above.
 - The replay of 54 past fixes and the trial's 13 crashes and 4 leaks: each ownership bug that `7168f5f` names is still named. Two of them are doubts now, websocket.zig `buffer.zig:226` and ghostty `tmux/viewer.zig:765`, since the allocator may be an arena's.
 - The output is the same with 1 and with 8 threads, and between a ReleaseFast and a ReleaseSafe build.
+- At `02bd21e`, `mise run ci` passes on klap1-mac, and `zig build test` on klap0-devuan: 419 of 419 tests.
 
 ⚠️ Doubts count once for each place since milestone 3. The numbers below for milestones 1 to 3 count each value. Counted that way, one build gave 235 where it now gives 171.
 
@@ -42,6 +43,7 @@ All numbers are from the six projects of `sample.md`, ReleaseFast builds, one ru
 A conflict here is an error that says `still borrows`. By project, errors then doubts: http.zig 2 and 7, websocket.zig 3 and 4, libvaxis 1 and 3, zigimg 1 and 1, ghostty 30 and 65, zls 7 and 67.
 
 - The output is the same with 1 and with 8 threads, and between a ReleaseFast and a ReleaseSafe build.
+- At `02bd21e`, `mise run ci` passes on klap1-mac, and `zig build test` on klap0-devuan: 419 of 419 tests.
 - The four bugs of `stale.zig.txt` are errors, and its three functions without a bug give nothing.
 - The replay of 54 past fixes loses no ownership bug. The five errors that are gone at one fix, ghostty `1a93d5395`, have nothing to do with it: that fix is about arithmetic.
 - Five leaks are no longer reported in ghostty's `CApi.zig` and `sentry_envelope.zig` and zls's `DocumentStore.zig`. All five were false: the memory leaves in the result.
