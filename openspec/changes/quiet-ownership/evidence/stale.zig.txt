@@ -1,0 +1,106 @@
+// Does "only free, move or resize ends a borrow" (design D1) miss bugs? Yes.
+// Run on 2026-12-25 with Zig 0.17.1 (`zig test`) and zct 7168f5f.
+//
+//   function     Debug and ReleaseSafe      zct today        D1 as written
+//   removed      wrong value (2, not 1)     borrow conflict  would miss it
+//   cleared      wrong value (9, not 1)     borrow conflict  would miss it
+//   mapRemoved   reads 0xaaaaaaaa           borrow conflict  would miss it
+//   window       wrong value ('B')          nothing, a gap   would miss it
+//   paramAlias   passes                     nothing          nothing
+//   otherField   passes, no bug             FALSE ALARM      nothing
+//   sameField    passes, no bug             nothing          nothing
+//
+// In ReleaseFast, mapRemoved happens to pass. The last column is read from
+// the text of D1, which is not built. In the first four, the memory stays
+// where it is, but the value the pointer was taken for is gone. So a borrow
+// also has to end when its item is removed or its buffer is filled again.
+//@ check
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Item = struct { id: u32, pad: u32 };
+
+// BUG: item removed, pointer now shows another item
+fn removed(gpa: Allocator) !u32 {
+    var list: std.ArrayList(Item) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .id = 1, .pad = 0 });
+    try list.append(gpa, .{ .id = 2, .pad = 0 });
+    const first = &list.items[0];
+    _ = list.orderedRemove(0);
+    return first.id;
+}
+
+// BUG: cleared and refilled in place
+fn cleared(gpa: Allocator) !u32 {
+    var list: std.ArrayList(Item) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .id = 1, .pad = 0 });
+    const first = &list.items[0];
+    list.clearRetainingCapacity();
+    list.appendAssumeCapacity(.{ .id = 9, .pad = 0 });
+    return first.id;
+}
+
+// BUG: map entry read after its removal
+fn mapRemoved(gpa: Allocator) !u32 {
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer map.deinit(gpa);
+    try map.put(gpa, 1, 7);
+    const p = map.getPtr(1) orelse return 7;
+    _ = map.remove(1);
+    return p.*;
+}
+
+// BUG: the slice is a window on a buffer that the next read refills
+fn window(r: *std.Io.Reader) !u8 {
+    const a = try r.take(4);
+    const b = try r.take(4);
+    _ = b;
+    return a[0];
+}
+
+const Big = struct { a: [8]u64, b: u64 };
+// BUG: parameter by value may be the same memory as `out`
+noinline fn addTo(out: *Big, x: Big) void {
+    out.b = 100;
+    out.a[0] = x.b;
+}
+fn paramAlias() u64 {
+    var v: Big = .{ .a = @splat(0), .b = 1 };
+    addTo(&v, v);
+    return v.a[0];
+}
+
+const Pool = struct { n: u32 };
+const Self = struct {
+    pool: Pool,
+    full: bool,
+    fn setFull(self: *Self) void {
+        self.full = true;
+    }
+};
+// FINE
+fn otherField(self: *Self) u32 {
+    const pool = &self.pool;
+    self.setFull();
+    return pool.n;
+}
+// FINE
+fn sameField(self: *Self) u32 {
+    const pool = &self.pool;
+    self.pool.n = 4;
+    return pool.n;
+}
+
+test "removed" { try std.testing.expectEqual(1, try removed(std.testing.allocator)); }
+test "cleared" { try std.testing.expectEqual(1, try cleared(std.testing.allocator)); }
+test "mapRemoved" { try std.testing.expectEqual(7, try mapRemoved(std.testing.allocator)); }
+test "window" {
+    var src: std.Io.Reader = .fixed("AAAABBBB");
+    var buf: [4]u8 = undefined;
+    var lim = src.limited(.limited(8), &buf);
+    try std.testing.expectEqual('A', try window(&lim.interface));
+}
+test "paramAlias" { try std.testing.expectEqual(1, paramAlias()); }
+test "otherField" { var s: Self = .{ .pool = .{ .n = 3 }, .full = false }; try std.testing.expectEqual(3, otherField(&s)); }
+test "sameField" { var s: Self = .{ .pool = .{ .n = 3 }, .full = false }; try std.testing.expectEqual(4, sameField(&s)); }
