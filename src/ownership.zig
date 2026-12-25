@@ -46,6 +46,10 @@ pub const CellInfo = struct {
     slice: bool = false,
     /// The `deinit` of the type of what it is a part of.
     deinit: ?Key = null,
+    /// Whether its type is one of the library's.
+    library: bool = false,
+    /// Whether it is an arena, so that ending it ends all that it made.
+    arena: bool = false,
 };
 
 /// A place that code names: the cell `cell`, or what is `path` inside it,
@@ -134,6 +138,9 @@ pub const Origin = union(enum) {
     arena,
     /// A general-purpose one.
     other,
+    /// `std.testing.allocator`, which only tests may use, so that what gets
+    /// it says nothing about the rest of the code.
+    tested,
     param: u32,
 };
 
@@ -171,6 +178,8 @@ pub const Arg = struct {
     /// its result may point at.
     changes: []const Memory = &.{},
     gives: []const Memory = &.{},
+    /// Whether that says all that the callee does to it.
+    known: bool = false,
     allocator: Origin = .none,
     /// How many containers of the library it is a field in, each in the
     /// next, as 1 for `set.entries`.
@@ -180,6 +189,9 @@ pub const Arg = struct {
     handle: bool = false,
     /// Whether it is a container of the library.
     container: bool = false,
+    /// Whether it uses an allocator that it holds, and none that the call
+    /// passes.
+    managed: bool = false,
     /// Whether it is only a part of a buffer.
     partial: bool = false,
     /// The arguments that lead to where an unchecked callee keeps it, one
@@ -192,6 +204,9 @@ pub const Arg = struct {
     takes: bool = false,
     /// Whether the call leaves it owning nothing, as `toOwnedSlice` does.
     empties: bool = false,
+    /// Whether the result owns it from now on, as that of `fromOwnedSlice`
+    /// does. Provisional name.
+    becomes: bool = false,
 };
 
 pub const Call = struct {
@@ -217,6 +232,8 @@ pub const Call = struct {
     /// the pointer stays, and what it points at must still be destroyed.
     /// Provisional name.
     through: bool = false,
+    /// Whether the result holds no pointer once it is no error.
+    flat: bool = false,
     /// The cell that gets the result, if it may hold a pointer, and whether
     /// it is a value of a type with a `deinit`.
     to: ?Cell,
@@ -271,6 +288,8 @@ pub const Op = union(enum) {
     store: struct { to: Cell, from: Cell },
     /// The resource at the cell is used up.
     take: struct { of: Cell, how: How },
+    /// Code that zct cannot read may keep or free what the cell is.
+    lose: Cell,
     /// The cell turned out to be `null` or an error, or not to be.
     absent: Cell,
     present: Cell,
@@ -307,9 +326,12 @@ pub const Flow = struct {
     arenas: u32 = 0,
     /// Those named a general-purpose one.
     general: u32 = 0,
+    /// Which of all its parameters are `comptime T: type`, one bit each:
+    /// `params` has none of these. Provisional name.
+    types: u32 = 0,
     unread: []const Unread = &.{},
     /// Whether zct could not read all of the function. It then says nothing
-    /// about it, and only knows some of the functions that it calls.
+    /// about it, but its callers need what zct could read.
     partial: bool = false,
 };
 
@@ -332,6 +354,10 @@ const Use = struct {
     /// What it uses up where it succeeds, and where it returns an error.
     ok: []const Path = &.{},
     err: []const Path = &.{},
+    /// Whether one of these is an arena.
+    arena: bool = false,
+    /// Whether something that zct cannot read may keep or free it.
+    lost: bool = false,
     /// The memory it may keep the argument in.
     kept: []const Memory = &.{},
     /// The memory that it may change.
@@ -403,6 +429,10 @@ fn sameMemories(a: []const Memory, b: []const Memory) bool {
 const Owned = struct {
     path: Path,
     idle: bool,
+    /// The part of a parameter that it was before, if it only owns what that
+    /// did: nothing says that such a part owns anything, as in an iterator.
+    /// Provisional name.
+    was: ?struct { param: u32, path: Path } = null,
 
     fn less(_: void, a: Owned, b: Owned) bool {
         return lessPath({}, a.path, b.path);
@@ -415,12 +445,15 @@ const Summary = struct {
     owned: []const Owned = &.{},
     /// The memory that the result may point at.
     from: []const Memory = &.{},
+    /// Whether zct could read only a part of the function, so that all this
+    /// says is what it may keep or free.
+    partial: bool = false,
 
     fn same(a: Summary, b: Summary) bool {
         if (a.owned.len != b.owned.len or !sameMemories(a.from, b.from)) return false;
-        for (a.owned, b.owned) |x, y| if (x.idle != y.idle or !samePath(x.path, y.path)) return false;
+        for (a.owned, b.owned) |x, y| if (x.idle != y.idle or (x.was == null) != (y.was == null) or !samePath(x.path, y.path)) return false;
         for (a.uses, b.uses) |x, y| {
-            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.grown, y.grown) or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
+            if (!sameMemories(x.kept, y.kept) or !sameMemories(x.changes, y.changes) or !samePaths(x.emptied, y.emptied) or !samePaths(x.grown, y.grown) or x.arena != y.arena or x.lost != y.lost or !samePaths(x.ok, y.ok) or !samePaths(x.err, y.err)) return false;
         }
         return true;
     }
@@ -503,15 +536,16 @@ pub fn solve(gpa: Allocator, arena: Allocator, all: []const Flow, files: []const
     defer scratch.deinit();
     var solver: Solver = .{ .scratch = &scratch, .arena = arena, .state_arena = states.allocator(), .files = files };
     try solver.findArenas(all);
-    var whole: std.ArrayList(Flow) = .empty;
-    for (all) |flow| if (!flow.partial) try whole.append(solver.state_arena, flow);
-    const flows = whole.items;
+    const flows = try solver.state_arena.dupe(Flow, all);
+    const partial = try solver.state_arena.alloc(bool, flows.len);
+    for (flows, partial) |flow, *to| to.* = flow.partial;
+    solver.partial = partial;
     for (flows, 0..) |flow, i| {
         const entry = try solver.by_key.getOrPutValue(solver.state_arena, flow.key, .empty);
         try entry.value_ptr.append(solver.state_arena, @intCast(i));
         const uses = try solver.state_arena.alloc(Use, flow.params.len);
         @memset(uses, .{});
-        try solver.summaries.append(solver.state_arena, .{ .uses = uses });
+        try solver.summaries.append(solver.state_arena, .{ .uses = uses, .partial = flow.partial });
     }
     // The callees of each flow, and the callers, which a change of its
     // summary affects.
@@ -557,6 +591,7 @@ pub fn solve(gpa: Allocator, arena: Allocator, all: []const Flow, files: []const
     // The instances of a generic function have the same doubt.
     var doubted: std.StringHashMapUnmanaged(void) = .empty;
     for (flows, said) |flow, added| {
+        if (flow.partial) continue;
         const list = files[flow.key.unit].messages;
         var shown = false;
         for (added.items) |m| {
@@ -621,7 +656,11 @@ const Hider = struct {
                 continue;
             }
             const function = annotations.functionAround(file.tree, block.token) orelse continue;
-            if (!solver.by_key.contains(.{ .unit = @intCast(unit), .node = @backingInt(function) })) continue;
+            const flows = solver.by_key.get(.{ .unit = @intCast(unit), .node = @backingInt(function) }) orelse continue;
+            // zct says nothing about a function that it read only in part.
+            if (for (flows.items) |flow| {
+                if (!solver.partial[flow]) break false;
+            } else true) continue;
             try file.messages.append(arena, .{ .kind = .warning, .offset = block.start, .text = "this 'ignore' hides no borrow conflict: remove it" });
         };
         return notes.items;
@@ -675,6 +714,8 @@ const Solver = struct {
     /// The flows of each function: several for a generic one.
     by_key: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
     summaries: std.ArrayList(Summary) = .empty,
+    /// Whether zct could read only a part of each flow.
+    partial: []const bool = &.{},
     /// Which parameters of each function are arenas.
     regions: std.AutoHashMapUnmanaged(Key, Regions) = .empty,
     /// The functions with an allocator among their parameters, by name.
@@ -684,6 +725,7 @@ const Solver = struct {
     const Regions = struct {
         allocators: u32,
         params: u32,
+        types: u32,
         /// Those that each call so far passes the allocator of an arena.
         all: u32 = 0,
         /// Those that some call passes one.
@@ -695,9 +737,31 @@ const Solver = struct {
         /// The first call that passes no arena, or that may not.
         not: [32]?struct { unit: u32, at: usize } = @splat(null),
 
+        /// Which of its parameters gets the argument `i` of `count`, in a
+        /// call that may leave out the receiver, or null if none that is a
+        /// value does.
+        fn index(r: Regions, i: usize, count: usize) ?u5 {
+            const all = r.params + @popCount(r.types);
+            if (count > all or all > 32) return null;
+            const at: u5 = @intCast(all - count + i);
+            const bit = @as(u32, 1) << at;
+            return if (r.types & bit != 0) null else at - @as(u5, @intCast(@popCount(r.types & (bit - 1))));
+        }
+
         /// Those that count as arenas.
         fn arenas(r: Regions) u32 {
             return r.all | r.named & ~r.other;
+        }
+
+        /// Those that some calls pass one, and the others something that zct
+        /// cannot tell.
+        fn unsure(r: Regions) u32 {
+            return r.some & ~r.arenas() & ~r.other;
+        }
+
+        /// Some call passes what `origin` says as the argument `i`.
+        fn starts(r: *Regions, i: usize, origin: Origin) void {
+            if (i < 32 and origin != .tested) r.all |= r.allocators & @as(u32, 1) << @intCast(i);
         }
     };
 
@@ -709,7 +773,7 @@ const Solver = struct {
         for (flows) |flow| {
             if (flow.allocators == 0) continue;
             const again = s.regions.contains(flow.key);
-            const known = try s.regions.getOrPutValue(s.state_arena, flow.key, .{ .allocators = 0, .named = 0, .params = @intCast(flow.params.len) });
+            const known = try s.regions.getOrPutValue(s.state_arena, flow.key, .{ .allocators = 0, .named = 0, .params = @intCast(flow.params.len), .types = flow.types });
             known.value_ptr.allocators |= flow.allocators;
             known.value_ptr.named |= flow.arenas;
             const same = try s.named.getOrPutValue(s.state_arena, flow.name, .empty);
@@ -718,11 +782,12 @@ const Solver = struct {
         for (flows) |flow| {
             for (flow.blocks) |block| for (block.events.items) |event| {
                 if (event.op == .call) if (s.regions.getPtr(event.op.call.callee orelse continue)) |to| {
-                    to.all = to.allocators;
+                    for (event.op.call.args[0..@min(event.op.call.args.len, 32)], 0..) |arg, i| to.starts(i, arg.allocator);
                 };
             };
-            for (flow.unread) |call| if (s.regions.getPtr(call.callee orelse continue)) |to| {
-                to.all = to.allocators;
+            for (flow.unread) |call| for (if (call.callee) |key| &.{key} else (s.named.get(call.name) orelse continue).items) |key| {
+                const to = s.regions.getPtr(key) orelse continue;
+                for (call.args, 0..) |arg, i| to.starts(to.index(i, call.args.len) orelse continue, arg);
             };
         }
         // Of a function that nothing calls, the name says it.
@@ -746,11 +811,8 @@ const Solver = struct {
                     const callees = if (call.callee) |key| &.{key} else (s.named.get(call.name) orelse continue).items;
                     for (callees) |key| {
                         const to = s.regions.getPtr(key) orelse continue;
-                        // The receiver comes first, and is no argument.
-                        if (call.args.len > to.params) continue;
-                        const first = to.params - call.args.len;
-                        for (call.args, first..) |arg, i| {
-                            if (i < 32 and s.passes(flow, to, i, arg, call.at)) changed = true;
+                        for (call.args, 0..) |arg, i| {
+                            if (s.passes(flow, to, to.index(i, call.args.len) orelse continue, arg, call.at)) changed = true;
                         }
                     }
                 }
@@ -763,10 +825,10 @@ const Solver = struct {
     /// whether that says something new.
     fn passes(s: *Solver, flow: Flow, to: *Regions, i: usize, origin: Origin, at: usize) bool {
         const bit = @as(u32, 1) << @intCast(i);
-        if (to.allocators & bit == 0) return false;
+        if (to.allocators & bit == 0 or origin == .tested) return false;
         const old = to.*;
         const arena, const other = switch (origin) {
-            .none => .{ false, false },
+            .none, .tested => .{ false, false },
             .arena => .{ true, false },
             .other => .{ false, true },
             .param => |p| of: {
@@ -784,10 +846,20 @@ const Solver = struct {
         return to.all != old.all or to.other != old.other;
     }
 
+    /// Whether the call `c` may let something that zct cannot read keep or
+    /// free the argument `i`.
+    fn loses(s: *Solver, c: *const Call, i: usize) bool {
+        if (c.args[i].lost) return true;
+        const flows = s.by_key.get(c.callee orelse return false) orelse return false;
+        for (flows.items) |flow| if (s.summaries.items[flow].uses[i].lost) return true;
+        return false;
+    }
+
     /// What the function `key` does, over all its instances, or null if it
-    /// has no flow.
+    /// has no flow, or zct could read only a part of it.
     fn summaryOf(s: *Solver, key: Key) ?Summary {
         const flows = s.by_key.get(key) orelse return null;
+        for (flows.items) |i| if (s.summaries.items[i].partial) return null;
         // The instances of one function treat its parameters alike, but for
         // types that have no `deinit`.
         var best = s.summaries.items[flows.items[0]];
@@ -802,7 +874,13 @@ const Solver = struct {
     fn analyze(s: *Solver, flow: *Flow, messages: *std.ArrayList(Message)) Allocator.Error!Summary {
         defer _ = s.scratch.reset(.{ .retain_with_limit = 16 << 20 });
         var a: Analysis = .{ .solver = s, .flow = flow, .arena = s.scratch.allocator() };
-        return a.run(messages);
+        const all = try a.run(messages);
+        if (!flow.partial) return all;
+        // The part that zct could not read may free what the other keeps, or
+        // give back something else.
+        const uses = try s.state_arena.alloc(Use, all.uses.len);
+        for (all.uses, uses) |known, *to| to.* = .{ .lost = known.lost or known.ok.len > 0 or known.err.len > 0 or known.kept.len > 0 };
+        return .{ .uses = uses, .partial = true };
     }
 };
 
@@ -851,8 +929,10 @@ fn single(arena: Allocator, x: u32) Allocator.Error!Set {
     return arena.dupe(u32, &.{x});
 }
 
-/// Where a resource was used up.
-const Spent = struct { at: usize, how: How, into: []const u8 = "" };
+/// Where a resource was used up. `leaves` says whether the fields that hold
+/// no memory, such as an allocator, still have their values after that, or
+/// is null if zct cannot tell.
+const Spent = struct { at: usize, how: How, into: []const u8 = "", leaves: ?bool = false };
 
 const Flag = enum {
     /// It does not exist, or a path found it to be `null`.
@@ -890,7 +970,7 @@ const ResourceState = struct {
     /// The call that left it owning nothing, which it did not if it failed.
     emptied: ?*const Call = null,
     /// What it was before something kept it.
-    before: Flags = .initOne(.live),
+    before: Flags = .initOne(.lent),
 };
 
 const CellState = struct {
@@ -1043,6 +1123,11 @@ const Analysis = struct {
     conflicts: std.AutoHashMapUnmanaged(struct { usize, u32 }, void) = .empty,
     /// The resources that an error says leak where something fails.
     failed: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// What the callee that ends a value now does to it.
+    ending: ?struct { of: Cell, changes: []const Memory, use: Use } = null,
+    /// The parameters that something may keep or free that zct cannot read,
+    /// one bit each.
+    lost_params: u64 = 0,
     /// The arena that ended, for the notes.
     died_name: []const u8 = "",
     owned: std.ArrayList(Owned) = .empty,
@@ -1520,6 +1605,11 @@ const Analysis = struct {
     /// used up: by `how` if that would use it up again. Returns whether it
     /// was.
     fn use(a: *Analysis, c: Cell, how: ?How) Allocator.Error!bool {
+        return a.useOf(c, how, false);
+    }
+
+    /// `use`, of something that holds no memory if `flat`.
+    fn useOf(a: *Analysis, c: Cell, how: ?How, flat: bool) Allocator.Error!bool {
         var at: ?Cell = c;
         while (at) |i| : (at = a.info(i).parent) {
             const s = try a.cell(i);
@@ -1535,6 +1625,11 @@ const Analysis = struct {
                 maybe = a.loans.items[l].maybe;
                 break a.s.died.?;
             } else continue;
+            if (flat) if (spent.leaves) |leaves| {
+                if (leaves) continue;
+            } else {
+                maybe = true;
+            };
             if (a.messages != null and (try a.told.getOrPut(a.arena, .{ a.block, spent.at })).found_existing) return true;
             const name = a.info(c).name;
             const twice = if (how) |h| h.isFree() and spent.how.isFree() else false;
@@ -1553,10 +1648,23 @@ const Analysis = struct {
 
     /// Uses up the resource that the cell `c` is.
     fn take(a: *Analysis, c: Cell, how: How) Allocator.Error!void {
+        return a.takeBy(c, how, null, .{});
+    }
+
+    /// Uses up the resource that the cell `c` is, by a callee that does
+    /// `does` to it, if that is known, and uses it as `used` says.
+    fn takeBy(a: *Analysis, c: Cell, how: How, does: ?[]const Memory, used: Use) Allocator.Error!void {
         if (try a.use(c, how)) return;
+        const leaves: ?bool = if (how != .deinitialized) false else if (does) |changes| for (changes) |m| {
+            if (m.path.len > 0 or m.inner.len > 0 or m.inside) continue;
+            if (m.harm == .ended or m.harm == .written) break false;
+            if (m.harm == .unsure) break null;
+        } else true else if (a.info(c).library) false else null;
+        a.ending = if (does) |changes| .{ .of = c, .changes = changes, .use = used } else null;
+        defer a.ending = null;
         const targets = try std.mem.concat(a.arena, Target, &.{ try a.content(c), if (how == .deinitialized) try a.storage(c) else &.{} });
         try a.invalidate(targets, .{ .deep = how == .deinitialized }, c, how);
-        try a.spend(c, .{ .at = a.at, .how = how });
+        try a.spend(c, .{ .at = a.at, .how = how, .leaves = leaves });
     }
 
     fn spend(a: *Analysis, c: Cell, spent: Spent) Allocator.Error!void {
@@ -1610,9 +1718,20 @@ const Analysis = struct {
             if (!state.flags.contains(.lent)) state.before = state.flags;
             state.flags.remove(.live);
             state.flags.remove(.idle);
+            state.flags.remove(.held);
             state.flags.insert(.lent);
         }
         try a.setResource(r, state);
+    }
+
+    /// Something that zct cannot read may keep or free what `c` is.
+    fn lose(a: *Analysis, c: Cell) Allocator.Error!void {
+        for (try a.ownParts(c)) |part| for ((try a.cell(part)).own) |r| {
+            if (a.resources.items[r].param) |p| if (!hasName(a.resources.items[r].path, "*")) {
+                a.lost_params |= @as(u64, 1) << @intCast(@min(p, 63));
+            };
+            try a.keep(r, false);
+        };
     }
 
     /// Reports each loan on `places` that `change` ends and that something
@@ -1642,6 +1761,9 @@ const Analysis = struct {
                 const loan = a.loans.items[l];
                 const hit: Hit = if (loan.alias) hit: {
                     if (!change.deep and !change.inside or @backingInt(change.harm) < @backingInt(Harm.unsure)) continue;
+                    if (a.ending != null) if (try a.endsIn(loan.source)) |sure| {
+                        if (!sure) break :hit .{ .on = partOf(loan.targets.items, places) orelse continue, .doubt = true };
+                    } else continue;
                     break :hit .{ .on = partOf(loan.targets.items, places) orelse continue, .doubt = change.harm == .unsure };
                 } else hit: {
                     const all = targets orelse all: {
@@ -1666,7 +1788,7 @@ const Analysis = struct {
                 if (later.ending and !has(s.loans, l) or later.freeing and c != a.base(c)) continue;
                 const owner = a.rootName(hit.on.root);
                 const verb = if (hit.doubt) "may change" else "changes";
-                const still = if (loan.maybe or maybe and how != null) "may still borrow" else "still borrows";
+                const still = if (loan.maybe or (maybe or hit.doubt) and how != null) "may still borrow" else "still borrows";
                 const reported = if (how) |h|
                     try a.report("'{s}' is {s} while '{s}' {s} from it", .{ owner, h.text(), a.info(c).name, still })
                 else if (std.mem.startsWith(u8, owner, a.info(by).name))
@@ -1681,6 +1803,31 @@ const Analysis = struct {
                 try a.noteLoan(loan, c, later);
             }
         }
+    }
+
+    /// Whether the callee that ends a value now frees what the field `c` of
+    /// that points at: true if it does, false if zct cannot tell, as it only
+    /// frees something else, and null if it frees nothing.
+    fn endsIn(a: *Analysis, c: Cell) Allocator.Error!?bool {
+        const ending = a.ending.?;
+        if (!a.within(c, ending.of)) return true;
+        if (ending.use.arena) return true;
+        const field = try a.partPath(c, ending.of);
+        var some: ?bool = null;
+        for (ending.use.ok) |path| {
+            if (path.len <= 1) continue;
+            if (samePath(path[1..], field[0..@min(field.len, path.len - 1)])) return true;
+            some = false;
+        }
+        for (ending.changes) |m| {
+            if (@backingInt(m.harm) < @backingInt(Harm.unsure)) continue;
+            some = false;
+            const place = if (m.path.len == 0) m.inner else try std.mem.concat(a.arena, []const u8, &.{ m.path[1..], &.{"*"}, m.inner });
+            const pointee = try std.mem.concat(a.arena, []const u8, &.{ field, &.{"*"} });
+            if (place.len > pointee.len or !samePath(place, pointee[0..place.len])) continue;
+            if (m.deep or m.inside or m.far or place.len == pointee.len) return true;
+        }
+        return some;
     }
 
     /// What of a loan a change ends, or only may end if `doubt`.
@@ -1763,7 +1910,7 @@ const Analysis = struct {
                 .assign => |x| .{ a.touches(x.from, c), a.within(c, x.to) },
                 .store => |x| .{ a.touches(x.from, c), false },
                 .take => |t| .{ a.touches(t.of, c), false },
-                .absent, .present => .{ false, false },
+                .lose, .absent, .present => .{ false, false },
                 .call => |made| used: {
                     for (made.args) |arg| {
                         if (arg.cell) |x| if (a.touches(x, c)) break :used .{ true, false };
@@ -1800,9 +1947,10 @@ const Analysis = struct {
             .build => |f| {
                 // It owns what its fields do.
                 const live = for (try a.ownParts(f.to)) |part| {
-                    if (part == f.to or !try a.ownedField(part)) continue;
+                    if (part == f.to) continue;
+                    const owned = try a.ownedField(part);
                     if (for ((try a.cell(part)).own) |r| {
-                        if (a.resource(r).flags.contains(.live)) break true;
+                        if (a.resource(r).flags.contains(.live) and (owned or try a.sharedIn(part, f.to, r))) break true;
                     } else false) break true;
                 } else false;
                 const made = try a.newResource(event, 0, .value, f.text, if (live) .live else .idle);
@@ -1811,7 +1959,7 @@ const Analysis = struct {
                 try a.setCell(f.to, s);
             },
             .load => |l| {
-                _ = try a.use(l.from.cell, null);
+                _ = try a.useOf(l.from.cell, null, l.handle and !l.from.deref);
                 if (l.from.deref or l.from.path.len > 0) {
                     // What a value in memory points at.
                     const loan = try a.loanOf(event, false);
@@ -1855,7 +2003,7 @@ const Analysis = struct {
                 a.borrowing = true;
                 try a.reset(b.to, .{ .loans = try unite(a.arena, parent, try single(a.arena, loan)) });
             },
-            .read => |place| _ = try a.use(place.cell, null),
+            .read => |place| _ = try a.useOf(place.cell, null, !place.deref),
             .write => |w| {
                 if (w.place.deref and try a.use(w.place.cell, null)) return;
                 try a.invalidate(try a.targetsOf(w.place), .{ .harm = w.harm }, w.place.cell, null);
@@ -1870,6 +2018,7 @@ const Analysis = struct {
                 try a.setCell(x.to, to);
             },
             .take => |t| try a.take(t.of, t.how),
+            .lose => |c| try a.lose(c),
             .absent => |c| try a.isAbsent(c),
             .present => |c| {
                 const s = try a.cell(c);
@@ -2058,7 +2207,9 @@ const Analysis = struct {
                 const known = a.resources.items[r];
                 // One `errdefer` covers every way to fail.
                 const again = a.messages != null and exit == .failure and (try a.failed.getOrPut(a.arena, r)).found_existing;
-                if (!again and try a.report("leak: '{s}' is not {s} {s}", .{ known.name, known.kind.done(), exit.text() })) {
+                const doubt = if (a.solver.regions.get(a.flow.key)) |of| known.source & of.unsure() != 0 else false;
+                if (!again and try a.report("{s}leak: '{s}' is not {s} {s}", .{ if (doubt) "possible " else "", known.name, known.kind.done(), exit.text() })) {
+                    a.messages.?.items[a.messages.?.items.len - 1].doubt = doubt;
                     try a.note(known.at, "'{s}' is {s} here", .{ known.name, if (known.kind == .value) "made" else "allocated" });
                     try a.noArena(known.source);
                 }
@@ -2188,7 +2339,7 @@ const Analysis = struct {
             const state = a.resource(r);
             if (isUsedUp(state.flags)) {
                 try a.setResource(r, .{ .flags = .initOne(.replaced), .spent = state.spent });
-            } else if (state.flags.contains(.held)) try a.setResource(r, .{ .flags = .initOne(.out) });
+            } else if (state.flags.contains(.held) or state.flags.contains(.lent)) try a.setResource(r, .{ .flags = .initOne(.out) });
         }
     }
 
@@ -2336,8 +2487,25 @@ const Analysis = struct {
 
     fn call(a: *Analysis, event: *const Event, c: *const Call) Allocator.Error!void {
         const callee = if (c.callee) |key| a.solver.summaryOf(key) else null;
-        const arenas = try a.arenasOf(c.source);
+        var arenas = try a.arenasOf(c.source);
+        if (c.owned and c.callee == null and c.args.len > 0) if (c.args[0].cell) |x| {
+            const s = try a.cell(if (c.args[0].address) x else a.childIf(x, "*") orelse x);
+            if (s.own.len == 0) arenas = try unite(a.arena, arenas, try a.regions(s.loans));
+        };
         const arena_only = a.fromArena(c.source) or arenas.len > 0;
+        // What the parts of the arguments that the result was held so far.
+        const before = try a.arena.alloc(CellState, if (callee) |s| s.owned.len else 0);
+        if (callee) |s| for (s.owned, before) |known, *state| {
+            const was = known.was orelse continue;
+            const part = try a.argumentPart(c.args[was.param], was.path) orelse {
+                state.* = .{};
+                continue;
+            };
+            state.* = try a.cell(part);
+            for (state.own) |x| if (a.resources.items[x].param != null) {
+                state.own = try without(a.arena, state.own, x);
+            };
+        };
         for (c.args, 0..) |arg, i| {
             const use_: Use = if (callee) |s| s.uses[i] else .{};
             // The value that a `deinit` ends.
@@ -2350,6 +2518,7 @@ const Analysis = struct {
                 left -= 1;
                 const path = use_.ok[left];
                 const part = try a.argumentPart(arg, path) orelse continue;
+                if (use_.arena) a.flow.cells.items[part].arena = true;
                 if (c.ends == i and path.len > 1) {
                     // A `deinit` frees its fields, so none may be freed yet.
                     if (try a.use(part, .deinitialized)) continue;
@@ -2364,7 +2533,8 @@ const Analysis = struct {
             }
             if (taken) continue;
             if (c.ends == i) {
-                try a.take(ended orelse continue, .deinitialized);
+                if (arg.container) a.flow.cells.items[ended orelse continue].library = true;
+                try a.takeBy(ended orelse continue, .deinitialized, if (callee != null) use_.changes else if (arg.known and !arg.container) arg.changes else null, use_);
                 if (callee == null) try a.freed(ended.?);
                 continue;
             }
@@ -2376,22 +2546,28 @@ const Analysis = struct {
             }
             for (use_.emptied) |path| {
                 const part = try a.argumentPart(arg, path) orelse continue;
-                for ((try a.cell(part)).own) |r| {
+                const handed = for (callee.?.owned) |known| {
+                    if (known.was) |was| if (was.param == i and samePath(was.path, path)) break true;
+                } else false;
+                const old = try a.cell(part);
+                if (!handed) for (old.own) |r| {
                     if (a.resource(r).flags.contains(.live)) try a.setResource(r, .{ .flags = .initOne(.lent) });
-                }
-                try a.reset(part, .{});
+                };
+                try a.reset(part, if (handed) .{ .loans = old.loans, .holds = old.holds } else .{});
             }
             if (arg.mutable) if (arg.cell) |x| {
                 const pointee = if (arg.address) x else a.childIf(x, "*") orelse x;
                 // What it grew by is a part of the arena.
-                if (callee == null and arg.container and arenas.len > 0) {
+                if (callee == null and arg.container and !arg.managed and arenas.len > 0) {
                     var s = try a.cell(pointee);
                     s.loans = try unite(a.arena, s.loans, arenas);
                     try a.setCell(pointee, s);
                 }
                 for ((try a.cell(pointee)).own) |r| {
                     var state = a.resource(r);
-                    if (arg.empties or use_.emptied.len > 0) {
+                    if (arg.empties or use_.emptied.len > 0 and !for (callee.?.owned) |known| {
+                        if (known.was != null) break true;
+                    } else false) {
                         if (state.flags.contains(.live)) try a.setResource(r, .{ .flags = .initOne(.idle), .emptied = c });
                         continue;
                     }
@@ -2405,7 +2581,7 @@ const Analysis = struct {
                     try a.setResource(r, state);
                 }
                 if (!arena_only and !arg.empties) {
-                    const grown: []const Path = if (callee != null) use_.grown else if (arg.container and c.source.cells.len > 0) &.{&.{}} else &.{};
+                    const grown: []const Path = if (callee != null) use_.grown else if (arg.container and !arg.managed and c.source.cells.len > 0) &.{&.{}} else &.{};
                     for (grown, 0..) |path, n| {
                         var part = if (callee == null) pointee else try a.argumentPart(arg, path) orelse continue;
                         if (callee == null) for (0..arg.within) |_| {
@@ -2438,17 +2614,31 @@ const Analysis = struct {
                     const into = if (m.path.len == 0) other.cell else try a.argumentPart(other, m.path);
                     try a.holdIn(event, into orelse continue, value, try a.memoryOf(other, m));
                 }
-            } else if (arg.lost) {
-                for (try a.ownParts(value)) |part| for ((try a.cell(part)).own) |r| try a.keep(r, false);
+                if (s.uses[i].lost) try a.lose(value);
+            } else if (a.solver.loses(c, i)) {
+                try a.lose(value);
             } else if (arg.kept != 0) for (c.args, 0..) |other, j| {
                 if (j < 32 and arg.kept & @as(u32, 1) << @intCast(j) != 0) try a.holdIn(event, other.cell orelse continue, value, try a.memoryOf(other, .{ .param = 0 }));
             };
         }
         const to = c.to orelse return;
+        if (c.flat) return a.reset(to, .{ .fails = c });
         var result: CellState = .{};
-        const owned: []const Owned = if (callee) |s| s.owned else if (c.value or c.owned) &.{.{ .path = &.{}, .idle = c.idle }} else &.{};
+        var idle = c.idle;
+        for (c.args) |arg| if (arg.becomes) {
+            idle = true;
+            if (arg.value) |x| for ((try a.cell(x)).own) |r| {
+                if (a.resource(r).flags.contains(.live)) idle = false;
+                try a.keep(r, false);
+            };
+        };
+        const owned: []const Owned = if (callee) |s| s.owned else if (c.value or c.owned) try a.arena.dupe(Owned, &.{.{ .path = &.{}, .idle = idle }}) else &.{};
         if (owned.len > 0 and owned[0].path.len == 0)
-            result = if (owned[0].idle)
+            result = if (owned[0].was != null)
+                .{ .own = before[0].own, .weak = before[0].weak, .loans = before[0].loans, .holds = before[0].holds }
+            else if (c.owned and arenas.len > 0)
+                .{ .loans = arenas }
+            else if (owned[0].idle)
                 .{ .own = try a.newResource(event, 0, .value, c.text, .idle) }
             else
                 try a.madeBy(event, if (c.value) .value else .memory, c.source, c.text)
@@ -2468,6 +2658,7 @@ const Analysis = struct {
         if (c.inside) if (c.args[0].cell orelse c.args[0].value) |x| {
             const loan = try a.loanOf(event, false);
             const container = if (c.args[0].address) x else a.childIf(x, "*") orelse x;
+            a.loans.items[loan].iterates = c.iterates;
             for (try a.content(container)) |t| try a.addTarget(loan, t);
             a.borrowing = true;
             result.loans = try unite(a.arena, result.loans, try single(a.arena, loan));
@@ -2501,6 +2692,12 @@ const Analysis = struct {
             var part = to;
             for (known.path) |name| part = try a.child(part, name, null);
             var s = try a.cell(part);
+            if (known.was != null) {
+                s.own = before[n].own;
+                s.weak = before[n].weak;
+                try a.setCell(part, s);
+                continue;
+            }
             s.own = try a.newResource(event, n + 1, if (known.idle) .value else .memory, a.info(part).name, if (known.idle) .idle else .live);
             try a.setCell(part, s);
         }
@@ -2534,7 +2731,16 @@ const Analysis = struct {
         } else false;
         for (try a.memoryOf(arg, m)) |t| try a.addTarget(loan, t);
         a.borrowing = true;
-        const out = try single(a.arena, loan);
+        var out = try single(a.arena, loan);
+        // What a value is made of may go with it.
+        if (c.callee == null and !arg.address and m.path.len == 0 and m.inner.len == 0) if (arg.value) |x| {
+            for ((try a.ownParts(x))[1..]) |part| for ((try a.cell(part)).own) |r| {
+                const inner = try a.loanFor(event, false, std.math.maxInt(usize) - n);
+                a.loans.items[inner].maybe = true;
+                try a.addTarget(inner, .{ .root = .{ .resource = r }, .path = &.{} });
+                out = try unite(a.arena, out, try single(a.arena, inner));
+            };
+        };
         const source = if (m.path.len == 0) arg.value else try a.argumentPart(arg, m.path);
         const loans = try a.leading(source orelse return out);
         if (m.maybe) {
@@ -2578,11 +2784,11 @@ const Analysis = struct {
             if (arg.empties or use_.emptied.len > 0) if (arg.cell) |x| for ((try a.cell(if (arg.address) x else a.childIf(x, "*") orelse x)).own) |r| {
                 if (a.resource(r).emptied == c) try a.setResource(r, .{ .flags = .initOne(.live) });
             };
-            if (!(if (callee != null) use_.kept.len > 0 else arg.kept != 0 or arg.lost)) continue;
+            if (!(if (callee != null) use_.kept.len > 0 else arg.kept != 0) and !a.solver.loses(c, i)) continue;
             for (try a.ownParts(arg.value orelse continue)) |part| for ((try a.cell(part)).own) |r| {
                 var state = a.resource(r);
-                if (!state.flags.contains(.lent) or a.resources.items[r].param != null) continue;
-                state.flags = state.before;
+                if (!state.flags.contains(.lent)) continue;
+                state.flags = if (a.resources.items[r].param == null) state.before else .initOne(.held);
                 try a.setResource(r, state);
             };
         }
@@ -2617,14 +2823,14 @@ const Analysis = struct {
                             try a.setResource(r, gone);
                         } else if (state.flags.contains(.out)) {
                             given = try unite(a.arena, given, try single(a.arena, r));
-                            try a.gives(part, v, false);
+                            if (try a.releases(a.resources.items[r].cell)) try a.gives(part, v, false) else try a.handsOver(part, v, a.resources.items[r]);
                             if (!has(a.emptied.items, r)) try a.emptied.append(a.arena, r);
                         } else try a.record(&a.from, &.{.{ .root = .{ .resource = r }, .path = &.{} }}, .{}, path);
                         continue;
                     }
                     if (state.flags.contains(.live) or state.flags.contains(.idle)) {
                         // A value with a `deinit` owns its fields.
-                        if (part == v or !try a.ownedField(part)) try a.gives(part, v, !state.flags.contains(.live));
+                        if (part == v or !try a.ownedField(part) and !try a.sharedIn(part, v, r)) try a.gives(part, v, !state.flags.contains(.live));
                         try a.setResource(r, gone);
                     }
                 }
@@ -2655,14 +2861,51 @@ const Analysis = struct {
         }
     }
 
+    /// Whether another part of `v`, a value with a `deinit`, holds the
+    /// resource `r` that its part `part` is: the `deinit` may free it there.
+    fn sharedIn(a: *Analysis, part: Cell, v: Cell, r: u32) Allocator.Error!bool {
+        if (a.info(part).deinit == null) return false;
+        for (try a.ownParts(v)) |other| {
+            if (a.touches(other, part)) continue;
+            const s = try a.cell(other);
+            for (try unite(a.arena, s.loans, s.holds)) |l| for (a.pointees(l)) |t| {
+                if (std.meta.eql(t.root, .{ .resource = r }) and t.path.len == 0) return true;
+            };
+        }
+        return false;
+    }
+
     /// The caller owns the part `part` of the result `v`.
     fn gives(a: *Analysis, part: Cell, v: Cell, idle: bool) Allocator.Error!void {
         const path = try a.partPath(part, v);
         for (a.owned.items) |*known| if (samePath(known.path, path)) {
             known.idle = known.idle and idle;
+            known.was = null;
             return;
         };
         try a.owned.append(a.solver.state_arena, .{ .path = try copyPath(a.solver.state_arena, path), .idle = idle });
+    }
+
+    /// The caller owns the part `part` of the result `v` if it owned the
+    /// part of a parameter that `known` is.
+    fn handsOver(a: *Analysis, part: Cell, v: Cell, known: Resource) Allocator.Error!void {
+        const path = try a.partPath(part, v);
+        for (a.owned.items) |other| if (samePath(other.path, path)) return;
+        const arena = a.solver.state_arena;
+        try a.owned.append(arena, .{ .path = try copyPath(arena, path), .idle = false, .was = .{ .param = known.param.?, .path = try copyPath(arena, known.path) } });
+    }
+
+    /// Whether the type that the cell `c` is a field of may free the field,
+    /// so that the field owns what it points at.
+    fn releases(a: *Analysis, c: Cell) Allocator.Error!bool {
+        if (try a.ownedField(c)) return true;
+        var at = c;
+        while (a.info(at).parent) |parent| : (at = parent) {
+            const i = a.info(at);
+            if (std.mem.eql(u8, i.part, "*")) return false;
+            if (i.deinit) |key| if (a.solver.summaryOf(key) == null) return true;
+        }
+        return false;
     }
 
     /// The names that lead from `v` to its part `part`.
@@ -2755,6 +2998,9 @@ const Analysis = struct {
         std.mem.sort(Memory, a.changes.items, {}, Memory.less);
         std.mem.sort(Memory, a.from.items, {}, Memory.less);
         for (uses, ok, err, a.kept, 0..) |*to, x, y, kept, p| {
+            const arena_ = for (a.resources.items, 0..) |known, i| {
+                if (known.param != null and known.param.? == p and i < a.ok.items.len and isUsedUp(a.ok.items[i]) and a.info(known.cell).arena) break true;
+            } else false;
             std.mem.sort(Path, x.items, {}, lessPath);
             std.mem.sort(Path, y.items, {}, lessPath);
             var changes: std.ArrayList(Memory) = .empty;
@@ -2768,7 +3014,7 @@ const Analysis = struct {
             var grown: std.ArrayList(Path) = .empty;
             for (a.grown.items) |g| if (g.param == p) try grown.append(arena, g.path);
             std.mem.sort(Path, grown.items, {}, lessPath);
-            to.* = .{ .ok = x.items, .err = y.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items, .grown = grown.items };
+            to.* = .{ .arena = arena_, .lost = a.lost_params >> @intCast(@min(p, 63)) & 1 != 0, .ok = x.items, .err = y.items, .kept = kept.items, .changes = changes.items, .emptied = emptied.items, .grown = grown.items };
         }
         std.mem.sort(Owned, a.owned.items, {}, Owned.less);
         return .{ .uses = uses, .owned = a.owned.items, .from = a.from.items };

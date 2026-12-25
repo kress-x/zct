@@ -1,3 +1,4 @@
+// options: --doubts note
 //@ check
 //! Which `Allocator` parameters are arenas, the callers say (ownership
 //! spec, "Arenas behind parameters").
@@ -19,18 +20,21 @@ fn between(alloc: Allocator) !usize {
 
 /// Spec scenario "One caller without".
 fn oneWithout(alloc: Allocator) !usize {
-    // expect: 26:5: error: leak: 'a' is not freed before this return
-    // expect: 25:19: note: 'a' is allocated here
-    // expect: 95:13: note: this call passes 'alloc' a general-purpose allocator
+    // expect: 27:5: error: leak: 'a' is not freed before this return
+    // expect: 26:19: note: 'a' is allocated here
+    // expect: 126:13: note: this call passes 'alloc' a general-purpose allocator
     const a = try alloc.alloc(u8, 1);
     return a.len;
 }
 
 /// Spec scenario "Arena in name only".
 fn inNameOnly(arena: Allocator) !usize {
-    // expect: 35:5: error: leak: 'a' is not freed before this return
-    // expect: 34:19: note: 'a' is allocated here
-    // expect: 96:13: note: this call passes 'arena' a general-purpose allocator
+    // expect: 39:5: error: leak: 'a' is not freed before this return
+    // expect: 38:19: note: 'a' is allocated here
+    // expect: 127:13: note: this call passes 'arena' a general-purpose allocator
+    // expect: 50:5: note: possible leak: 'a' is not freed before this return
+    // expect: 49:19: note: 'a' is allocated here
+    // expect: 119:13: note: zct cannot tell whether 'alloc' is an arena's allocator in this call
     const a = try arena.alloc(u8, 1);
     return a.len;
 }
@@ -40,13 +44,40 @@ fn inName(arena: Allocator) !usize {
     return a.len;
 }
 
+/// One caller has an arena, and zct cannot tell what the other has.
 fn unclear(alloc: Allocator) !usize {
-    // expect: 48:5: error: leak: 'a' is not freed before this return
-    // expect: 47:19: note: 'a' is allocated here
-    // expect: 88:13: note: zct cannot tell whether 'alloc' is an arena's allocator in this call
     const a = try alloc.alloc(u8, 1);
     return a.len;
 }
+
+/// `reflected` calls it in code that zct cannot read, by its name.
+const Copied = struct {
+    name: []const u8,
+    text: []const u8,
+    fn copyInto(self: Copied, alloc: Allocator) !Copied {
+        return .{ .name = try alloc.dupe(u8, self.name), .text = try alloc.dupe(u8, self.text) };
+    }
+};
+
+fn reflected(alloc: Allocator, comptime T: type, x: T) !T {
+    return if (@hasDecl(T, "copyInto")) x.copyInto(alloc) else x;
+}
+
+const Fields = struct {
+    one: Copied,
+
+    fn copy(self: *const Fields, gpa: Allocator) !std.heap.ArenaAllocator {
+        // expect: 75:9: error: unsupported construct: 'inline' loop
+        var state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer state.deinit();
+        var out = self.*;
+        const alloc = state.allocator();
+        inline for (@typeInfo(Fields).@"struct".field_names, @typeInfo(Fields).@"struct".field_types) |name, T| {
+            @field(out, name) = try reflected(alloc, T, @field(self, name));
+        }
+        return state;
+    }
+};
 
 /// Nothing calls it, so its name says it.
 fn uncalled(arena: Allocator) !usize {
@@ -56,8 +87,8 @@ fn uncalled(arena: Allocator) !usize {
 
 /// Nothing says that this is one.
 fn uncalledOther(alloc: Allocator) !usize {
-    // expect: 62:5: error: leak: 'a' is not freed before this return
-    // expect: 61:19: note: 'a' is allocated here
+    // expect: 93:5: error: leak: 'a' is not freed before this return
+    // expect: 92:19: note: 'a' is allocated here
     const a = try alloc.alloc(u8, 1);
     return a.len;
 }
@@ -90,7 +121,7 @@ fn uncalledCaller(alloc: Allocator) !void {
 
 /// What these two make leaks.
 fn general() !void {
-    // expect: 95:24: error: unsupported construct: name 'gpa'
+    // expect: 126:24: error: unsupported construct: name 'gpa'
     const gpa = std.heap.smp_allocator;
     _ = try oneWithout(gpa);
     _ = try inNameOnly(gpa);
@@ -111,5 +142,10 @@ test "arenas behind parameters" {
     const gpa = std.testing.allocator;
     try caller(gpa);
     try general();
+    const fields: Fields = .{ .one = .{ .name = "a", .text = "b" } };
+    var state = try fields.copy(gpa);
+    state.deinit();
     _ = &.{ &uncalled, &uncalledOther, &uncalledCaller, &build };
 }
+// expect: 63:41: note: 'x.copyInto' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
+// expect: 63:41: note: 'x.copyInto' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

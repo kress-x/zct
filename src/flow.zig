@@ -46,7 +46,14 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
         }
         try b.names.append(arena, .{ .name = param.name, .cell = cell, .ty = param.value.ty, .allocator = if (allocates) .{ .param = @intCast(i) } else .none });
     }
-    const body = tree.nodeData(t.node).node_and_node[1];
+    const proto, const body = tree.nodeData(t.node).node_and_node;
+    var types: u32 = 0;
+    var one: [1]Node.Index = undefined;
+    var every = tree.fullFnProto(&one, proto).?.iterate(&t.file.tree);
+    var position: u32 = 0;
+    while (every.next()) |param| : (position += 1) {
+        if (position < 32 and translate.typeParameter(tree, param)) types |= @as(u32, 1) << @intCast(position);
+    }
     try b.open(.{});
     try b.block(body);
     try b.close(tree.lastToken(body));
@@ -75,6 +82,7 @@ pub fn build(arena: Allocator, t: *Translation) Allocator.Error!ownership.Flow {
         .allocators = allocators,
         .arenas = arenas,
         .general = general,
+        .types = types,
         .unread = b.unread.items,
     };
 }
@@ -85,7 +93,8 @@ fn originNamed(text: []const u8) ownership.Origin {
     // What an arena gets its memory from is no arena's.
     if (std.mem.endsWith(u8, text, "child_allocator")) return .none;
     if (std.ascii.findIgnoreCase(text, "arena") != null) return .arena;
-    for ([_][]const u8{ "gpa", "smp_allocator", "page_allocator", "c_allocator", "testing.allocator" }) |general| {
+    if (std.mem.endsWith(u8, text, "testing.allocator")) return .tested;
+    for ([_][]const u8{ "gpa", "smp_allocator", "page_allocator", "c_allocator" }) |general| {
         if (std.ascii.findIgnoreCase(text, general) != null) return .other;
     }
     return .none;
@@ -98,6 +107,14 @@ fn payload(ty: Type) Type {
         .error_union => |e| e.payload.*,
         else => ty,
     };
+}
+
+/// Whether a method called `name` ends its receiver, as its name says.
+fn endsReceiver(name: []const u8) bool {
+    for ([_][]const u8{ "deinit", "destroy", "close", "release" }) |ends| {
+        if (std.mem.eql(u8, name, ends)) return true;
+    }
+    return false;
 }
 
 /// How long the text of an expression in a message may be.
@@ -188,6 +205,8 @@ const Builder = struct {
             .part = part,
             .slice = ty == .slice,
             .deinit = deinit,
+            .arena = isArena(ty),
+            .library = if (try b.deinitOf(ty)) |d| d.library else false,
         });
     }
 
@@ -325,6 +344,15 @@ const Builder = struct {
         };
         const library = f.unit == translate.Table.std_unit or b.t.file.libraryFile(f.unit) != null;
         return .{ .key = if (library) null else .{ .unit = f.unit, .node = @backingInt(f.decl) }, .library = library };
+    }
+
+    /// Whether a value of type `ty` holds the allocator that it uses.
+    fn keepsAllocator(b: *Builder, ty: Type, depth: usize) Allocator.Error!bool {
+        if (translate.isAllocator(ty)) return true;
+        if (ty == .unknown) return std.mem.find(u8, ty.name(), "Managed(") != null;
+        if (ty != .structure or depth > 4) return false;
+        for (try b.t.membersOf(ty)) |m| if (try b.keepsAllocator(m.ty.*, depth + 1)) return true;
+        return false;
     }
 
     fn typeOf(b: *Builder, node: Node.Index) Type {
@@ -668,6 +696,19 @@ const Builder = struct {
         return .{ .cell = to, .ty = ty };
     }
 
+    /// Whether `node` names something that a container declares, such as
+    /// `.empty`, which lives as long as the program.
+    fn isStatic(b: *Builder, node: Node.Index) bool {
+        const tree = b.tree;
+        var root = node;
+        while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+        return switch (tree.nodeTag(root)) {
+            .enum_literal => root == node,
+            .identifier => b.named(tree.tokenSlice(tree.nodeMainToken(root))) == null,
+            else => false,
+        };
+    }
+
     fn address(b: *Builder, node: Node.Index) Allocator.Error!Value {
         const tree = b.tree;
         const operand = tree.nodeData(node).node;
@@ -677,6 +718,7 @@ const Builder = struct {
             const x = try b.value(operand);
             return .{ .cell = x.cell, .ty = ty };
         }
+        if (b.isStatic(operand)) return plain(ty);
         const x = try b.located(operand);
         const p = x.place orelse return plain(ty);
         const to = try b.temporary(try b.text(node));
@@ -758,7 +800,15 @@ const Builder = struct {
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, node).?;
         const called = b.t.made.get(node) orelse {
-            for (full.ast.params) |param| _ = try b.value(param);
+            for (full.ast.params) |param| {
+                _ = try b.value(param);
+                try b.loseIn(param);
+            }
+            // So may a method that ends its receiver.
+            const last = tree.lastToken(full.ast.fn_expr);
+            if (tree.nodeTag(full.ast.fn_expr) == .field_access and endsReceiver(tree.tokenSlice(last))) {
+                try b.loseIn(tree.nodeData(full.ast.fn_expr).node_and_token[0]);
+            }
             try b.skipped(node, full);
             return plain(b.typeOf(node));
         };
@@ -771,6 +821,13 @@ const Builder = struct {
 
         const allocates = if (called.receiver) |ty| translate.isAllocator(if (ty == .pointer) ty.pointer.child.* else ty) else false;
         if (allocates) if (try b.allocation(node, method, nodes, ret, name)) |result| return result;
+
+        // Who has the state of an arena can make it one again.
+        if (called.receiver) |ty| if (std.mem.eql(u8, method, "promote") and std.mem.endsWith(u8, (if (ty == .pointer) ty.pointer.child.* else ty).name(), "ArenaAllocator.State")) {
+            const x = try b.value(nodes[0]);
+            for (nodes[1..]) |arg| _ = try b.value(arg);
+            return .{ .cell = x.cell, .ty = ret };
+        };
 
         // Zig takes the addresses once it has evaluated the arguments.
         var borrows: std.ArrayList(Borrow) = .empty;
@@ -789,7 +846,9 @@ const Builder = struct {
                     at = b.tree.nodeData(at).node_and_token[0];
                     if (!(try b.deinitOf(b.typeOf(at)) orelse break).library) break;
                 }
-                known.container = if (try b.deinitOf(payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty))) |d| d.library else false;
+                const of = payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty);
+                known.container = if (try b.deinitOf(of)) |d| d.library else false;
+                known.managed = known.container and try b.keepsAllocator(of, 0);
                 if (translate.isAllocator(a.ty)) {
                     known.allocator = b.allocatorOf(arg);
                     switch (known.allocator) {
@@ -809,8 +868,14 @@ const Builder = struct {
         const deinit = if (receiver) |_| try b.deinitOf(if (called.receiver.? == .pointer) called.receiver.?.pointer.child.* else called.receiver.?) else null;
         const ends = deinit != null and std.mem.eql(u8, method, "deinit");
         const of_unknown = if (receiver) |_| (if (called.receiver.? == .pointer) called.receiver.?.pointer.child.* else called.receiver.?) == .unknown else false;
+        // Such a call may be of any function that has its name.
+        if (of_unknown and called.function == null) try b.skipped(node, full);
         const list = args.items;
         if (!called.checked) try b.effected(called, nodes, list, kinds.items, ret);
+        // The function that it starts gets the arguments, and may own them.
+        if (!called.checked and startsAnother(method)) for (list) |*arg| {
+            if (!arg.address and !arg.handle) arg.lost = true;
+        };
         for (borrows.items) |x| {
             // `x.deinit()` uses `x` up, which is no other use of it.
             if (ends and list[0].cell != null and list[0].value == x.to) continue;
@@ -823,6 +888,9 @@ const Builder = struct {
         } else false;
         const owned = deinit != null and deinit.?.library and handsOver(method);
         if (owned) list[0].empties = true;
+        if (std.mem.startsWith(u8, method, "fromOwnedSlice") and list.len > 0) if (try b.deinitOf(ret)) |of| if (of.library) {
+            list[list.len - 1].becomes = true;
+        };
         const inside = deinit != null and deinit.?.library and !owned and !ends and called.borrows.len == 0 and list.len > 0 and b.pointsInside(called.function);
         const to: ?Cell = if (ret == .error_union or try b.holds(ret)) try b.temporary(name) else null;
         if (called.receiver != null and translate.isAllocator(ret) and list.len > 0 and isRegion(called.receiver.?)) {
@@ -843,6 +911,7 @@ const Builder = struct {
             .ends_some = of_unknown and called.function == null and list.len > 0 and std.mem.eql(u8, method, "deinit"),
             .through = (ends or of_unknown) and kinds.items.len > 0 and kinds.items[0] == .pointer,
             .to = to,
+            .flat = !try b.holds(ret),
             .value = !called.stored and try b.deinitOf(ret) != null,
             .owned = owned,
             .iterates = inside_of: {
@@ -910,9 +979,15 @@ const Builder = struct {
             }
             arg.changes = changes.items;
             arg.gives = gives.items;
+            arg.known = does != null;
             if (arg.handle) continue;
             // Only a method that may change its receiver can keep an argument.
             arg.lost = called.function == null and list[0].mutable;
+            // The result may be made of what a literal has, as that of
+            // `std.EnumMap.init`.
+            if (does == null and translate.dotLiteral(b.tree, node) and try b.holds(ret)) arg.lost = true;
+            // Who has the state of an arena may end the arena.
+            if (b.arenaOf(node) != null) arg.lost = true;
             var to: usize = 0;
             for (called.values, 0..) |other, j| {
                 if (!other) continue;
@@ -942,6 +1017,22 @@ const Builder = struct {
 
     /// Whether what the allocator of a `ty` makes needs no `free`: it ends
     /// with the `ty`.
+    /// Notes that code which zct could not read gets the value of `node`, and
+    /// may keep or free it: a variable, or one that a literal has.
+    fn loseIn(b: *Builder, node: Node.Index) Allocator.Error!void {
+        const tree = b.tree;
+        var buffer: [2]Node.Index = undefined;
+        if (tree.nodeTag(node) == .identifier) {
+            const token = tree.nodeMainToken(node);
+            const x = b.named(tree.tokenSlice(token)) orelse return;
+            if (x.cell) |c| try b.emit(token, .{ .lose = c });
+        } else if (tree.fullStructInit(&buffer, node)) |full| {
+            for (full.ast.fields) |field| try b.loseIn(field);
+        } else if (tree.fullArrayInit(&buffer, node)) |full| {
+            for (full.ast.elements) |element| try b.loseIn(element);
+        }
+    }
+
     /// Notes the call `node`, which zct could not read.
     fn skipped(b: *Builder, node: Node.Index, full: Ast.full.Call) Allocator.Error!void {
         const file = b.t.file;
@@ -981,15 +1072,41 @@ const Builder = struct {
             },
             .call_one, .call_one_comma => {
                 const called = b.t.made.get(node) orelse return by_name;
-                return if (called.receiver != null and isRegion(called.receiver.?)) .arena else by_name;
+                const receiver = called.receiver orelse return by_name;
+                if (isRegion(receiver)) return .arena;
+                if (!hasFallback(receiver)) return by_name;
+                // Past the end of its buffer it is the other allocator.
+                var buffer: [1]Node.Index = undefined;
+                const of = tree.nodeData(tree.fullCall(&buffer, node).?.ast.fn_expr).node_and_token[0];
+                if (tree.nodeTag(of) != .identifier) return by_name;
+                const x = b.named(tree.tokenSlice(tree.nodeMainToken(of))) orelse return by_name;
+                return if (x.allocator == .none) by_name else x.allocator;
             },
             else => return by_name,
         }
     }
 
+    fn isArena(ty: Type) bool {
+        return std.mem.endsWith(u8, ty.name(), "ArenaAllocator");
+    }
+
+    fn hasFallback(ty: Type) bool {
+        const name = (if (ty == .pointer) ty.pointer.child.* else ty).name();
+        return std.mem.endsWith(u8, name, "BufferFirstAllocator");
+    }
+
     fn isRegion(ty: Type) bool {
         const name = (if (ty == .pointer) ty.pointer.child.* else ty).name();
         return std.mem.endsWith(u8, name, "ArenaAllocator") or std.mem.endsWith(u8, name, "FixedBufferAllocator");
+    }
+
+    /// Whether the function `name` starts another one, with the arguments
+    /// for that among its own.
+    fn startsAnother(name: []const u8) bool {
+        for ([_][]const u8{ "async", "concurrent", "spawn" }) |known| {
+            if (std.mem.eql(u8, name, known)) return true;
+        }
+        return false;
     }
 
     /// Whether the method `name` of a library type returns what its receiver
@@ -1513,7 +1630,11 @@ const Builder = struct {
         if (cell) |c| try b.scopes.items[b.scopes.items.len - 1].cells.append(b.arena, c);
         const ty = if (decl.ast.type_node.unwrap()) |type_node| try b.t.readType(type_node) orelse known orelse x.ty else x.ty;
         const fixed = tree.tokenTag(decl.ast.mut_token) == .keyword_const and translate.isAllocator(ty);
-        const allocator: ownership.Origin = if (!fixed) .none else switch (b.allocatorOf(init)) {
+        const allocator: ownership.Origin = if (hasFallback(ty)) fallback: {
+            var buffer: [1]Node.Index = undefined;
+            const full = tree.fullCall(&buffer, init) orelse break :fallback .none;
+            break :fallback if (full.ast.params.len == 0) .none else b.allocatorOf(full.ast.params[full.ast.params.len - 1]);
+        } else if (!fixed) .none else switch (b.allocatorOf(init)) {
             .none => originNamed(name),
             else => |known_| known_,
         };

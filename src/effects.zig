@@ -1453,7 +1453,10 @@ const Walk = struct {
                 const params = tree.builtinCallParams(&buffer, node).?;
                 if (params.len == 0) return .{};
                 if (std.mem.eql(u8, name, "@field") or std.mem.eql(u8, name, "@fieldParentPtr")) {
-                    return .{ .value = try w.beyond(try w.addressOf(try w.eval(params[if (std.mem.eql(u8, name, "@field")) 0 else params.len - 1]))) };
+                    const x = try w.eval(params[if (std.mem.eql(u8, name, "@field")) 0 else params.len - 1]);
+                    const inside = try w.beyond(try w.addressOf(x));
+                    // Which field of a local it is, zct does not know.
+                    return if (x.local == null) .{ .value = inside } else .{ .value = try w.unite(inside, try w.valueOf(x)), .local = x.local };
                 }
                 for ([_][]const u8{ "@as", "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@bitCast", "@addrSpaceCast" }) |cast| {
                     if (std.mem.eql(u8, name, cast)) return w.eval(params[params.len - 1]);
