@@ -190,6 +190,9 @@ pub const Call = struct {
     /// The index of the argument that the call deinitializes, as `x` in
     /// `x.deinit()`.
     ends: ?usize = null,
+    /// Whether it is a `deinit` of the first argument by its name only, as
+    /// zct cannot read the type: it may own no more what it is a part of.
+    ends_some: bool = false,
     /// Whether that argument is a pointer to what the call deinitializes:
     /// the pointer stays, and what it points at must still be destroyed.
     /// Provisional name.
@@ -2061,8 +2064,15 @@ const Analysis = struct {
     fn isAbsent(a: *Analysis, c: Cell) Allocator.Error!void {
         const s = try a.cell(c);
         if (s.fails) |failed| try a.undo(failed);
-        for (s.own) |r| {
-            if (s.weak) continue;
+        // The parts of a value that is not there are not there either.
+        var gone = s.own;
+        if (s.weak) gone = &.{};
+        for ((try a.partsOf(c))[1..]) |part| {
+            const x = a.s.cells.get(part) orelse continue;
+            if (!x.weak) gone = try unite(a.arena, gone, x.own);
+        }
+        for (gone) |r| {
+            if (a.resources.items[r].param != null and !has(s.own, r)) continue;
             var state = a.resource(r);
             state.flags.remove(.live);
             state.flags.remove(.idle);
@@ -2158,6 +2168,18 @@ const Analysis = struct {
                 }
             };
         }
+        if (c.ends_some) if (c.args[0].cell orelse c.args[0].value) |of| {
+            // A pointer stays, and the memory it points at.
+            const x = if (c.through) try a.child(of, "*", null) else of;
+            // The `deinit` of what has that value ends it for its callers.
+            const whole = std.mem.eql(u8, a.flow.name, "deinit");
+            for (try a.ownParts(x)) |part| for ((try a.cell(part)).own) |r| {
+                const known = a.resources.items[r];
+                if (whole and known.param != null and known.path.len > 1) {
+                    try a.setResource(r, .{ .flags = .initOne(.gone), .spent = .{ .at = a.at, .how = .deinitialized } });
+                } else try a.keep(r, false);
+            };
+        };
         // What the callee keeps goes where it may write.
         try a.keeping.put(a.arena, c, event);
         for (c.args, 0..) |arg, i| {

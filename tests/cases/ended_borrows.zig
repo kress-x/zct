@@ -5,6 +5,7 @@
 //! place.
 //@ check
 const std = @import("std");
+const arguments = @import("lib/arguments.zig");
 const unread = @import("lib/unread.zig");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
@@ -17,7 +18,7 @@ const Map = std.AutoHashMapUnmanaged(u32, u32);
 
 /// Spec scenario "List that grows".
 fn grows(gpa: Allocator, list: *Items) !void {
-    // expect: 23:9: error: 'list' changes while 'p' still borrows from it
+    // expect: 24:9: error: 'list' changes while 'p' still borrows from it
     if (list.items.len == 0) return;
     const p = &list.items[0];
     try list.append(gpa, .{});
@@ -26,7 +27,7 @@ fn grows(gpa: Allocator, list: *Items) !void {
 
 /// Spec scenario "Item removed".
 fn itemRemoved(list: *Items) u32 {
-    // expect: 32:9: error: 'list' changes while 'first' still borrows from it
+    // expect: 33:9: error: 'list' changes while 'first' still borrows from it
     if (list.items.len == 0) return 0;
     const first = &list.items[0];
     _ = list.orderedRemove(0);
@@ -35,7 +36,7 @@ fn itemRemoved(list: *Items) u32 {
 
 /// Spec scenario "Map value removed".
 fn valueRemoved(map: *Map) u32 {
-    // expect: 40:9: error: 'map' changes while 'p' still borrows from it
+    // expect: 41:9: error: 'map' changes while 'p' still borrows from it
     const p = map.getPtr(1) orelse return 0;
     _ = map.remove(1);
     return p.*;
@@ -43,7 +44,7 @@ fn valueRemoved(map: *Map) u32 {
 
 /// Spec scenario "Reader that goes on".
 fn readsOn(r: *Reader) !u8 {
-    // expect: 48:13: error: 'r' changes while 'a' still borrows from it
+    // expect: 49:13: error: 'r' changes while 'a' still borrows from it
     const a = try r.take(4);
     _ = try r.take(4);
     if (a.len == 0) return 0;
@@ -52,7 +53,7 @@ fn readsOn(r: *Reader) !u8 {
 
 /// Spec scenario "Buffer filled twice".
 fn filledTwice(buf: []u8, x: u32, y: u32) !usize {
-    // expect: 57:19: error: 'buf' changes while 'a' still borrows from it
+    // expect: 58:19: error: 'buf' changes while 'a' still borrows from it
     const a = try std.fmt.bufPrint(buf, "{d}", .{x});
     const b = try std.fmt.bufPrint(buf, "{d}", .{y});
     return a.len +| b.len;
@@ -76,7 +77,7 @@ const Stream = struct {
 
 /// Spec scenario "Payload of an optional".
 fn payload(self: *Stream) u8 {
-    // expect: 82:5: error: 'self' changes while 'c' still borrows from it
+    // expect: 83:5: error: 'self' changes while 'c' still borrows from it
     if (self.chunk == null) return 0;
     const c = &self.chunk.?;
     self.drop();
@@ -143,7 +144,7 @@ const Parser = struct {
 
 /// Spec scenario "Function without source".
 fn withoutSource(list: *Items, visit: *const fn (*Items) void) usize {
-    // expect: 148:5: error: 'list' may change while 'part' still borrows from it
+    // expect: 149:5: error: 'list' may change while 'part' still borrows from it
     const part = list.items[0..];
     visit(list);
     return part.len;
@@ -151,7 +152,7 @@ fn withoutSource(list: *Items, visit: *const fn (*Items) void) usize {
 
 /// Spec scenario "Bytes in place".
 fn inPlace(line: []u8) u8 {
-    // expect: 157:5: error: 'line' may change through 'line[0..4]' while 'key' still borrows from it
+    // expect: 158:5: error: 'line' may change through 'line[0..4]' while 'key' still borrows from it
     if (line.len < 8) return 0;
     const key = line[0..4];
     @memmove(line[0..4], line[4..8]);
@@ -163,7 +164,7 @@ extern fn successor(item: *Item) *Item;
 /// What a function without source returns may point into its argument, if
 /// their types allow it.
 fn mayGiveBack(gpa: Allocator) !u32 {
-    // expect: 170:5: error: 'p' is destroyed while 'q' may still borrow from it
+    // expect: 171:5: error: 'p' is destroyed while 'q' may still borrow from it
     const p = try gpa.create(Item);
     p.* = .{};
     const q = successor(p);
@@ -172,7 +173,7 @@ fn mayGiveBack(gpa: Allocator) !u32 {
 }
 
 fn mayGiveBackOfArena(gpa: Allocator) !u32 {
-    // expect: 182:12: error: use after free: 'q' may be already deinitialized
+    // expect: 183:12: error: use after free: 'q' may be already deinitialized
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const p = try arena.allocator().create(Item);
@@ -201,7 +202,7 @@ fn onlyRead(buf: []u8) usize {
 
 /// Spec scenario "Function that frees".
 fn frees(gpa: Allocator, list: *std.ArrayList(u32)) usize {
-    // expect: 206:5: error: 'list' changes while 'part' still borrows from it
+    // expect: 207:5: error: 'list' changes while 'part' still borrows from it
     const part = list.items[0..];
     unread.release(gpa, list);
     return part.len;
@@ -209,7 +210,7 @@ fn frees(gpa: Allocator, list: *std.ArrayList(u32)) usize {
 
 /// One that writes the elements leaves a doubt.
 fn writes(buf: []u8) usize {
-    // expect: 214:5: error: 'buf' may change while 'part' still borrows from it
+    // expect: 215:5: error: 'buf' may change while 'part' still borrows from it
     const part = buf[0..];
     unread.zero(buf);
     return part.len;
@@ -221,7 +222,7 @@ const Buffer = struct { kind: enum { heap, borrowed }, data: []u8 };
 
 /// Spec scenario "Tag that says who owns it".
 fn byTag(gpa: Allocator, buffer: *Buffer) void {
-    // expect: 223:4: error: 'byTag' uses up 'buffer.data' on some paths only, so its caller may not know who owns it
+    // expect: 224:4: error: 'byTag' uses up 'buffer.data' on some paths only, so its caller may not know who owns it
     switch (buffer.kind) {
         .heap => gpa.free(buffer.data),
         .borrowed => {},
@@ -230,7 +231,7 @@ fn byTag(gpa: Allocator, buffer: *Buffer) void {
 
 /// Spec scenario "Other condition".
 fn byOther(gpa: Allocator, buf: []u8, done: bool) void {
-    // expect: 232:4: error: 'byOther' uses up 'buf' on some paths only, so its caller cannot know who owns it
+    // expect: 233:4: error: 'byOther' uses up 'buf' on some paths only, so its caller cannot know who owns it
     if (done) gpa.free(buf);
 }
 
@@ -244,7 +245,7 @@ fn readsStruct(data: []const u8) !unread.Row {
 
 /// The names that a directory's iterator gives lie in its buffer.
 fn lastName(io: std.Io, dir: std.Io.Dir) !usize {
-    // expect: 250:16: error: 'it' changes while 'last' still borrows from it
+    // expect: 251:16: error: 'it' changes while 'last' still borrows from it
     var it = dir.iterate();
     var last: []const u8 = "";
     while (try it.next(io)) |entry| last = entry.name;
@@ -267,10 +268,77 @@ fn rowOf() usize {
 
 /// Spec scenario "Pointer out of a block".
 fn outOfBlock() usize {
-    // expect: 273:9: error: 'row' ends while 'blk: { const row = unread.makeRow(); break :blk row.all(); }' still points into it
+    // expect: 274:9: error: 'row' ends while 'blk: { const row = unread.makeRow(); break :blk row.all(); }' still points into it
     const cells = blk: {
         const row = unread.makeRow();
         break :blk row.all();
     };
     return cells.len;
+}
+
+// Values not handed over yet.
+
+const Part = struct {
+    buf: []u8,
+
+    fn init(gpa: Allocator) !Part {
+        return .{ .buf = try gpa.alloc(u8, 4) };
+    }
+
+    fn deinit(self: *Part, gpa: Allocator) void {
+        gpa.free(self.buf);
+    }
+};
+const Whole = struct { part: Part, count: u32 };
+
+/// Spec scenario "Later field fails".
+fn laterFails(gpa: Allocator, source: *Reader) !Whole {
+    var part: Part = try .init(gpa);
+    errdefer part.deinit(gpa);
+    return .{ .part = part, .count = try source.takeInt(u32, .little) };
+}
+
+/// A field that nothing frees if a later one fails.
+fn laterLeaks(gpa: Allocator) !struct { a: []u8, b: []u8 } {
+    // expect: 304:47: error: leak: '.{ .a = try gpa.alloc(u8, 4), .b = try gpa.alloc(u8, 4) }.a' is not freed if this fails
+    return .{ .a = try gpa.alloc(u8, 4), .b = try gpa.alloc(u8, 4) };
+}
+
+/// Spec scenario "Result of a block".
+fn ofBlock(gpa: Allocator, some: bool) !usize {
+    var part = if (some) blk: {
+        var part = try Part.init(gpa);
+        errdefer part.deinit(gpa);
+        if (part.buf.len == 0) return error.Empty;
+        break :blk part;
+    } else blk: {
+        break :blk try Part.init(gpa);
+    };
+    defer part.deinit(gpa);
+    return part.buf.len;
+}
+
+/// Its type has no name, so `deinit` says that it frees each part.
+fn pair(gpa: Allocator) !usize {
+    // expect: 330:11: error: 'both' may change through 'both.a' while 'both.a.buf.len' still borrows from it
+    var both = blk: {
+        var a: Part = try .init(gpa);
+        errdefer a.deinit(gpa);
+        const b: Part = try .init(gpa);
+        break :blk .{ .a = a, .b = b };
+    };
+    defer both.a.deinit(gpa);
+    defer both.b.deinit(gpa);
+    return both.a.buf.len;
+}
+
+/// `iter` has a value whose type zct cannot read, which its `deinit` ends.
+fn usesArguments(gpa: Allocator, args: std.process.Args) !void {
+    var iter = try arguments.of(gpa, args);
+    defer iter.deinit();
+    try skips(&iter);
+}
+
+fn skips(iter: anytype) !void {
+    if (iter.iterator.next() == null) return error.Empty;
 }

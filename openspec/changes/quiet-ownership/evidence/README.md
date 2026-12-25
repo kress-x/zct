@@ -19,6 +19,15 @@ A conflict here is an error that says `still borrows`. By project, errors then d
 - Five leaks are no longer reported in ghostty's `CApi.zig` and `sentry_envelope.zig` and zls's `DocumentStore.zig`. All five were false: the memory leaves in the result.
 - Eight more false leaks are gone, in http.zig's `request.zig` (6) and in ghostty's `search/terminal.zig` and `snapshot/terminal.zig`. A method keeps the memory, and zct now reads that in its source.
 
+## Milestone 3
+
+Over the six projects, leaks go from 457 (`24b2b8c`) to 397, and moves of what is gone already from 9 to 6. Nine errors are new in ghostty and zls. Seven are leaks that zct reported one step too early before, and that are right if the allocator is no arena: `Config.zig:8571`, `sentry_envelope.zig:100` and `layout.zig:125` and `:226` lose what they got if a later step fails. The caller of the second one passes an arena. Task 3.1 has to find such callers.
+
+- A literal takes its fields once all have their value, and a labeled block keeps its value also where zct does not know its type. This removes the errors 2 and 12 of the sample and 16 leaks `before this jump`.
+- The parts of a value that is an error are not there either. That removes 20 leaks, most of them where a `return switch` "fails".
+- `iter.deinit()` on a value whose type zct cannot read now means no leak. That removes 35 leaks in ghostty's `src/cli/` and `src/benchmark/`, and each of the 17 files has a `defer iter.deinit()`. Taken as a full `deinit` it gave 8 false errors, since zct cannot tell which part ends, and 3 false double frees where the value is a pointer.
+- Leaks that stay are right ones as well: ghostty `src/config/Config.zig:5499` leaks `conds` if the `dupe` in the same literal fails, unless the allocator is an arena.
+
 ## Bugs it found
 
 - ghostty `pkg/android-ndk/build.zig:172`: `latest_.name` keeps `file.name` of a directory iterator, whose buffer the next `iterator.next()` fills again, and line 186 uses it. Judged by reading, not by a test. Not reported to ghostty.

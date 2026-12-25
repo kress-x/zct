@@ -533,8 +533,9 @@ const Builder = struct {
                 // `.{}` for a struct is an array literal to the parser.
                 if (elements.len == 0) return b.constant(node);
                 var to: ?Cell = null;
-                for (elements) |element| {
-                    const x = try b.value(element);
+                const values = try b.arena.alloc(Value, elements.len);
+                for (elements, values) |element, *x| x.* = try b.value(element);
+                for (values) |x| {
                     const from = x.cell orelse continue;
                     if (to == null) {
                         to = try b.temporary(try b.text(node));
@@ -551,7 +552,8 @@ const Builder = struct {
             .block, .block_semicolon, .block_two, .block_two_semicolon => {
                 const label = translate.blockLabel(tree, node);
                 const ty = b.typeOf(node);
-                const to: ?Cell = if (label != null and try b.holds(ty)) try b.temporary(try b.text(node)) else null;
+                // zct may not know the type, as of an arm of an `if`.
+                const to: ?Cell = if (label != null and (!b.t.types.contains(node) or try b.holds(ty))) try b.temporary(try b.text(node)) else null;
                 const after = try b.newBlock();
                 const names = b.names.items.len;
                 try b.open(.{ .label = label, .after = after, .result = to });
@@ -678,8 +680,10 @@ const Builder = struct {
         const name = try b.text(node);
         const to = try b.temporary(name);
         try b.emit(token, .{ .plain = to });
-        for (full.ast.fields) |field| {
-            const x = try b.value(field);
+        // A field that fails leaves those before it with who had them.
+        const values = try b.arena.alloc(Value, full.ast.fields.len);
+        for (full.ast.fields, values) |field, *x| x.* = try b.value(field);
+        for (full.ast.fields, values) |field, x| {
             if (x.cell == null) continue;
             // `.name = value`.
             const part = tree.tokenSlice(tree.firstToken(field) - 2);
@@ -756,6 +760,7 @@ const Builder = struct {
         }
         const deinit = if (receiver) |_| try b.deinitOf(if (called.receiver.? == .pointer) called.receiver.?.pointer.child.* else called.receiver.?) else null;
         const ends = deinit != null and std.mem.eql(u8, method, "deinit");
+        const of_unknown = if (receiver) |_| (if (called.receiver.? == .pointer) called.receiver.?.pointer.child.* else called.receiver.?) == .unknown else false;
         const list = args.items;
         if (!called.checked) try b.effected(called, nodes, list, kinds.items, ret);
         for (borrows.items) |x| {
@@ -787,7 +792,8 @@ const Builder = struct {
             .borrows = try b.arena.dupe(u32, called.borrows),
             .inside = inside,
             .ends = if (ends) 0 else null,
-            .through = ends and kinds.items.len > 0 and kinds.items[0] == .pointer,
+            .ends_some = of_unknown and called.function == null and list.len > 0 and std.mem.eql(u8, method, "deinit"),
+            .through = (ends or of_unknown) and kinds.items.len > 0 and kinds.items[0] == .pointer,
             .to = to,
             .value = !called.stored and try b.deinitOf(ret) != null,
             .owned = owned,

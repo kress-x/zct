@@ -75,6 +75,9 @@ The summaries go from callee to caller until nothing changes. This goes the othe
 
 `flow.zig` emits the move of each field after the last field's value, as `catch-past-bugs` did for `arena.state`.
 
+- A value that turns out to be an error has no parts, so nothing leaks there.
+- A `deinit` on a value whose type zct cannot read frees some part of it. zct reports no leak of that value, and no use after it.
+
 ## Risks / Trade-offs
 
 - [A real bug goes with the noise] → Task 4.1 replays the past bugs and reads each error that is gone and named one of them. Task 4.2 plants new ones.
