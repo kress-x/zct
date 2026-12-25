@@ -1158,6 +1158,11 @@ const Walk = struct {
             return true;
         }
         if (!by_pointer) return false;
+        // Each place then has one of the items, as after a write to each.
+        if (starts(w.name, &.{"sort"})) {
+            try w.note(place, .{ .harm = .written, .beyond = true });
+            return true;
+        }
         const assumes = std.mem.find(u8, w.name, "AssumeCapacity") != null;
         // A list moves other items to where the removed one was.
         const ends = starts(w.name, &.{ "clear", "remove", "fetchRemove", "ordered", "swap", "fetchOrdered", "fetchSwap", "replace", "shrink", "insert", "deinit" });

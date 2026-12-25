@@ -40,10 +40,8 @@ fn getPtr(gpa: Allocator) !void {
 }
 
 fn noDeinit(gpa: Allocator) !void {
-    // expect: 48:5: error: leak: 'map' is not deinitialized if this fails
-    // expect: 47:39: note: 'map' is made here
-    // expect: 49:1: error: leak: 'map' is not deinitialized before it goes out of scope
-    // expect: 47:39: note: 'map' is made here
+    // expect: 47:1: error: leak: 'map' is not deinitialized before it goes out of scope
+    // expect: 45:39: note: 'map' is made here
     var map: std.StringHashMap(u32) = .init(gpa);
     try map.put("a", 2);
 }
@@ -65,9 +63,9 @@ fn popCopy(gpa: Allocator) !void {
 }
 
 fn keys(gpa: Allocator) !void {
-    // expect: 74:9: error: 'map' changes while 'e' still borrows from it
-    // expect: 73:15: note: borrowed here
-    // expect: 75:9: note: 'e' is used later here
+    // expect: 72:9: error: 'map' changes while 'e' still borrows from it
+    // expect: 71:15: note: borrowed here
+    // expect: 73:9: note: 'e' is used later here
     var map: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
     defer map.deinit(gpa);
     const e = map.keys();
@@ -76,9 +74,9 @@ fn keys(gpa: Allocator) !void {
 }
 
 fn whileIterating(gpa: Allocator) !void {
-    // expect: 86:13: error: 'map' changes while 'it' still borrows from it
-    // expect: 84:14: note: borrowed here
-    // expect: 85:12: note: 'it' is used later here
+    // expect: 84:13: error: 'map' changes while 'it' still borrows from it
+    // expect: 82:14: note: borrowed here
+    // expect: 83:12: note: 'it' is used later here
     var map: Map = .empty;
     defer map.deinit(gpa);
     var it = map.iterator();
@@ -117,18 +115,18 @@ test "container pointers" {
 // expect: 26:19: note: 'map.getOrPut' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 27:9: note: 'map.put' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 37:15: note: 'map.getPtr' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 47:39: note: '.init' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 54:15: note: 'map.get' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 73:15: note: 'map.keys' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 84:14: note: 'map.iterator' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 85:12: note: 'it.next' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 93:15: note: 'map.fetchRemove' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 45:39: note: '.init' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 52:15: note: 'map.get' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 71:15: note: 'map.keys' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 82:14: note: 'map.iterator' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 83:12: note: 'it.next' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
+// expect: 91:15: note: 'map.fetchRemove' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
 // expect: 26:19: note: 'map.getOrPut' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 27:9: note: 'map.put' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
 // expect: 37:15: note: 'map.getPtr' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 47:39: note: '.init' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 54:15: note: 'map.get' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 73:15: note: 'map.keys' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 74:9: note: 'map.put' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 84:14: note: 'map.iterator' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
-// expect: 85:12: note: 'it.next' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 45:39: note: '.init' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 52:15: note: 'map.get' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 71:15: note: 'map.keys' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 72:9: note: 'map.put' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 82:14: note: 'map.iterator' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 83:12: note: 'it.next' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

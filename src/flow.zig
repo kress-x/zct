@@ -903,17 +903,20 @@ const Builder = struct {
         for (nodes, 0..) |arg, i| {
             // A type, also when a local names it.
             if (!called.values[i]) continue;
-            if (try b.passed(arg, if (i < called.params.len) called.params[i] else null, receiver != null and i == 0, &borrows)) |a| {
+            const param = if (i < called.params.len) called.params[i] else null;
+            if (try b.passed(arg, param, receiver != null and i == 0, &borrows)) |a| {
                 var known = a.arg;
+                // The parameter says what the source of the argument does not.
+                const ty = if (a.ty == .unknown and param != null and translate.isAllocator(param.?)) param.? else a.ty;
                 var at = arg;
                 while (b.tree.nodeTag(at) == .field_access) : (known.within += 1) {
                     at = b.tree.nodeData(at).node_and_token[0];
                     if (!(try b.deinitOf(b.typeOf(at)) orelse break).library) break;
                 }
-                const of = payload(if (a.ty == .pointer) a.ty.pointer.child.* else a.ty);
+                const of = payload(if (ty == .pointer) ty.pointer.child.* else ty);
                 known.container = if (try b.deinitOf(of)) |d| d.library else false;
                 known.managed = known.container and try b.keepsAllocator(of, 0);
-                if (translate.isAllocator(a.ty)) {
+                if (translate.isAllocator(ty)) {
                     known.allocator = b.allocatorOf(arg);
                     switch (known.allocator) {
                         .arena => arena = true,
@@ -923,7 +926,7 @@ const Builder = struct {
                     if (known.value) |c| try source.append(b.arena, c);
                 }
                 try args.append(b.arena, known);
-                try kinds.append(b.arena, a.ty);
+                try kinds.append(b.arena, ty);
             } else {
                 try args.append(b.arena, .{ .cell = null, .value = null });
                 try kinds.append(b.arena, .void);
@@ -943,7 +946,7 @@ const Builder = struct {
         for (borrows.items) |x| {
             // `x.deinit()` uses `x` up, which is no other use of it.
             if (ends and list[0].cell != null and list[0].value == x.to) continue;
-            try b.emit(token, .{ .borrow = .{ .to = x.to, .of = x.of, .above = x.above } });
+            try b.emit(token, .{ .borrow = .{ .to = x.to, .of = x.of, .above = x.above, .passed = true } });
         }
         // Without an allocator or something to change, a callee has nothing
         // to allocate from.
@@ -963,6 +966,7 @@ const Builder = struct {
                 return .{ .cell = to, .ty = ret };
             }
         }
+        const library = (try b.deinitOf(ret) orelse Deinit{ .key = null, .library = false }).library;
         const c = try b.arena.create(ownership.Call);
         const key: ?ownership.Key = if (called.function) |f| .{ .unit = f.unit, .node = @backingInt(f.decl) } else null;
         c.* = .{
@@ -988,7 +992,8 @@ const Builder = struct {
                 if (list[0].container) .memory else if (called.receiver) |r| (if (std.mem.startsWith(u8, pointee(r).name(), "std.")) .fixed else .no) else .no
             else
                 .no,
-            .idle = source.items.len == 0 and !arena and ((try b.deinitOf(ret) orelse Deinit{ .key = null, .library = false }).library or !changes),
+            .idle = source.items.len == 0 and !arena and (library or !changes),
+            .empty = library and ret != .error_union and nodes.len == 1 and list.len == 1 and list[0].allocator != .none,
             .source = .{ .cells = source.items, .arena = arena, .params = from },
             .grows = deinit != null and !deinit.?.library,
             .text = name,
@@ -1143,7 +1148,7 @@ const Builder = struct {
                 const inner = if (ty == .pointer) ty.pointer.child.* else ty;
                 const of_build = switch (inner) {
                     .structure => |c| c.node == .root and std.mem.eql(u8, b.t.file.libraryFile(c.unit) orelse "", "Build.zig"),
-                    .unknown => |u| std.mem.eql(u8, u.name, "std.Build"),
+                    .unknown => |u| std.mem.eql(u8, u.name, "std.Build") or std.mem.eql(u8, u.name, "Build"),
                     else => false,
                 };
                 return if (of_build) .arena else by_name;
@@ -1190,10 +1195,10 @@ const Builder = struct {
     /// Whether the method `name` of a library type returns what its receiver
     /// owned.
     fn handsOver(name: []const u8) bool {
-        for ([_][]const u8{ "toOwnedSlice", "toOwnedSliceSentinel", "toArrayList", "toManaged", "moveToUnmanaged", "move" }) |known| {
+        for ([_][]const u8{ "toArrayList", "toManaged", "moveToUnmanaged", "move" }) |known| {
             if (std.mem.eql(u8, name, known)) return true;
         }
-        return false;
+        return std.mem.startsWith(u8, name, "toOwned");
     }
 
     /// Whether the method `f` of a library container returns pointers into

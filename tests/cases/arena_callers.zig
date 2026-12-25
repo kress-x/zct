@@ -22,7 +22,7 @@ fn between(alloc: Allocator) !usize {
 fn oneWithout(alloc: Allocator) !usize {
     // expect: 27:5: error: leak: 'a' is not freed before this return
     // expect: 26:19: note: 'a' is allocated here
-    // expect: 126:13: note: this call passes 'alloc' a general-purpose allocator
+    // expect: 137:13: note: this call passes 'alloc' a general-purpose allocator
     const a = try alloc.alloc(u8, 1);
     return a.len;
 }
@@ -31,10 +31,10 @@ fn oneWithout(alloc: Allocator) !usize {
 fn inNameOnly(arena: Allocator) !usize {
     // expect: 39:5: error: leak: 'a' is not freed before this return
     // expect: 38:19: note: 'a' is allocated here
-    // expect: 127:13: note: this call passes 'arena' a general-purpose allocator
+    // expect: 138:13: note: this call passes 'arena' a general-purpose allocator
     // expect: 50:5: note: possible leak: 'a' is not freed before this return
     // expect: 49:19: note: 'a' is allocated here
-    // expect: 119:13: note: zct cannot tell whether 'alloc' is an arena's allocator in this call
+    // expect: 130:13: note: zct cannot tell whether 'alloc' is an arena's allocator in this call
     const a = try arena.alloc(u8, 1);
     return a.len;
 }
@@ -85,10 +85,21 @@ fn uncalled(arena: Allocator) !usize {
     return a.len;
 }
 
+/// Spec scenario "Call that may be of another function": `opens` may call it,
+/// and its name says that it gets an arena.
+fn openWith(arena: Allocator) !usize {
+    const a = try arena.alloc(u8, 1);
+    return a.len;
+}
+
+fn opens(gpa: Allocator, file: anytype) !usize {
+    return file.openWith(gpa);
+}
+
 /// Nothing says that this is one.
 fn uncalledOther(alloc: Allocator) !usize {
-    // expect: 93:5: error: leak: 'a' is not freed before this return
-    // expect: 92:19: note: 'a' is allocated here
+    // expect: 104:5: error: leak: 'a' is not freed before this return
+    // expect: 103:19: note: 'a' is allocated here
     const a = try alloc.alloc(u8, 1);
     return a.len;
 }
@@ -121,7 +132,7 @@ fn uncalledCaller(alloc: Allocator) !void {
 
 /// What these two make leaks.
 fn general() !void {
-    // expect: 126:24: error: unsupported construct: name 'gpa'
+    // expect: 137:24: error: unsupported construct: name 'gpa'
     const gpa = std.heap.smp_allocator;
     _ = try oneWithout(gpa);
     _ = try inNameOnly(gpa);
@@ -148,4 +159,6 @@ test "arenas behind parameters" {
     _ = &.{ &uncalled, &uncalledOther, &uncalledCaller, &build };
 }
 // expect: 63:41: note: 'x.copyInto' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
+// expect: 96:12: note: 'file.openWith' is unchecked: zct cannot find its declaration, so it assumes only its result's type where checked code calls it
 // expect: 63:41: note: 'x.copyInto' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
+// expect: 96:12: note: 'file.openWith' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments
