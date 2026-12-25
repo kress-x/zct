@@ -2953,7 +2953,7 @@ const Analysis = struct {
                         continue;
                     }
                     state.woken = null;
-                    const wakes = state.flags.contains(.idle) and !arena_only and (c.source.cells.len > 0 or c.grows) and !try a.partLives(pointee);
+                    const wakes = state.flags.contains(.idle) and !arena_only and (c.source.cells.len > 0 or c.grows and i == 0) and !try a.partLives(pointee);
                     if (callee == null and c.source.cells.len > 0) state.parts = null;
                     if (wakes) {
                         if (!state.flags.contains(.live)) state.woken = c;

@@ -112,4 +112,3 @@ test "what a deinit leaves" {
     _ = &.{ &destroyedCleared, &readData, &capacityAfter, &treeDropped };
 }
 // expect: 87:9: note: 't.arena.promote' is unchecked: zct has no contract for it, so it assumes only its result's type where checked code calls it
-// expect: 87:9: note: 't.arena.promote' is an ownership gap: zct does not see what it frees or keeps, so it assumes that it only borrows its arguments

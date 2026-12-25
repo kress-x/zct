@@ -887,7 +887,7 @@ const Builder = struct {
         if (allocates) if (try b.allocation(node, method, nodes, ret, name)) |result| return result;
 
         // Who has the state of an arena can make it one again.
-        if (called.receiver) |ty| if (std.mem.eql(u8, method, "promote") and std.mem.endsWith(u8, (if (ty == .pointer) ty.pointer.child.* else ty).name(), "ArenaAllocator.State")) {
+        if (called.receiver) |ty| if (std.mem.eql(u8, method, "promote") and b.isArenaState(pointee(ty))) {
             const x = try b.value(nodes[0]);
             for (nodes[1..]) |arg| _ = try b.value(arg);
             return .{ .cell = x.cell, .ty = ret };
@@ -1084,6 +1084,13 @@ const Builder = struct {
             if (std.mem.eql(u8, path[i], "*")) return .{ .param = param, .path = path[0..i], .inner = path[i + 1 ..] };
         }
         return null;
+    }
+
+    /// Whether `ty` is `std.heap.ArenaAllocator.State`.
+    fn isArenaState(b: *Builder, ty: Type) bool {
+        if (std.mem.endsWith(u8, ty.name(), "ArenaAllocator.State")) return true;
+        if (ty != .structure or !std.mem.eql(u8, ty.name(), "State")) return false;
+        return std.mem.endsWith(u8, b.t.file.libraryFile(ty.structure.unit) orelse return false, "ArenaAllocator.zig");
     }
 
     /// Whether what the allocator of a `ty` makes needs no `free`: it ends
